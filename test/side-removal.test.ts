@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { HandoffStore } from '../store.ts';
+import { IntegrationQueue } from '../integration-store.ts';
 import type { Side } from '../types.ts';
 
 const owner: Side = { id: 'owner', sessionId: 'owner-session', name: 'owner', pid: process.pid, worktree: '/owner', branch: 'task/owner' };
@@ -50,36 +51,61 @@ test('removing a stopped side hides discovery, preserves closed history and surv
   } finally { f.close(); }
 });
 
-test('removal refuses unclosed tasks, active workspaces, live peers, stale ownership and duplicate requests', () => {
+test('archive keeps unfinished work and live workspaces, rejects stale ownership and preserves peer rights', () => {
   const f = fixture();
   try {
-    const task = f.store.create({ to: old.id, subject: 'not done', body: 'keep', items: ['done'] }, owner.id);
-    assert.throws(() => f.store.removeSide(owner, old.id, old.sessionId, 'delete'), /unclosed/);
-    f.store.check(task.id, old.id, 1, true); f.store.complete(task.id, old.id, commit, 'delivered');
-    assert.throws(() => f.store.removeSide(owner, old.id, old.sessionId, 'delete'), /unclosed/);
-    f.store.closeTask(task.id, owner.id, commit, 'reviewed');
-    assert.throws(() => f.store.removeSide(owner, old.id, 'outdated-session', 'delete'), /ownership changed/);
-    const sql = new DatabaseSync(f.store.dbPath);
-    try {
-      sql.prepare("INSERT INTO handoff_workspaces(id,repo,target_key,owner,path,branch,base,tasks_json,at) VALUES('w','repo','target',?,'/workspace','task/w',?,'[]','now')").run(old.id, commit);
-      assert.throws(() => f.store.removeSide(owner, old.id, old.sessionId, 'delete'), /active workspace/);
-      sql.exec("UPDATE handoff_workspaces SET state='retired' WHERE id='w'");
-    } finally { sql.close(); }
     f.store.register({ ...old, pid: process.pid });
-    assert.throws(() => f.store.removeSide(owner, old.id, old.sessionId, 'delete'), /still running/);
-    f.store.register(old);
-    f.store.removeSide(owner, old.id, old.sessionId, 'delete');
-    assert.throws(() => f.store.removeSide(owner, old.id, old.sessionId, 'duplicate'), /not found/);
+    const unfinished = f.store.create({ to: old.id, subject: 'unfinished', body: 'keep', items: ['done'] }, owner.id);
+    const delivered = f.store.create({ to: old.id, subject: 'delivered', body: 'keep', items: ['done'] }, owner.id);
+    const sent = f.store.create({ to: owner.id, subject: 'sent', body: 'keep', items: ['done'] }, old.id);
+    f.store.check(delivered.id, old.id, 1, true);
+    const before = f.store.complete(delivered.id, old.id, commit, 'delivered');
+    const blocked = f.store.block(sent.id, owner.id, 'Need peer evidence', old.id, [], undefined, undefined,
+      { owner: old.id, action: 'Check evidence', expectedResult: 'Return the receipt' });
+    f.store.db.prepare("INSERT INTO handoff_workspaces(id,repo,target_key,owner,path,branch,base,tasks_json,at) VALUES('w','repo','target',?,'/workspace','task/w',?,'[]','now')").run(old.id, commit);
+    assert(f.store.acquireResume(old.id, old.sessionId, 'live-consumer'));
+    assert.throws(() => f.store.removeSide(owner, old.id, 'outdated-session', 'delete'), /ownership changed/);
+    assert.equal(f.store.resumeStatus(old.id).enabled, true);
+    const archived = f.store.removeSide(owner, old.id, old.sessionId, 'delete');
+    assert(archived.removedAt);
+    assert.equal(f.store.removeSide(owner, old.id, old.sessionId, 'duplicate').removedAt, archived.removedAt);
+    assert.equal(f.store.sidePage({ scope: 'history', query: old.id }).sides[0].removedAt, archived.removedAt);
+    assert.equal(f.store.resumeStatus(old.id).enabled, false);
+    const lease = f.store.db.prepare('SELECT consumer,lease_until FROM handoff_resume_state WHERE side_id=?').get(old.id);
+    assert.deepEqual({ ...lease }, { consumer: null, lease_until: 0 });
+    assert.equal(f.store.sideForHumanUi(old.id).workspaces, 1);
+    assert.equal(f.store.read(unfinished.id, owner.id).state, 'open');
+    assert.deepEqual(f.store.read(delivered.id, owner.id).events, before.events);
+    assert.equal(f.store.blockerAction(blocked.block!.action!.id, owner.id).ownerAvailability, 'archived');
+    assert.throws(() => f.store.reopen(delivered.id, owner.id, 'return'), /archived side/);
+    assert.throws(() => f.store.check(unfinished.id, old.id, 1, true), /Archived sides/);
+    const pending = f.store.resumeStatus(old.id).pendingEvents;
+    assert.equal(f.store.closeTask(delivered.id, owner.id, commit, 'reviewed').state, 'closed');
+    assert.equal(f.store.resumeStatus(old.id).pendingEvents, pending);
   } finally { f.close(); }
 });
 
-test('a live current side must pause and release its consumer before deleting itself', () => {
+test('an archived creator cannot enqueue work but its previously approved integration can finish', () => {
+  const f = fixture(), queue = new IntegrationQueue(f.store);
+  try {
+    const task = f.store.create({ to: owner.id, subject: 'code', body: 'keep', items: ['done'], requiresIntegration: true }, old.id);
+    f.store.check(task.id, owner.id, 1, true);
+    f.store.complete(task.id, owner.id, commit, 'delivered');
+    const input = { taskId: task.id, actor: old.id, commit, repo: 'repo', remoteFingerprint: 'remote',
+      reviewedBase: 'b'.repeat(40), checks: [{ command: 'true', args: [] }], note: 'approved' };
+    const job = queue.enqueue(input);
+    f.store.removeSide(owner, old.id, old.sessionId, 'archive');
+    assert.throws(() => queue.enqueue(input), /Archived sides/);
+    assert.equal(queue.claim('repo')?.jobId, job.jobId);
+    queue.finish(job.jobId, 'pushed', 'finished', 'c'.repeat(40));
+    assert.equal(f.store.read(task.id, owner.id).integration?.state, 'pushed');
+  } finally { queue.close(); f.close(); }
+});
+
+test('a current side archives itself and releases its live consumer atomically', () => {
   const f = fixture();
   try {
-    assert.throws(() => f.store.removeSide(owner, owner.id, owner.sessionId, 'delete me'), /Pause/);
-    f.store.acquireResume(owner.id, owner.sessionId, 'consumer'); f.store.setResumeEnabled(owner.id, false);
-    assert.throws(() => f.store.removeSide(owner, owner.id, owner.sessionId, 'delete me'), /consumer/);
-    f.store.releaseResume(owner.id, 'consumer');
+    assert(f.store.acquireResume(owner.id, owner.sessionId, 'consumer'));
     assert(f.store.removeSide(owner, owner.id, owner.sessionId, 'delete me').removedAt);
     assert.equal(f.store.resumeStatus(owner.id).enabled, false);
     assert.equal(f.store.sessionSide(owner.sessionId)?.removedAt != null, true);

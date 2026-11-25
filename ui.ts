@@ -6,7 +6,7 @@ import type { BlockerAction, HandoffTask, TaskSummary } from "./types.ts";
 const plain = (value: string) => value.replace(/[\x00-\x1f\x7f]/g, " ");
 const priorityLabels = { urgent: 'P0 紧急', high: 'P1 高', normal: 'P2 普通', low: 'P3 低' } as const;
 const actionStatus = { pending: '待责任侧处理', waiting: '条件未具备', ready: '结果待复核' } as const;
-const availability = { available: '', paused: ' · 责任侧续跑已暂停', offline: ' · 责任侧离线' } as const;
+const availability = { available: '', paused: ' · 责任侧续跑已暂停', offline: ' · 责任侧离线', archived: ' · 责任侧已归档' } as const;
 
 export function actionLines(action: BlockerAction, expanded: boolean, theme: Theme, width: number): string[] {
   const lines = [`${expanded ? '▾' : '▸'} [${priorityLabels[action.priority]}] 动作 A${action.id} · #${action.taskId} · ${actionStatus[action.status]} · ${plain(action.owner.name)}${availability[action.ownerAvailability]}`,
@@ -31,13 +31,17 @@ export function taskLines(task: HandoffTask | TaskSummary, expanded: boolean, th
     : task.state === "completed" ? task.integration ? `[✓] 集成${({ queued: "排队中", running: "执行中", blocked: "受阻", pushed: "已推送待关闭" })[task.integration.state]}` : task.kind === "local" ? "[✓] 待本侧核查/收口" : "[✓] 待发起方验收" : task.state === "cancelled" ? "[×] 已取消" : "[✓] 已验收关闭";
   const fold = expanded ? "▾" : "▸";
   const priorityLabel = priorityLabels[task.priority];
-  const responsible = task.block?.userRequestNeedsReview ? `${plain(task.assignee.name)}复核原授权与实际缺口` : task.block?.userRequest ? '等待用户操作或输入' : task.state === "completed" ? task.integration?.state === "queued" || task.integration?.state === "running" ? "集成队列执行"
+  const creator = plain(task.creator.name) + (task.creator.removedAt ? '（已归档）' : '');
+  const assignee = plain(task.assignee.name) + (task.assignee.removedAt ? '（已归档）' : '');
+  const responsible = task.state === 'open' && task.assignee.removedAt ? `承接侧 ${assignee}`
+    : task.state === 'completed' && task.creator.removedAt && task.integration?.state !== 'queued' && task.integration?.state !== 'running' ? `发起侧 ${creator}`
+    : task.block?.userRequestNeedsReview ? `${plain(task.assignee.name)}复核原授权与实际缺口` : task.block?.userRequest ? '等待用户操作或输入' : task.state === "completed" ? task.integration?.state === "queued" || task.integration?.state === "running" ? "集成队列执行"
     : `${plain(task.creator.name)}${task.integration?.state === "blocked" ? "处理集成阻塞" : task.integration?.state === "pushed" ? "核对集成并关闭" : task.kind === "local" ? "核查并收口" : "验收"}`
     : task.block?.action ? task.block.action.status === 'ready' ? `${plain(task.assignee.name)}复核动作 A${task.block.action.id}`
       : `${plain(task.block.action.owner.name)}处理动作 A${task.block.action.id}${availability[task.block.action.ownerAvailability]}`
     : task.block && !task.block.needsReview ? `${plain(task.block.waitingFor)}提供条件`
     : `${plain(task.assignee.name)}${task.block ? "复核依赖" : "核对并处理"}`;
-  const heading = `${fold} [${priorityLabel}] #${task.id} ${status} ${task.kind === "local" ? `${plain(task.creator.name)} · 本侧任务` : `${plain(task.creator.name)} → ${plain(task.assignee.name)}`} · ${plain(task.subject)} · ${checked}/${task.items.length}${task.state === "closed" || task.state === "cancelled" ? "" : ` · 下一步：${responsible}`}`;
+  const heading = `${fold} [${priorityLabel}] #${task.id} ${status} ${task.kind === "local" ? `${creator} · 本侧任务` : `${creator} → ${assignee}`} · ${plain(task.subject)} · ${checked}/${task.items.length}${task.state === "closed" || task.state === "cancelled" ? "" : ` · 下一步：${responsible}`}`;
   const lines = [heading];
   if (task.cancellation) lines.push(`  取消原因：${plain(task.cancellation.reason)}`);
   if (task.block) {

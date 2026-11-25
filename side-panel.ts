@@ -71,43 +71,40 @@ export async function showSides(ctx: ExtensionContext, store: HandoffStore, self
           const entries = sides.slice(start, start + Math.ceil((visibleCount + 1) / 2)).flatMap((side, n) => {
             const i = start + n;
             return [
-            `${i === selected ? '> ' : '  '}${plain(side.name)}${side.id === self.id ? ' [本侧]' : ''} · ${processStatus(side)}`,
+            `${i === selected ? '> ' : '  '}${plain(side.name)}${side.id === self.id ? ' [本侧]' : ''} · ${side.removedAt ? '已归档' : processStatus(side)}`,
             `  ${plain(side.id)} · ${plain(side.branch)}`,
           ]; });
           lines = [...prefix, ...(entries.length ? entries.slice(listOffset % 2, listOffset % 2 + visibleCount) : ['没有匹配的侧'])];
         } else {
           const side = detail?.side;
-          title = view === 'confirm' ? '确认删除侧' : view === 'error' ? '无法完成操作' : `侧详情 · ${plain(side?.name ?? '')}`;
-          const body = view === 'error' ? [error, '未删除侧，也未停止进程。Esc返回后可刷新重试。']
+          title = view === 'confirm' ? '确认归档侧' : view === 'error' ? '无法完成操作' : `侧详情 · ${plain(side?.name ?? '')}`;
+          const body = view === 'error' ? [error, '归档未执行。Esc返回后可刷新。']
             : view === 'confirm' ? [
-              `删除 ${side!.name}？`, `侧 ID: ${side!.id}`, `预期会话: ${side!.sessionId}`,
-              '仅从目录移除，保留已关闭任务、审计历史、代码和会话文件。',
-              '未关闭交接、活动工作区、其他存活进程或续跑消费者会阻止删除。',
-              side!.id === self.id ? '本侧须先 /cowork auto off；此操作不会自动暂停续跑。' : '不会强停其他侧的进程。',
+              `归档 ${side!.name}？`, `侧 ID: ${side!.id}`, `预期会话: ${side!.sessionId}`,
+              '立即停用续跑和新交接。原任务、交付、工作区和 Pi 会话全部保留。',
               '按 y 确认，Esc 或 n 取消。',
             ] : [
               `名称: ${side!.name}${side!.id === self.id ? ' [本侧]' : ''}`,
-              `侧 ID: ${side!.id}`, `会话 ID: ${side!.sessionId}`, `PID: ${side!.pid} · ${processStatus(side!)}`,
-              '按 PID 检查，仅表示进程存活，不保证 Agent 正在工作。',
+              `侧 ID: ${side!.id}`, `会话 ID: ${side!.sessionId}`,
+              side!.removedAt ? `已归档 · ${side!.removedAt}` : `PID: ${side!.pid} · ${processStatus(side!)}`,
               `工作区: ${side!.worktree}`, `分支: ${side!.branch}`,
               `未关闭交接: ${detail!.openTasks}`, `活动工作区: ${detail!.workspaces}`,
               `自动续跑设置: ${detail!.autoResume.enabled ? '开启' : '暂停'}`,
               `暂停原因: ${detail!.autoResume.reason ?? '无'}`, `未消费事件: ${detail!.autoResume.pendingEvents}`,
-              '删除仅注销侧，不删除任务历史或源码；已退出侧不会因删除而重启。',
             ];
           lines = body.flatMap(line => wrapTextWithAnsi(plain(line), inner));
           offset = Math.min(offset, Math.max(0, lines.length - height));
           lines = lines.slice(offset, offset + height);
         }
         const help = editing ? 'Enter搜索 Esc取消'
-          : view === 'confirm' ? 'y确认删除 n/Esc取消 ↑↓滚动'
+          : view === 'confirm' ? 'y确认归档 n/Esc取消 ↑↓滚动'
           : view === 'error' ? 'Enter/Esc返回 ↑↓滚动'
-          : view === 'detail' ? 'Enter/Esc返回 d删除 ↑↓滚动 PgUp/PgDn翻页 r刷新'
-          : `Esc返回 h${scope === 'current' ? '历史侧' : '当前侧'} ↑↓选择 Enter详情 /搜索 d删除 r刷新 PgUp/PgDn翻页 Home/End首尾 · 已载 ${sides.length}/${matched}`;
+          : view === 'detail' ? `Enter/Esc返回${detail?.side.removedAt ? '' : ' d归档'} ↑↓滚动 PgUp/PgDn翻页 r刷新`
+          : `Esc返回 h${scope === 'current' ? '历史侧' : '当前侧'} ↑↓选择 Enter详情 /搜索 d归档 r刷新 PgUp/PgDn翻页 Home/End首尾 · 已载 ${sides.length}/${matched}`;
         return [rule('╭','╮'),row(theme.fg('accent', title)),rule('├','┤'),
           ...Array.from({ length: height }, (_, i) => row(lines[i] ?? '')),rule('├','┤'),
           row(theme.fg('dim', view === 'list' && !editing && visibleWidth(help) > inner
-            ? (inner >= 35 ? 'Esc返回 ↑↓选择 Enter详情 /搜索 d删除 r刷新' : 'Esc返回 Enter详情 /搜索 d删除') : help)),rule('╰','╯')];
+            ? (inner >= 35 ? 'Esc返回 ↑↓选择 Enter详情 /搜索 d归档 r刷新' : 'Esc返回 Enter详情 /搜索 d归档') : help)),rule('╰','╯')];
       },
       handleInput(data: string): void {
         try {
@@ -116,12 +113,12 @@ export async function showSides(ctx: ExtensionContext, store: HandoffStore, self
             const target = detail!.side;
             store.removeSide(self, target.id, target.sessionId, 'User confirmed deletion in /cowork sides');
             if (target.id === self.id) { done(true); return; }
-            notice = `已删除 ${plain(target.name)}；历史保留`; view = 'list'; detail = undefined; load();
+            notice = `已归档 ${plain(target.name)} · 原记录保留`; view = 'list'; detail = undefined; load();
           } else if (view === 'error' && (matchesKey(data, Key.escape) || matchesKey(data, Key.enter))) { view = 'list'; offset = 0; load(); }
           else if (view === 'confirm' && (matchesKey(data, Key.escape) || data === 'n')) { view = 'detail'; offset = 0; }
           else if (view === 'detail' && (matchesKey(data, Key.escape) || matchesKey(data, Key.enter))) { view = 'list'; offset = 0; }
           else if (view !== 'list') {
-            if (data === 'd' && view === 'detail') { view = 'confirm'; offset = 0; }
+            if (data === 'd' && view === 'detail' && !detail?.side.removedAt) { view = 'confirm'; offset = 0; }
             else if (data === 'r' && view === 'detail') inspect();
             else if (matchesKey(data, Key.up)) offset = Math.max(0, offset - 1);
             else if (matchesKey(data, Key.down)) offset++;
@@ -134,7 +131,7 @@ export async function showSides(ctx: ExtensionContext, store: HandoffStore, self
           else if (data === '/') { editing = true; input.setValue(query); input.focused = focused; }
           else if (data === 'h') { scope = scope === 'current' ? 'history' : 'current'; notice = ''; load(); }
           else if (data === 'r') { notice = ''; load(); }
-          else if (matchesKey(data, Key.enter) || data === 'd') { inspect(); if (data === 'd' && detail) view = 'confirm'; }
+          else if (matchesKey(data, Key.enter) || data === 'd') { inspect(); if (data === 'd' && detail && !detail.side.removedAt) view = 'confirm'; }
           else if (matchesKey(data, Key.home)) { selected = 0; }
           else if (matchesKey(data, Key.end)) { while (nextAfter !== null) load(true); selected = Math.max(0, sides.length - 1); }
           else if ([Key.up, Key.down, Key.pageUp, Key.pageDown].some(key => matchesKey(data, key))) {

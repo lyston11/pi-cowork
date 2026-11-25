@@ -67,7 +67,7 @@ test('side manager counts all pages, searches names/ids and fits small terminals
       p.handleInput('/');p.handleInput('unused');p.handleInput('\x1b');assert.match(render(),/筛选: 工具 75/);
       terminal.rows=12;
       const small=p.render(50);assert.equal(small.length,7);assert(small.every((s:string)=>visibleWidth(s)===50));
-      assert.match(small.join('\n'),/工具 75/);assert.match(small.at(-2),/d删除/);
+      assert.match(small.join('\n'),/工具 75/);assert.match(small.at(-2),/d归档/);
       p.handleInput('/');p.handleInput('\x15');p.handleInput('missing');p.handleInput('\r');
       assert.match(p.render(100).join('\n'),/匹配 0 侧/);
       p.handleInput('d');assert.equal(f.store.sides().length,222);
@@ -106,11 +106,12 @@ test('deletion is explicit, cancellable and preserves closed task history',async
     const before=f.store.read(t.id,self.id).events;
     await panel(f.store,p=>{
       const render=()=>p.render(160).join('\n');
-      p.handleInput('d');assert.match(render(),/确认删除侧/);assert.match(render(),/old-session/);
+      p.handleInput('d');assert.match(render(),/确认归档侧/);assert.match(render(),/old-session/);
       p.handleInput('\r');assert.equal(f.store.sidePage().total,2,'Enter does not confirm deletion');
       p.handleInput('\x1b');assert.match(render(),/侧详情/);assert.equal(f.store.sidePage().total,2);
-      p.handleInput('d');p.handleInput('y');assert.match(render(),/当前绑定 1 侧/);assert.match(render(),/已删除 旧工具侧/);
-      assert.equal(f.store.sidePage({query:'old'}).matched,0); // filter remains old, but the project total is one
+      p.handleInput('d');p.handleInput('y');assert.match(render(),/当前绑定 1 侧/);assert.match(render(),/已归档 旧工具侧/);
+      assert.equal(f.store.sidePage({query:'old'}).matched,0);
+      p.handleInput('h');assert.match(render(),/旧工具侧 · 已归档/);
     },'old');
     assert.deepEqual(f.store.read(t.id,self.id).events,before);
     assert.equal(f.store.db.prepare('SELECT session_id FROM handoff_side_bindings WHERE side_id=?').get(old.id)?.session_id, null);
@@ -118,35 +119,29 @@ test('deletion is explicit, cancellable and preserves closed task history',async
   }finally{f.close();}
 });
 
-test('side panel refuses unclosed work, live peers and stale session confirmation without stopping anyone',async()=>{
+test('side panel archives open work without stopping a live peer and rejects stale confirmation',async()=>{
   const f=fixture();try{
     const t=f.store.create({to:old.id,subject:'open',body:'keep',items:['done']},self.id);
     assert.equal(f.store.sideForHumanUi(old.id).openTasks,1);
-    await panel(f.store,p=>{
-      p.handleInput('d');p.handleInput('y');assert.match(p.render(150).join('\n'),/unclosed/);
-      assert.equal(f.store.resumeStatus(old.id).enabled,true);
-    },'old');
-    f.store.check(t.id,old.id,1,true);f.store.complete(t.id,old.id,'a'.repeat(40),'done');
-    assert.equal(f.store.sideForHumanUi(old.id).openTasks,1,'completed still waits for acceptance');
-    f.store.closeTask(t.id,self.id,'a'.repeat(40),'reviewed');
-    f.store.register({...old,pid:process.pid});
-    await panel(f.store,p=>{p.handleInput('d');p.handleInput('y');assert.match(p.render(160).join('\n'),/still running/);},'old');
-    f.store.register(old);
     await panel(f.store,p=>{
       p.handleInput('d');f.store.register({...old,pid:2147483647});const successor:Side={id:'successor',sessionId:'successor-session',name:'接任者',pid:process.pid,worktree:'/successor',branch:'main'};f.store.register(successor);f.store.takeover(successor,old.id,old.sessionId,'replace during stale confirmation');p.handleInput('y');
       assert.match(p.render(160).join('\n'),/ownership changed/);
     },'old');
     assert.equal(f.store.sidePage().total,2);
+    await panel(f.store,p=>{
+      p.handleInput('d');p.handleInput('y');assert.match(p.render(160).join('\n'),/已归档 旧工具侧/);
+    },'old');
+    assert.equal(f.store.read(t.id,self.id).state,'open');
+    assert.equal(f.store.resumeStatus(old.id).enabled,false);
   }finally{f.close();}
 });
 
-test('self removal requires an explicitly paused side and signals its caller to stop the listener',async()=>{
+test('self archive signals its caller to stop the listener without a separate pause',async()=>{
   const f=fixture();try{
     await panel(f.store,(p,_terminal,outcome)=>{
-      p.handleInput('d');p.handleInput('y');assert.match(p.render(180).join('\n'),/Pause this side/);
-      assert.equal(outcome.value,undefined);assert.equal(f.store.resumeStatus(self.id).enabled,true);
-      p.handleInput('\x1b');f.store.setResumeEnabled(self.id,false);
+      assert.equal(f.store.resumeStatus(self.id).enabled,true);
       p.handleInput('d');p.handleInput('y');assert.equal(outcome.value,true);
+      assert.equal(f.store.resumeStatus(self.id).enabled,false);
     },'owner');
     assert.equal(f.store.db.prepare('SELECT session_id FROM handoff_side_bindings WHERE side_id=?').get(self.id)?.session_id, null);
     assert.equal(f.store.sidePage().total,1);

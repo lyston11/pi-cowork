@@ -1,4 +1,4 @@
-export const HANDOFF_EXTENSION_VERSION = "5.4.9";
+export const HANDOFF_EXTENSION_VERSION = "5.4.10";
 
 export interface Side {
   id: string;
@@ -35,7 +35,7 @@ export interface BlockerAction {
   evidence?: string;
   dependencyId?: number;
   priority: TaskPriority;
-  ownerAvailability: "available" | "paused" | "offline";
+  ownerAvailability: "available" | "paused" | "offline" | "archived";
 }
 
 export interface TaskBlock {

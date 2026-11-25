@@ -98,6 +98,7 @@ export class IntegrationQueue {
         || !Array.isArray(check.args) || check.args.length > 100 || check.args.some(arg => typeof arg !== "string" || arg.includes("\0") || arg.length > 4096)) throw new Error("Invalid integration check command/arguments");
     }
     return this.transaction(() => {
+      if (this.store.isSideArchived(input.actor)) throw new Error('Archived sides cannot queue new integrations');
       const task = this.store.read(input.taskId, input.actor);
       if (task.creator.id !== input.actor || task.state !== "completed" || task.commit !== input.commit) throw new Error("Only the creator can queue the reviewed, completed commit");
       if (input.deliveryId || task.deliveryId) {

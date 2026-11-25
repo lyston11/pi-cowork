@@ -97,6 +97,7 @@ export class EventResume {
     this.pending = undefined;
     let recovery = "用 /cowork auto on 恢复。";
     try {
+      if (this.store.isSideArchived(this.self.id)) { this.stop(); return; }
       this.store.setResumeEnabled(this.self.id, false, reason);
     } catch {
       // If storage is unavailable, stop locally as well. A failing interval
@@ -112,6 +113,7 @@ export class EventResume {
   tick(): void {
     if (this.stopped) return;
     try {
+      if (this.store.isSideArchived(this.self.id)) { this.stop(); return; }
       for (const pending of this.store.pendingUserRequestNotifications(this.self.id)) {
         const task = this.store.claimUserRequestNotification(this.self.id, pending.taskId, pending.blockSeq);
         if (task?.block?.userRequest) {

@@ -389,10 +389,14 @@ test("tool boundary binds identity to session, never accepts an actor from argum
     await commands.get("cowork").handler("init", context("one"));
     assert.equal(readFileSync(join(root, "AGENTS.md"), "utf8"), installed);
     const third = (await execute('three', 'cowork_identity', {})).details.self;
-    await assert.rejects(execute('one', 'cowork_remove_side', { id: third.id, expectedSessionId: third.sessionId, reason: 'user request' }), /still running/);
-    await commands.get('cowork').handler('auto off', context('three'));
-    await commands.get('cowork').handler('remove', context('three'));
+    await assert.rejects(execute('one', 'cowork_remove_side', { id: third.id, expectedSessionId: 'stale', reason: 'user request' }), /ownership changed/);
+    const thirdTask = (await execute('one', 'cowork_create', { to: third.id, subject: 'pending work', body: 'keep', items: ['item'], requiresIntegration: false })).details.task;
+    await commands.get('cowork').handler(`remove ${third.id}`, context('one'));
     assert((await execute('three', 'cowork_identity', {})).details.self.removedAt);
+    assert.equal((await execute('one', 'cowork_read', { id: thirdTask.id })).details.task.state, 'open');
+    await assert.rejects(execute('three', 'cowork_workspace', { action: 'sync-main' }), /已归档/);
+    const archived = await execute('three', 'cowork_remove_side', { id: third.id, expectedSessionId: third.sessionId, reason: 'user request' });
+    assert(archived.details.removed.removedAt);
     assert.equal((await execute('one', 'cowork_sides', {})).details.sides.some((side: any) => side.id === third.id), false);
   } finally {
     handlers.get("session_shutdown")?.(); process.chdir(previousCwd);

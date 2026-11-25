@@ -229,10 +229,19 @@ export class HandoffStore {
         CREATE TRIGGER IF NOT EXISTS handoff_removed_side_task BEFORE INSERT ON handoff_tasks
           WHEN EXISTS(SELECT 1 FROM handoff_side_removals WHERE side_id IN (NEW.creator,NEW.assignee))
           BEGIN SELECT RAISE(ABORT,'Removed sides cannot send or receive tasks'); END;
-        CREATE TRIGGER IF NOT EXISTS handoff_removed_side_event BEFORE INSERT ON handoff_task_events
+        DROP TRIGGER IF EXISTS handoff_removed_side_event;
+        CREATE TRIGGER handoff_removed_side_event BEFORE INSERT ON handoff_task_events
           WHEN EXISTS(SELECT 1 FROM handoff_side_removals WHERE side_id=NEW.actor)
-            OR EXISTS(SELECT 1 FROM handoff_tasks t JOIN handoff_side_removals r ON r.side_id IN (t.creator,t.assignee) WHERE t.id=NEW.task_id)
-          BEGIN SELECT RAISE(ABORT,'Removed sides cannot change task history'); END;
+            AND NOT (NEW.kind='integration' AND COALESCE((
+              SELECT json_extract(e.data_json,'$.state') IN ('queued','running') FROM handoff_task_events e
+              WHERE e.task_id=NEW.task_id AND e.actor=NEW.actor AND e.kind='integration'
+                AND json_extract(e.data_json,'$.jobId')=json_extract(NEW.data_json,'$.jobId')
+              ORDER BY e.seq DESC LIMIT 1),0))
+          BEGIN SELECT RAISE(ABORT,'Archived sides cannot change tasks'); END;
+        CREATE TRIGGER IF NOT EXISTS handoff_archived_side_reopen BEFORE INSERT ON handoff_task_events
+          WHEN NEW.kind='reopen' AND EXISTS(SELECT 1 FROM handoff_tasks t
+            JOIN handoff_side_removals r ON r.side_id=t.assignee WHERE t.id=NEW.task_id)
+          BEGIN SELECT RAISE(ABORT,'Cannot return work to an archived side'); END;
         ${immutable("handoff_tasks")}
         ${immutable("handoff_task_events")}
         CREATE TRIGGER IF NOT EXISTS handoff_cancel_terminal_guard BEFORE INSERT ON handoff_task_events
@@ -282,6 +291,9 @@ export class HandoffStore {
           source TEXT NOT NULL UNIQUE
         );
         CREATE INDEX IF NOT EXISTS handoff_resume_recipient ON handoff_resume_events(recipient,seq);
+        CREATE TRIGGER IF NOT EXISTS handoff_archived_side_resume_event BEFORE INSERT ON handoff_resume_events
+          WHEN EXISTS(SELECT 1 FROM handoff_side_removals WHERE side_id=NEW.recipient)
+          BEGIN SELECT RAISE(IGNORE); END;
         CREATE TABLE IF NOT EXISTS handoff_resume_state (
           side_id TEXT PRIMARY KEY REFERENCES handoff_sides(id),
           ack_seq INTEGER NOT NULL DEFAULT 0,
@@ -335,6 +347,9 @@ export class HandoffStore {
           PRIMARY KEY(task_id,block_seq,side_id)
         );
         CREATE INDEX IF NOT EXISTS handoff_user_request_pending ON handoff_user_request_notifications(side_id,delivered_at,block_seq);
+        CREATE TRIGGER IF NOT EXISTS handoff_archived_side_notification BEFORE UPDATE OF delivered_at ON handoff_user_request_notifications
+          WHEN EXISTS(SELECT 1 FROM handoff_side_removals WHERE side_id=OLD.side_id)
+          BEGIN SELECT RAISE(IGNORE); END;
         DROP TRIGGER IF EXISTS handoff_suppress_user_request_placeholders;
         CREATE TRIGGER handoff_suppress_user_request_placeholders BEFORE INSERT ON handoff_user_request_notifications
           WHEN EXISTS (SELECT 1 FROM handoff_task_events e WHERE e.seq=NEW.block_seq AND (${userNotificationBoundarySql}))
@@ -461,14 +476,19 @@ export class HandoffStore {
       JOIN handoff_tasks t ON t.id=n.task_id
       JOIN handoff_task_events e ON e.seq=n.block_seq
       WHERE n.side_id=? AND n.delivered_at IS NULL AND ${userActionEvidenceSql}
+        AND NOT EXISTS(SELECT 1 FROM handoff_side_removals r WHERE r.side_id=n.side_id)
         AND n.block_seq=(SELECT seq FROM handoff_task_events WHERE task_id=t.id
           AND kind IN ('block','unblock','complete','close','reopen','cancel') ORDER BY seq DESC LIMIT 1)
       ORDER BY n.block_seq,n.task_id LIMIT ?`).all(sideId, limit).map((row) => ({ taskId: Number(row.task_id), blockSeq: Number(row.block_seq) }));
   }
 
+  isSideArchived(id: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM handoff_side_removals WHERE side_id=?').get(id);
+  }
+
   acquireResume(actor: string, sessionId: string, consumer: string, now = Date.now()): boolean {
     return this.transaction(() => {
-      if (this.db.prepare('SELECT 1 FROM handoff_side_removals WHERE side_id=?').get(actor)) return false;
+      if (this.isSideArchived(actor)) return false;
       if (!this.db.prepare("SELECT 1 FROM handoff_sides WHERE id=? AND session_id=?").get(actor, sessionId)) return false;
       this.db.prepare("INSERT OR IGNORE INTO handoff_resume_state(side_id) VALUES(?)").run(actor);
       return this.db.prepare(`UPDATE handoff_resume_state SET consumer=?,lease_until=? WHERE side_id=? AND enabled=1
@@ -718,7 +738,10 @@ export class HandoffStore {
 
   setResumeEnabled(actor: string, enabled: boolean, reason: string | null = null, requestedByUser = false): void {
     this.transaction(() => {
-      if (enabled && this.db.prepare('SELECT 1 FROM handoff_side_removals WHERE side_id=?').get(actor)) throw new Error('Side was removed; start a new Pi session to join again');
+      if (this.isSideArchived(actor)) {
+        if (enabled) throw new Error('Side was removed (archived); start a new Pi session to join again');
+        return;
+      }
       const previous = this.db.prepare("SELECT enabled,ack_seq FROM handoff_resume_state WHERE side_id=?").get(actor);
       this.db.prepare(`INSERT INTO handoff_resume_state(side_id,enabled,reason) VALUES(?,?,?)
         ON CONFLICT(side_id) DO UPDATE SET enabled=excluded.enabled,reason=excluded.reason`).run(actor, Number(enabled), reason);
@@ -848,28 +871,17 @@ export class HandoffStore {
   removeSide(actor: Side, targetId: string, expectedSessionId: string, reason: string): Side {
     text(targetId, 'Side id', 256); text(expectedSessionId, 'Expected session id', 256); text(reason, 'Removal reason', 2000);
     return this.transaction(() => {
-      const current = this.currentSides().find(side => side.id === actor.id);
+      const target = this.sideById(targetId, true);
+      const current = target?.id === actor.id && target.removedAt ? target : this.currentSides().find(side => side.id === actor.id);
       if (!current || current.sessionId !== actor.sessionId) throw new Error('Current side ownership has changed');
-      const target = this.sideById(targetId);
       if (!target) throw new Error('Side not found; read cowork_sides again');
       if (target.sessionId !== expectedSessionId) throw new Error('Side ownership changed; read cowork_sides again');
-      if (this.list(target.id, { activeOnly: true, limit: 1 }).tasks.length) throw new Error('Side still has unclosed sent or received tasks; finish their review first');
-      if (this.actionRows('active', 'a.owner=?', target.id).length) throw new Error('Side still owns tracked prerequisite actions; finish or reassign them before removing the side');
-      if (this.db.prepare("SELECT 1 FROM handoff_workspaces WHERE owner=? AND state='active' LIMIT 1").get(target.id)) throw new Error('Side still owns an active workspace; reconcile and safely retire it before removing the side');
-      const state = this.db.prepare('SELECT enabled,consumer,lease_until FROM handoff_resume_state WHERE side_id=?').get(target.id);
-      if (target.id === actor.id) {
-        if (target.pid !== actor.pid || target.pid !== process.pid) throw new Error('Current side is being used by another process');
-        if (!state || state.enabled) throw new Error('Pause this side with /cowork auto off before removing it');
-      } else {
-        try { process.kill(target.pid, 0); throw new Error('Side process is still running; stop it or remove the current side from its own Pi'); }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
-      }
-      if (state?.consumer && Number(state.lease_until) > Date.now()) throw new Error('Side still has a resume consumer; wait for it to stop before removal');
+      if (target.removedAt) return target;
       const at = new Date().toISOString();
       this.db.prepare('INSERT INTO handoff_side_removals(side_id,session_id,actor,reason,at) VALUES(?,?,?,?,?)').run(target.id, target.sessionId, actor.id, reason, at);
       this.db.prepare("UPDATE handoff_side_bindings SET session_id=NULL WHERE side_id=?").run(target.id);
       this.db.prepare("UPDATE handoff_side_sessions SET released_at=? WHERE side_id=? AND session_id=?").run(at,target.id,target.sessionId);
-      this.db.prepare("INSERT INTO handoff_resume_state(side_id,enabled,reason) VALUES(?,0,?) ON CONFLICT(side_id) DO UPDATE SET enabled=0,consumer=NULL,lease_until=0,reason=excluded.reason").run(target.id, 'Side removed');
+      this.db.prepare("INSERT INTO handoff_resume_state(side_id,enabled,reason) VALUES(?,0,?) ON CONFLICT(side_id) DO UPDATE SET enabled=0,consumer=NULL,lease_until=0,reason=excluded.reason").run(target.id, '侧已归档');
       return { ...target, removedAt: at };
     });
   }
@@ -907,7 +919,7 @@ export class HandoffStore {
   }
 
   sideForHumanUi(id: string) {
-    const side = this.sideById(id);
+    const side = this.sideById(id, true);
     if (!side) throw new Error('Side not found; refresh the side directory');
     const openTasks = Number(this.db.prepare(`SELECT COUNT(*) AS total FROM handoff_tasks t
       WHERE (creator=? OR assignee=?) AND COALESCE((SELECT kind FROM handoff_task_events
@@ -923,17 +935,16 @@ export class HandoffStore {
     const query = options.query === undefined ? '' : text(options.query, 'query', 256);
     const scope = options.scope ?? 'current';
     const scopeSql = scope === 'current'
-      ? 'AND EXISTS(SELECT 1 FROM handoff_side_bindings cb WHERE cb.side_id=s.id AND cb.session_id IS NOT NULL)'
+      ? 'AND r.side_id IS NULL AND EXISTS(SELECT 1 FROM handoff_side_bindings cb WHERE cb.side_id=s.id AND cb.session_id IS NOT NULL)'
       : scope === 'history'
         ? 'AND NOT EXISTS(SELECT 1 FROM handoff_side_bindings hb WHERE hb.side_id=s.id AND hb.session_id IS NOT NULL)'
         : '';
-    const base = `FROM handoff_sides s WHERE s.id>? ${scopeSql}
-      AND NOT EXISTS(SELECT 1 FROM handoff_side_removals r WHERE r.side_id=s.id)
+    const base = `FROM handoff_sides s LEFT JOIN handoff_side_removals r ON r.side_id=s.id WHERE s.id>? ${scopeSql}
       AND (instr(lower(s.name),lower(?))>0 OR instr(lower(s.id),lower(?))>0)`;
-    const rows = this.db.prepare(`SELECT s.* ${base} ORDER BY s.id LIMIT ?`).all(after, query, query, limit + 1);
+    const rows = this.db.prepare(`SELECT s.*,r.at AS removed_at ${base} ORDER BY s.id LIMIT ?`).all(after, query, query, limit + 1);
     const hasMore = rows.length > limit;
     if (hasMore) rows.pop();
-    const sides = rows.map(row => ({ id: String(row.id), name: String(row.name), sessionId: String(row.session_id), pid: Number(row.pid), worktree: String(row.worktree), branch: String(row.branch) }));
+    const sides = rows.map(row => ({ id: String(row.id), name: String(row.name), sessionId: String(row.session_id), pid: Number(row.pid), worktree: String(row.worktree), branch: String(row.branch), ...(row.removed_at ? { removedAt: String(row.removed_at) } : {}) }));
     const counts = this.db.prepare(`SELECT COUNT(*) AS total ${base}`).get('', query, query)!;
     return { sides, nextAfter: hasMore ? sides.at(-1)!.id : null, total: Number(counts.total), matched: Number(counts.total) };
   }
@@ -984,10 +995,11 @@ export class HandoffStore {
   private actionRows(scope: 'active' | number, where: 'a.owner=? OR t.assignee=?' | 'a.id=?' | 'a.owner=?' | '1', ...params: (string | number)[]) {
     const eventSeq = scope === 'active' ? Number.MAX_SAFE_INTEGER : scope;
     return this.db.prepare(`SELECT a.*,t.assignee, owner.name AS owner_name, owner.pid, requester.name AS requester_name,
-      binding.session_id AS bound_session,s.enabled,r.seq AS result_seq,r.data_json AS result
+      binding.session_id AS bound_session, archived.at AS archived_at,s.enabled,r.seq AS result_seq,r.data_json AS result
       FROM handoff_blocker_actions a JOIN handoff_tasks t ON t.id=a.task_id
       JOIN handoff_sides owner ON owner.id=a.owner JOIN handoff_sides requester ON requester.id=t.assignee
       LEFT JOIN handoff_side_bindings binding ON binding.side_id=a.owner
+      LEFT JOIN handoff_side_removals archived ON archived.side_id=a.owner
       LEFT JOIN handoff_resume_state s ON s.side_id=a.owner
       LEFT JOIN handoff_task_events r ON r.seq=(SELECT MAX(e.seq) FROM handoff_task_events e
         WHERE e.task_id=a.task_id AND e.kind='action_result' AND json_extract(e.data_json,'$.actionId')=a.id AND e.seq<=?)
@@ -1007,8 +1019,8 @@ export class HandoffStore {
     const effective = inherited.map(r => priority(r.priority)).reduce<TaskPriority>((max, value) => priorityRank[value] > priorityRank[max] ? value : max, 'low');
     const result = row.result === null ? undefined : JSON.parse(String(row.result)) as { status: 'ready' | 'waiting'; evidence: string; dependencyId?: number; observedSeq?: number };
     const dependencyChanged = result?.dependencyId !== undefined && this.dependencyRevision(result.dependencyId, through) > (result.observedSeq ?? 0);
-    let ownerAvailability: BlockerAction['ownerAvailability'] = 'offline';
-    if (row.bound_session) {
+    let ownerAvailability: BlockerAction['ownerAvailability'] = row.archived_at ? 'archived' : 'offline';
+    if (row.bound_session && !row.archived_at) {
       try { process.kill(Number(row.pid), 0); ownerAvailability = row.enabled === 0 ? 'paused' : 'available'; }
       catch (error) { if ((error as NodeJS.ErrnoException).code === 'EPERM') ownerAvailability = row.enabled === 0 ? 'paused' : 'available'; }
     }
