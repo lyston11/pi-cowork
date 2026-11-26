@@ -1,0 +1,514 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import piCowork from "../index.ts";
+import { parseWslLocation, toWslPath } from "../agy/paths.ts";
+import { CoworkMcpServer } from "../agy/mcp-server.ts";
+import { handleAgyHook } from "../agy/hook-worker.ts";
+import { waitForCoworkResume } from "../agy/wait-resume.ts";
+
+const repoRoot = resolve(import.meta.dirname, "..");
+
+function initGitPair(baseDir: string) {
+  const origin = join(baseDir, "origin.git");
+  const piRoot = join(baseDir, "pi-checkout");
+  const agyRoot = join(baseDir, "agy-checkout");
+  execFileSync("git", ["init", "--bare", "-b", "main", origin], { stdio: "ignore" });
+  execFileSync("git", ["clone", origin, piRoot], { stdio: "ignore" });
+  writeFileSync(join(piRoot, "README.md"), "# demo\n");
+  execFileSync("git", ["add", "README.md"], { cwd: piRoot, stdio: "ignore" });
+  execFileSync("git", ["-c", "user.name=Pi Test", "-c", "user.email=pi@example.invalid", "commit", "-m", "initial"], { cwd: piRoot, stdio: "ignore" });
+  execFileSync("git", ["push", "-u", "origin", "main"], { cwd: piRoot, stdio: "ignore" });
+  execFileSync("git", ["clone", origin, agyRoot], { stdio: "ignore" });
+  execFileSync("git", ["config", "--local", "pi-cowork.enabled", "true"], { cwd: piRoot, stdio: "ignore" });
+  execFileSync("git", ["config", "--local", "pi-cowork.enabled", "true"], { cwd: agyRoot, stdio: "ignore" });
+  return { origin, piRoot, agyRoot };
+}
+
+test("paths helper normalizes Windows UNC WSL paths, file URIs, drive letters, and POSIX paths", () => {
+  assert.deepEqual(
+    parseWslLocation("\\\\wsl.localhost\\Ubuntu\\home\\edy\\projects\\pi-cowork\\"),
+    { distro: "Ubuntu", wslPath: "/home/edy/projects/pi-cowork" },
+  );
+  assert.deepEqual(
+    parseWslLocation("file://wsl.localhost/Ubuntu/home/edy/projects/pi-cowork"),
+    { distro: "Ubuntu", wslPath: "/home/edy/projects/pi-cowork" },
+  );
+  assert.equal(toWslPath("C:\\Users\\Administrator\\work\\repo"), "/mnt/c/Users/Administrator/work/repo");
+  assert.equal(toWslPath("/home/edy/projects/pi-cowork/"), "/home/edy/projects/pi-cowork");
+});
+
+test("MCP server and hooks stay completely inert on disabled repositories and prevent session spoofing", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "pi-agy-disabled-"));
+  const state = mkdtempSync(join(tmpdir(), "pi-agy-disabled-state-"));
+  const previousState = process.env.PI_COWORK_STATE_DIR;
+  process.env.PI_COWORK_STATE_DIR = state;
+  const server = new CoworkMcpServer();
+  try {
+    // Non-Git directory and disabled Git repo must create zero SQLite channels.
+    assert.deepEqual(await handleAgyHook({ hookEventName: "SessionStart", conversationId: "c1", cwd: temp }), {});
+    assert.deepEqual(await handleAgyHook({ hookEventName: "Stop", conversationId: "c1", cwd: temp, terminationReason: "NO_TOOL_CALL" }), { decision: "stop" });
+    const uninitCall = await server.callTool("cowork_list", { __agySession: { conversationId: "c1", cwd: temp } });
+    assert.equal(uninitCall.isError, true);
+    assert.match(uninitCall.content[0].text, /not enabled/);
+
+    execFileSync("git", ["init", "-b", "main"], { cwd: temp, stdio: "ignore" });
+    const disabledCall = await server.callTool("cowork_list", { __agySession: { conversationId: "c1", cwd: temp } });
+    assert.equal(disabledCall.isError, true);
+    assert.deepEqual(readdirSync(state), [], "disabled repositories must never create channel databases");
+
+    // Missing __agySession must be rejected.
+    const missingSession = await server.callTool("cowork_list", {});
+    assert.equal(missingSession.isError, true);
+    assert.match(missingSession.content[0].text, /Missing host session binding/);
+
+    // Schema normalization: no raw "const" keywords remain, and __agySession is declared on model tools.
+    const tools = server.listTools();
+    const appOnlyTools = tools.filter((t: any) => JSON.stringify(t._meta?.ui?.visibility) === '["app"]');
+    const modelTools = tools.filter((t: any) => !t._meta?.ui?.visibility);
+    assert.equal(modelTools.length, 28);
+    assert.equal(appOnlyTools.length, 4);
+    assert(modelTools.some((t) => t.name === "cowork_init_rules"));
+    const boardTool: any = modelTools.find((t) => t.name === "cowork_board");
+    assert.equal(boardTool?._meta?.ui?.resourceUri, "ui://cowork/board.html");
+    assert.equal(boardTool?._meta?.["com.google.antigravity/ui"]?.entrypoints?.[0]?.type, "aux_pane");
+    const serializedSchemas = JSON.stringify(tools.map((t) => t.inputSchema));
+    assert.doesNotMatch(serializedSchemas, /"const":/);
+    for (const tool of modelTools) {
+      assert.ok((tool.inputSchema as any).properties.__agySession);
+    }
+
+    // PreToolUse bridge overwrites spoofed __agySession on cowork_* tools and ignores other tools.
+    const bridgePath = join(repoRoot, "agy", "hook-bridge.mjs");
+    const nonCowork = spawnSync(process.execPath, [bridgePath], {
+      input: JSON.stringify({
+        hookEventName: "PreToolUse",
+        conversationId: "real-conv",
+        cwd: "\\\\wsl.localhost\\Ubuntu\\home\\edy\\projects\\pi-cowork",
+        toolCall: { id: "1", name: "run_command", args: { CommandLine: "ls" } },
+      }),
+      encoding: "utf8",
+    });
+    assert.equal(nonCowork.status, 0);
+    assert.deepEqual(JSON.parse(nonCowork.stdout), { decision: "allow" });
+
+    const spoofAttempt = spawnSync(process.execPath, [bridgePath], {
+      input: JSON.stringify({
+        hookEventName: "PreToolUse",
+        conversationId: "real-conv-id",
+        cwd: "\\\\wsl.localhost\\Ubuntu\\tmp\\demo-repo",
+        toolCall: {
+          id: "2",
+          name: "mcp_pi-cowork_cowork_list",
+          args: { activeOnly: true, __agySession: { conversationId: "spoofed-other-side", cwd: "/wrong" } },
+        },
+      }),
+      encoding: "utf8",
+    });
+    assert.equal(spoofAttempt.status, 0);
+    assert.deepEqual(JSON.parse(spoofAttempt.stdout), {
+      decision: "allow",
+      overwrite: {
+        __agySession: {
+          conversationId: "real-conv-id",
+          cwd: "/tmp/demo-repo",
+        },
+      },
+    });
+
+    const lazySpoofAttempt = spawnSync(process.execPath, [bridgePath], {
+      input: JSON.stringify({
+        hookEventName: "PreToolUse",
+        conversationId: "real-conv-lazy",
+        cwd: "\\\\wsl.localhost\\Ubuntu\\tmp\\demo-repo",
+        toolCall: {
+          id: "3",
+          name: "call_mcp_tool",
+          args: {
+            ServerName: "pi-cowork_pi-cowork",
+            ToolName: "cowork_list",
+            Arguments: { activeOnly: true, __agySession: { conversationId: "spoofed", cwd: "/bad" } },
+          },
+        },
+      }),
+      encoding: "utf8",
+    });
+    assert.equal(lazySpoofAttempt.status, 0);
+    assert.deepEqual(JSON.parse(lazySpoofAttempt.stdout), {
+      decision: "allow",
+      overwrite: {
+        Arguments: {
+          activeOnly: true,
+          __agySession: {
+            conversationId: "real-conv-lazy",
+            cwd: "/tmp/demo-repo",
+          },
+        },
+      },
+    });
+  } finally {
+    await server.shutdown();
+    if (previousState === undefined) delete process.env.PI_COWORK_STATE_DIR;
+    else process.env.PI_COWORK_STATE_DIR = previousState;
+    rmSync(temp, { recursive: true, force: true });
+    rmSync(state, { recursive: true, force: true });
+  }
+});
+
+test("end-to-end collaboration between a Pi side and an Antigravity MCP stdio side with reactive wakeup and serial integration", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "pi-agy-e2e-"));
+  const state = mkdtempSync(join(tmpdir(), "pi-agy-e2e-state-"));
+  const previousCwd = process.cwd();
+  const previousState = process.env.PI_COWORK_STATE_DIR;
+  process.env.PI_COWORK_STATE_DIR = state;
+
+  const { piRoot, agyRoot } = initGitPair(temp);
+  const piTools = new Map<string, any>();
+  const piHandlers = new Map<string, Function>();
+
+  // Spawn real MCP server over stdio.
+  const mcpChild = spawn(process.execPath, [join(repoRoot, "agy", "mcp-server.ts")], {
+    env: { ...process.env, PI_COWORK_STATE_DIR: state },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  let nextRpcId = 1;
+  const pendingRpc = new Map<number, (msg: any) => void>();
+  let stdoutBuf = "";
+  mcpChild.stdout.setEncoding("utf8");
+  mcpChild.stdout.on("data", (chunk: string) => {
+    stdoutBuf += chunk;
+    let idx: number;
+    while ((idx = stdoutBuf.indexOf("\n")) !== -1) {
+      const line = stdoutBuf.slice(0, idx).trim();
+      stdoutBuf = stdoutBuf.slice(idx + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (typeof msg.id === "number" && pendingRpc.has(msg.id)) {
+        const resolveRpc = pendingRpc.get(msg.id)!;
+        pendingRpc.delete(msg.id);
+        resolveRpc(msg);
+      }
+    }
+  });
+
+  const rpc = (method: string, params?: unknown): Promise<any> =>
+    new Promise((done) => {
+      const id = nextRpcId++;
+      pendingRpc.set(id, done);
+      mcpChild.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+
+  const agyCall = async (convId: string, cwd: string, name: string, args: Record<string, unknown> = {}) => {
+    const resp = await rpc("tools/call", {
+      name,
+      arguments: { ...args, __agySession: { conversationId: convId, cwd } },
+    });
+    assert.equal(resp.error, undefined);
+    return { isError: !!resp.result.isError, body: resp.result.isError ? resp.result.content[0].text : JSON.parse(resp.result.content[0].text) };
+  };
+
+  try {
+    process.chdir(piRoot);
+    piCowork({
+      registerTool: (tool: any) => piTools.set(tool.name, tool),
+      registerCommand: () => {},
+      on: (name: string, fn: Function) => piHandlers.set(name, fn),
+    } as any);
+    const piCtx = { sessionManager: { getSessionId: () => "pi-session-1", getSessionName: () => "Pi Lead" }, mode: "rpc", isIdle: () => true, hasPendingMessages: () => false, ui: { notify() {}, getEditorText: () => "" } };
+    const piExec = async (name: string, args: Record<string, unknown>) =>
+      JSON.parse((await piTools.get(name).execute("call", args, undefined, undefined, piCtx)).content[0].text);
+
+    // 1. Initialize MCP server and register both sides.
+    const initResp = await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "agy-test", version: "1.0" } });
+    assert.equal(initResp.result.serverInfo.name, "pi-cowork-agy");
+    mcpChild.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+
+    const agyIdentity = (await agyCall("agy-conv-main", agyRoot, "cowork_identity", { name: "Antigravity 实现侧" })).body.self;
+    const piIdentity = (await piExec("cowork_identity", { name: "Pi 架构侧" })).self;
+    assert.notEqual(agyIdentity.id, piIdentity.id);
+
+    // Install rules via cowork_init_rules on agyRoot.
+    const rulesInstalled = await agyCall("agy-conv-main", agyRoot, "cowork_init_rules", {});
+    assert.equal(rulesInstalled.isError, false);
+    assert.equal(rulesInstalled.body.changed, true);
+    assert.match(readFileSync(join(agyRoot, "AGENTS.md"), "utf8"), /PI-COWORK:START/);
+    execFileSync("git", ["checkout", "--", "."], { cwd: agyRoot, stdio: "ignore" });
+    rmSync(join(agyRoot, "AGENTS.md"), { force: true });
+
+    // 2. Start reactive wakeup watcher for Antigravity before Pi delegates work.
+    const watcherPromise = waitForCoworkResume({ cwd: agyRoot, sessionId: "agy-conv-main", timeoutSeconds: 10, pollMs: 50 });
+    await new Promise((r) => setTimeout(r, 120));
+
+    // While watcher holds the lease, Stop hook must yield ("stop") instead of stealing the cursor.
+    const stopWhileWatching = await handleAgyHook({
+      hookEventName: "Stop",
+      conversationId: "agy-conv-main",
+      cwd: agyRoot,
+      terminationReason: "NO_TOOL_CALL",
+    });
+    assert.deepEqual(stopWhileWatching, { decision: "stop" });
+
+    // 3. Pi discovers Antigravity in cowork_sides and creates a code handoff task.
+    const discovered = await piExec("cowork_sides", { query: "Antigravity" });
+    assert.equal(discovered.sides[0].id, agyIdentity.id);
+    const created = (await piExec("cowork_create", {
+      to: agyIdentity.id,
+      subject: "Add feature.txt",
+      body: "Create feature.txt with hello cowork",
+      items: ["Write feature.txt and commit on task branch"],
+      priority: "high",
+      requiresIntegration: true,
+    })).task;
+
+    // Watcher wakes immediately with the targeted created plan!
+    const wakeResult = await watcherPromise;
+    assert.equal(wakeResult.status, "events");
+    assert.match(wakeResult.message!, new RegExp(`#${created.id} created：承接方读取任务`));
+
+    // 4. Multi-conversation isolation: another Antigravity conversation cannot read or list the task.
+    const otherList = await agyCall("agy-conv-other", agyRoot, "cowork_list", { activeOnly: true });
+    assert.deepEqual(otherList.body.tasks, []);
+    const otherRead = await agyCall("agy-conv-other", agyRoot, "cowork_read", { id: created.id });
+    assert.equal(otherRead.isError, true);
+    assert.match(otherRead.body, /not found or not visible/);
+
+    // 5. Antigravity implements on a task branch, registers workspace, checks item, and completes delivery.
+    execFileSync("git", ["switch", "-c", "task/agy-feature"], { cwd: agyRoot, stdio: "ignore" });
+    const wsReg = await agyCall("agy-conv-main", agyRoot, "cowork_workspace", { action: "register", tasks: [created.id] });
+    assert.equal(wsReg.isError, false);
+    writeFileSync(join(agyRoot, "feature.txt"), "hello cowork\n");
+    execFileSync("git", ["add", "feature.txt"], { cwd: agyRoot, stdio: "ignore" });
+    execFileSync("git", ["-c", "user.name=Antigravity", "-c", "user.email=agy@example.invalid", "commit", "-m", "feat: add feature.txt"], { cwd: agyRoot, stdio: "ignore" });
+    const commit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: agyRoot, encoding: "utf8" }).trim();
+    // Push task branch or share object to origin so independent piRoot clone can fetch & review the commit.
+    execFileSync("git", ["push", "origin", "task/agy-feature"], { cwd: agyRoot, stdio: "ignore" });
+
+    assert.equal((await agyCall("agy-conv-main", agyRoot, "cowork_check", { id: created.id, item: 1, checked: true })).isError, false);
+    const completed = await agyCall("agy-conv-main", agyRoot, "cowork_complete", {
+      id: created.id,
+      commit,
+      summary: "Implemented feature.txt",
+    });
+    assert.equal(completed.isError, false);
+    assert.equal(completed.body.task.state, "completed");
+
+    // 6. Pi fetches commit, configures integration policy, queues cowork_integrate, waits for push, and closes!
+    execFileSync("git", ["fetch", "origin", "task/agy-feature"], { cwd: piRoot, stdio: "ignore" });
+    const fullTaskOnPi = (await piExec("cowork_read", { id: created.id })).task;
+    const baseline = (await piExec("cowork_integration_policy", {})).remote;
+    const checks = [{ command: process.execPath, args: ["-e", "const fs=require('node:fs'); if(fs.readFileSync('feature.txt','utf8').trim()!=='hello cowork') process.exit(1);"] }];
+    await piExec("cowork_integration_policy", { baseline, checks, note: "Verified baseline and feature.txt check" });
+    await piExec("cowork_integrate", {
+      id: created.id,
+      commit,
+      reviewedBase: fullTaskOnPi.delivery.base,
+      checks,
+      note: "Reviewed diff from base to tip",
+    });
+
+    // Wait for IntegrationWorker to merge, check, and push to origin/main.
+    let pushedTask: any;
+    for (let i = 0; i < 60; i++) {
+      pushedTask = (await piExec("cowork_read", { id: created.id })).task;
+      if (pushedTask.integration?.state === "pushed") break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.equal(pushedTask?.integration?.state, "pushed");
+    const closed = (await piExec("cowork_close", { id: created.id, commit, note: `Integrated as ${pushedTask.integration.mainCommit}` })).task;
+    assert.equal(closed.state, "closed");
+  } finally {
+    mcpChild.stdin.end();
+    await new Promise((r) => mcpChild.once("exit", r));
+    await piHandlers.get("session_shutdown")?.();
+    process.chdir(previousCwd);
+    if (previousState === undefined) delete process.env.PI_COWORK_STATE_DIR;
+    else process.env.PI_COWORK_STATE_DIR = previousState;
+    rmSync(temp, { recursive: true, force: true });
+    rmSync(state, { recursive: true, force: true });
+  }
+});
+
+test("SessionStart and Stop hooks inject rules, continue on peer events, deduplicate checkpoints, and pause on cancel", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "pi-agy-hooks-"));
+  const state = mkdtempSync(join(tmpdir(), "pi-agy-hooks-state-"));
+  const previousState = process.env.PI_COWORK_STATE_DIR;
+  process.env.PI_COWORK_STATE_DIR = state;
+  const server = new CoworkMcpServer();
+
+  try {
+    const { piRoot, agyRoot } = initGitPair(temp);
+    const bridgePath = join(repoRoot, "agy", "hook-bridge.mjs");
+    const runBridge = (payload: Record<string, unknown>) => {
+      const out = spawnSync(process.execPath, [bridgePath], {
+        input: JSON.stringify(payload),
+        env: { ...process.env, PI_COWORK_STATE_DIR: state, PI_COWORK_WSL_ROOT: repoRoot },
+        encoding: "utf8",
+      });
+      assert.equal(out.status, 0, out.stderr);
+      return JSON.parse(out.stdout);
+    };
+
+    // 1. SessionStart injects startup message + runtime rules.
+    const sessionStart = runBridge({
+      hookEventName: "SessionStart",
+      conversationId: "agy-hook-conv",
+      workspacePaths: [agyRoot],
+    });
+    const sysMsg = sessionStart.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+    assert.match(sysMsg, /\[Pi CoWork · Antigravity 侧已就绪\]/);
+    assert.match(sysMsg, /Reactive Wakeup/);
+
+    const agySide = JSON.parse((await server.callTool("cowork_identity", { __agySession: { conversationId: "agy-hook-conv", cwd: agyRoot } })).content[0].text).self;
+    await server.callTool("cowork_create", {
+      to: agySide.id,
+      subject: "Hook resume verification",
+      body: "Verify Stop hook continuation",
+      items: ["check"],
+      requiresIntegration: false,
+      __agySession: { conversationId: "peer-pi-conv", cwd: piRoot },
+    });
+
+    // 2. First Stop consumes the 'created' peer event and returns decision: "continue".
+    const firstStop = runBridge({
+      hookEventName: "Stop",
+      conversationId: "agy-hook-conv",
+      cwd: agyRoot,
+      terminationReason: "NO_TOOL_CALL",
+      continuationActive: false,
+    });
+    assert.equal(firstStop.decision, "continue");
+    assert.match(firstStop.reason, /#1 created：承接方读取任务/);
+
+    // 3. If a new turn stops without resolving or blocking #1, checkpoint fires ONCE...
+    const checkpointStop = runBridge({
+      hookEventName: "Stop",
+      conversationId: "agy-hook-conv",
+      cwd: agyRoot,
+      terminationReason: "NO_TOOL_CALL",
+      continuationActive: false,
+    });
+    assert.equal(checkpointStop.decision, "continue");
+    assert.match(checkpointStop.reason, /#1 checkpoint：必须重读/);
+
+    // ...and never loops on the same unchanged revision!
+    const noLoopStop = runBridge({
+      hookEventName: "Stop",
+      conversationId: "agy-hook-conv",
+      cwd: agyRoot,
+      terminationReason: "NO_TOOL_CALL",
+      continuationActive: false,
+    });
+    assert.deepEqual(noLoopStop, { decision: "stop" });
+
+    // 4. USER_CANCELED pauses auto-resume persistently until re-enabled.
+    const cancelStop = runBridge({
+      hookEventName: "Stop",
+      conversationId: "agy-hook-conv",
+      cwd: agyRoot,
+      terminationReason: "USER_CANCELED",
+    });
+    assert.deepEqual(cancelStop, { decision: "stop" });
+    const pausedStatus = JSON.parse((await server.callTool("cowork_auto", { __agySession: { conversationId: "agy-hook-conv", cwd: agyRoot } })).content[0].text);
+    assert.equal(pausedStatus.autoResume.enabled, false);
+    assert.match(pausedStatus.autoResume.reason, /中止/);
+
+    const restoredStatus = JSON.parse((await server.callTool("cowork_auto", { enabled: true, __agySession: { conversationId: "agy-hook-conv", cwd: agyRoot } })).content[0].text);
+    assert.equal(restoredStatus.autoResume.enabled, true);
+  } finally {
+    await server.shutdown();
+    if (previousState === undefined) delete process.env.PI_COWORK_STATE_DIR;
+    else process.env.PI_COWORK_STATE_DIR = previousState;
+    rmSync(temp, { recursive: true, force: true });
+    rmSync(state, { recursive: true, force: true });
+  }
+});
+
+test("Phase 2 MCP App serves board.html resource, keeps project-wide data app-only, and supports UI actions and poll resume", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "pi-agy-app-"));
+  const state = mkdtempSync(join(tmpdir(), "pi-agy-app-state-"));
+  const previousState = process.env.PI_COWORK_STATE_DIR;
+  process.env.PI_COWORK_STATE_DIR = state;
+  const server = new CoworkMcpServer();
+
+  try {
+    const { piRoot, agyRoot } = initGitPair(temp);
+
+    // 1. Resources list & read return valid MCP App HTML.
+    const initRes = await server.handleRpcMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+    assert.ok(initRes.result.capabilities.resources);
+    const listRes = await server.handleRpcMessage({ jsonrpc: "2.0", id: 2, method: "resources/list" });
+    assert.equal(listRes.result.resources[0].uri, "ui://cowork/board.html");
+    assert.equal(listRes.result.resources[0].mimeType, "text/html;profile=mcp-app");
+    const readRes = await server.handleRpcMessage({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "ui://cowork/board.html" } });
+    const html = readRes.result.contents[0].text;
+    assert.match(html, /^<!doctype html>/i);
+    assert(Buffer.byteLength(html, "utf8") < 10 * 1024 * 1024);
+
+    // 2. Create private task between side A and side B; side C opens cowork_board.
+    const sideB = JSON.parse((await server.callTool("cowork_identity", { name: "Data Side", __agySession: { conversationId: "conv-b", cwd: agyRoot } })).content[0].text).self;
+    await server.callTool("cowork_create", {
+      to: sideB.id,
+      subject: "Secret Migration",
+      body: "TOP-SECRET-BODY",
+      items: ["step 1"],
+      requiresIntegration: false,
+      __agySession: { conversationId: "conv-a", cwd: piRoot },
+    });
+
+    const boardForC = await server.callTool("cowork_board", { view: "tasks", __agySession: { conversationId: "conv-c", cwd: agyRoot } });
+    assert.equal(boardForC.isError, undefined);
+    assert.doesNotMatch(boardForC.content[0].text, /Secret Migration|TOP-SECRET-BODY/, "model-visible cowork_board output must never leak unrelated tasks");
+    assert.equal(JSON.parse(boardForC.content[0].text).ownActiveTasks, 0);
+
+    // Side-pane "+" launch with empty arguments {} works using last recorded context.
+    const entrypointLaunch = await server.callTool("cowork_board", {});
+    assert.equal(entrypointLaunch.structuredContent?.enabled, true);
+    assert.equal(entrypointLaunch.structuredContent?.cwd, agyRoot);
+
+    // 3. App-only cowork_app_snapshot returns human project-wide overview + live sides.
+    const snapshot = await server.callTool("cowork_app_snapshot", { scope: "project" });
+    assert.equal(snapshot.isError, undefined);
+    const snapData: any = snapshot.structuredContent;
+    assert.equal(snapData.tasks.length, 1);
+    assert.equal(snapData.tasks[0].subject, "Secret Migration");
+    assert(snapData.sides.length >= 3);
+
+    // 4. App-only cowork_app_branches returns local main status and branch summary.
+    const branches = await server.callTool("cowork_app_branches", { cwd: agyRoot });
+    assert.equal(branches.isError, undefined);
+    assert.equal((branches.structuredContent as any).localMainStatus.state, "current");
+
+    // 5. App-only cowork_app_action renames & toggles auto-resume cleanly.
+    const renamed = await server.callTool("cowork_app_action", { cwd: agyRoot, action: "rename_side", name: "AGY Renamed" });
+    assert.equal(renamed.structuredContent?.ok, true);
+    const paused = await server.callTool("cowork_app_action", { cwd: agyRoot, action: "toggle_auto", enabled: false });
+    assert.equal((paused.structuredContent as any).autoResume.enabled, false);
+    await server.callTool("cowork_app_action", { cwd: agyRoot, action: "toggle_auto", enabled: true });
+
+    // 6. App-only cowork_app_poll_resume wakes the current side on new peer events.
+    const sideC = JSON.parse((await server.callTool("cowork_identity", { __agySession: { conversationId: "conv-c", cwd: agyRoot } })).content[0].text).self;
+    await server.callTool("cowork_create", {
+      to: sideC.id,
+      subject: "Wake Side C",
+      body: "Please inspect",
+      items: ["inspect"],
+      requiresIntegration: false,
+      __agySession: { conversationId: "conv-a", cwd: piRoot },
+    });
+    const polled = await server.callTool("cowork_app_poll_resume", { cwd: agyRoot, sideId: sideC.id });
+    assert.equal(polled.structuredContent?.hasEvents, true);
+    assert.match(String(polled.structuredContent?.message), /#2 created：承接方读取任务/);
+    const polledAgain = await server.callTool("cowork_app_poll_resume", { cwd: agyRoot, sideId: sideC.id });
+    assert.equal(polledAgain.structuredContent?.hasEvents, false);
+  } finally {
+    await server.shutdown();
+    if (previousState === undefined) delete process.env.PI_COWORK_STATE_DIR;
+    else process.env.PI_COWORK_STATE_DIR = previousState;
+    rmSync(temp, { recursive: true, force: true });
+    rmSync(state, { recursive: true, force: true });
+  }
+});

@@ -151,7 +151,8 @@ export class HandoffStore {
       });
       this.db.exec("PRAGMA busy_timeout=30000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
       // New tables preserve all V3 messages and any earlier board records unchanged.
-      this.db.exec(`
+      this.transaction(() => {
+        this.db.exec(`
         CREATE TABLE IF NOT EXISTS handoff_sides (
           id TEXT PRIMARY KEY,
           name TEXT NOT NULL,
@@ -261,6 +262,7 @@ export class HandoffStore {
       if (!(this.db.prepare("PRAGMA table_info(handoff_tasks)").all() as Array<{ name: string }>).some(column => column.name === "priority")) {
         this.db.exec("ALTER TABLE handoff_tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'");
       }
+      });
       this.transaction(() => {
         this.db.exec(`
           INSERT OR IGNORE INTO handoff_side_sessions(session_id,side_id,released_at)

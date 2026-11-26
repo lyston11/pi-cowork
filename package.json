@@ -18,6 +18,8 @@
   },
   "scripts": {
     "test": "node --test test/*.test.ts",
-    "install:user": "node ./install.mjs"
+    "install:user": "node ./install.mjs",
+    "install:agy": "node ./agy/install-plugin.mjs",
+    "build:agy-board": "npm --prefix agy/board-src run build"
   }
 }

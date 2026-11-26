@@ -3,8 +3,9 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { HandoffStore, type ResumeEvent } from "./store.ts";
 import type { Side } from "./types.ts";
 
-const messageType = "pi-cowork-resume";
-const actions: Record<ResumeEvent["kind"], string> = {
+export const RESUME_MESSAGE_TYPE = "pi-cowork-resume";
+const messageType = RESUME_MESSAGE_TYPE;
+export const RESUME_EVENT_ACTIONS: Record<ResumeEvent["kind"], string> = {
   created: "承接方读取任务，继续已授权工作，缺条件登记阻塞。",
   reopen: "承接方重读退回意见，按原授权修正。",
   blocked: "发起方复核阻塞回报、责任和独立可做部分；补内部输入或报告外部条件，不能代他侧解除阻塞。",
@@ -20,6 +21,19 @@ const actions: Record<ResumeEvent["kind"], string> = {
   cancel: "任务已正式取消：停止该任务的后续实施，不重开、不继续交付；代码和历史保留。相关依赖重新核对，不能把取消当成产物已交付。",
   checkpoint: "必须重读指定未收口任务，即使摘要未变；核对相关依赖、授权和实际阻塞。userRequestNeedsReview 表示旧用户请求须由 Agent 复核：已有授权内自行继续，内部依赖由责任侧处理；仅本人操作或缺失输入才保留用户请求；旧审批等待由 Agent 撤下并自行处理，不再转交用户批准。",
 };
+
+export const RESUME_GUIDANCE = '前后用 cowork_list(activeOnly=true) 查完分页；动作先用 cowork_action 读取，任务事件先用 cowork_read 核对原任务及必要依赖。按优先级处理已具备条件的动作和任务；其余只读新增、变化或仍可执行项。未变等待项不重读全文；未知基线补查。不扩权、不轮询、不自行制造续跑。';
+
+export function formatResumeMessage(events: ResumeEvent[]): string {
+  const groups = new Map<ResumeEvent['kind'], string[]>();
+  for (const event of events) {
+    const ids = groups.get(event.kind) ?? [];
+    ids.push(event.actionId === undefined ? `#${event.taskId}` : `A${event.actionId}（#${event.taskId}）`);
+    groups.set(event.kind, ids);
+  }
+  const plan = [...groups].map(([kind, ids]) => `${ids.join('、')} ${kind}：${RESUME_EVENT_ACTIONS[kind]}`).join('\n');
+  return `CoWork 事件定向续跑：\n${plan}\n${RESUME_GUIDANCE}`;
+}
 
 // One consumer per side. Peer events and bounded task checkpoints are durable;
 // unchanged unfinished work cannot schedule an endless model loop.
@@ -161,18 +175,10 @@ export class EventResume {
         return;
       }
       this.reconcile = false;
-      const groups = new Map<ResumeEvent['kind'], string[]>();
-      for (const event of batch.events) {
-        const ids = groups.get(event.kind) ?? [];
-        ids.push(event.actionId === undefined ? `#${event.taskId}` : `A${event.actionId}（#${event.taskId}）`);
-        groups.set(event.kind, ids);
-      }
-      const plan = [...groups].map(([kind, ids]) => `${ids.join('、')} ${kind}：${actions[kind]}`).join('\n');
-      const guidance = '前后用 cowork_list(activeOnly=true) 查完分页；动作先用 cowork_action 读取，任务事件先用 cowork_read 核对原任务及必要依赖。按优先级处理已具备条件的动作和任务；其余只读新增、变化或仍可执行项。未变等待项不重读全文；未知基线补查。不扩权、不轮询、不自行制造续跑。';
       this.pending = { throughSeq: batch.throughSeq, at: Date.now() };
       this.pi.sendMessage({
         customType: messageType,
-        content: `CoWork 事件定向续跑：\n${plan}\n${guidance}`,
+        content: formatResumeMessage(batch.events),
         display: true,
         details: { sideId: this.self.id, dbPath: this.store.dbPath, consumer: this.consumer, throughSeq: batch.throughSeq,
           scope: 'targeted', events: batch.events.map(({ taskId, kind, actionId }) => ({ taskId, kind, ...(actionId === undefined ? {} : { actionId }) })) },
