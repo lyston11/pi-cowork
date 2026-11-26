@@ -384,7 +384,12 @@ function renderSidesTab(): string {
     ? `<div class="muted" style="text-align:center;">历史侧共匹配 ${snap.historyMatched} 条，当前展示前 ${sides.length} 条；请输入名称或 ID 进一步筛选。</div>`
     : "";
 
+  const staleServerBanner = !snap.sideCounts
+    ? `<div class="banner banner-danger"><strong>检测到后端 MCP Server 仍是旧进程</strong>：请打开左侧 Customizations → Pi CoWork 重启/刷新 MCP Server，或重启窗口后再点击右上角「刷新」，即可显示正确的当前绑定侧。</div>`
+    : "";
+
   return `
+    ${staleServerBanner}
     <div class="banner banner-info">
       <div><strong>当前共绑定 ${counts.currentTotal} 侧</strong>（启用 ${counts.availableCount} · 暂停 ${counts.pausedCount} · 离线 ${counts.offlineCount}）· 历史登记 ${counts.historyTotal} 侧</div>
       ${rosterHtml}

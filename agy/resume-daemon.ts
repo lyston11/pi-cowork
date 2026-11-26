@@ -166,6 +166,15 @@ export class ResumeDaemon {
           continue;
         }
 
+        // Keep active Antigravity sides marked alive with this live daemon PID
+        // when their original MCP server process has restarted.
+        let pidAlive = false;
+        try { process.kill(bound.pid, 0); pidAlive = true; }
+        catch (err) { if ((err as NodeJS.ErrnoException).code === "EPERM") pidAlive = true; }
+        if (!pidAlive) {
+          try { store.register({ ...bound, pid: process.pid }); } catch {}
+        }
+
         if (!store.resumeStatus(side.sideId).enabled) continue;
 
         if (!store.acquireResume(side.sideId, side.conversationId, this.consumer)) continue;
