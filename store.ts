@@ -1009,6 +1009,63 @@ export class HandoffStore {
     });
   }
 
+  archiveHistoryBatch(
+    actor: Side,
+    options: { query?: string; excludeIds?: string[]; reason?: string } = {},
+  ): { archivedCount: number; skippedAliveCount: number; remainingUnarchived: number } {
+    const query = options.query?.trim() ?? "";
+    const reason = text(options.reason ?? "Batch archived inactive historical sides", "Removal reason", 2000);
+    const excluded = new Set(options.excludeIds ?? []);
+    return this.transaction(() => {
+      const current = this.currentSides().find((side) => side.id === actor.id);
+      if (!current || current.sessionId !== actor.sessionId) throw new Error("Current side ownership has changed");
+      const candidates = this.db.prepare(`SELECT s.id,s.name,s.session_id,s.pid
+        FROM handoff_sides s
+        LEFT JOIN handoff_side_removals r ON r.side_id=s.id
+        WHERE r.side_id IS NULL
+          AND NOT EXISTS(SELECT 1 FROM handoff_side_bindings b WHERE b.side_id=s.id AND b.session_id IS NOT NULL)
+          AND (?='' OR instr(lower(s.name),lower(?))>0 OR instr(lower(s.id),lower(?))>0 OR instr(lower(s.session_id),lower(?))>0)
+        ORDER BY s.id`).all(query, query, query, query) as Array<{ id: string; name: string; session_id: string; pid: number }>;
+
+      const at = new Date().toISOString();
+      const insertRemoval = this.db.prepare("INSERT INTO handoff_side_removals(side_id,session_id,actor,reason,at) VALUES(?,?,?,?,?)");
+      const updateBinding = this.db.prepare("UPDATE handoff_side_bindings SET session_id=NULL WHERE side_id=?");
+      const updateSession = this.db.prepare("UPDATE handoff_side_sessions SET released_at=COALESCE(released_at,?) WHERE side_id=? AND session_id=?");
+      const upsertResume = this.db.prepare("INSERT INTO handoff_resume_state(side_id,enabled,routing_paused,reason) VALUES(?,0,1,?) ON CONFLICT(side_id) DO UPDATE SET enabled=0,routing_paused=1,consumer=NULL,lease_until=0,reason=excluded.reason");
+
+      let archivedCount = 0;
+      let skippedAliveCount = 0;
+      for (const row of candidates) {
+        if (excluded.has(row.id) || row.id === actor.id) {
+          skippedAliveCount++;
+          continue;
+        }
+        let alive = false;
+        const pid = Number(row.pid);
+        if (Number.isInteger(pid) && pid > 0) {
+          try { process.kill(pid, 0); alive = true; }
+          catch (err) { if ((err as NodeJS.ErrnoException).code === "EPERM") alive = true; }
+        }
+        if (alive) {
+          skippedAliveCount++;
+          continue;
+        }
+        insertRemoval.run(row.id, row.session_id, actor.id, reason, at);
+        updateBinding.run(row.id);
+        updateSession.run(at, row.id, row.session_id);
+        upsertResume.run(row.id, "侧已归档");
+        this.notifyPeersSideUnavailable(row.id, "archived");
+        archivedCount++;
+      }
+
+      const remaining = Number(this.db.prepare(`SELECT COUNT(*) AS total FROM handoff_sides s
+        LEFT JOIN handoff_side_removals r ON r.side_id=s.id
+        WHERE r.side_id IS NULL
+          AND NOT EXISTS(SELECT 1 FROM handoff_side_bindings b WHERE b.side_id=s.id AND b.session_id IS NOT NULL)`).get()!.total);
+      return { archivedCount, skippedAliveCount, remainingUnarchived: remaining };
+    });
+  }
+
   private sideById(id: string, includeRemoved = false): Side | undefined {
     const row = this.db.prepare(`SELECT s.*,b.session_id AS bound_session,r.at AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason
       FROM handoff_sides s
@@ -1052,8 +1109,53 @@ export class HandoffStore {
     const openTasks = Number(this.db.prepare(`SELECT COUNT(*) AS total FROM handoff_tasks t
       WHERE (creator=? OR assignee=?) AND COALESCE((SELECT kind FROM handoff_task_events
         WHERE task_id=t.id AND kind IN ('complete','close','reopen','cancel') ORDER BY seq DESC LIMIT 1),'reopen') NOT IN ('close','cancel')`).get(id, id)!.total);
+    const totalTasks = Number(this.db.prepare("SELECT COUNT(*) AS total FROM handoff_tasks WHERE creator=? OR assignee=?").get(id, id)!.total);
     const workspaces = Number(this.db.prepare("SELECT COUNT(*) AS total FROM handoff_workspaces WHERE owner=? AND state='active'").get(id)!.total);
-    return { side, openTasks, workspaces, autoResume: this.resumeStatus(id) };
+    return { side, openTasks, totalTasks, workspaces, autoResume: this.resumeStatus(id) };
+  }
+
+  historyPageForHumanUi(options: { filter?: "all" | "unarchived" | "archived"; query?: string; limit?: number } = {}): {
+    sides: Side[];
+    matched: number;
+    hasMore: boolean;
+    unarchivedTotal: number;
+    archivedTotal: number;
+  } {
+    const filter = options.filter === "unarchived" || options.filter === "archived" ? options.filter : "all";
+    const query = (options.query ?? "").trim();
+    const limit = options.limit === undefined ? 100 : Math.min(100, Math.max(1, options.limit));
+    const filterSql = filter === "unarchived"
+      ? "AND r.side_id IS NULL"
+      : filter === "archived"
+        ? "AND r.side_id IS NOT NULL"
+        : "";
+    const base = `FROM handoff_sides s
+      LEFT JOIN handoff_side_bindings b ON b.side_id=s.id
+      LEFT JOIN handoff_side_removals r ON r.side_id=s.id
+      LEFT JOIN handoff_resume_state rs ON rs.side_id=s.id
+      WHERE NOT EXISTS(SELECT 1 FROM handoff_side_bindings hb WHERE hb.side_id=s.id AND hb.session_id IS NOT NULL)`;
+    const counts = this.db.prepare(`SELECT
+      SUM(CASE WHEN r.side_id IS NULL THEN 1 ELSE 0 END) AS unarchived,
+      SUM(CASE WHEN r.side_id IS NOT NULL THEN 1 ELSE 0 END) AS archived
+      ${base}`).get() as { unarchived?: number | null; archived?: number | null };
+    const whereSql = `${base} ${filterSql}
+      AND (?='' OR instr(lower(s.name),lower(?))>0 OR instr(lower(s.id),lower(?))>0 OR instr(lower(s.session_id),lower(?))>0)`;
+    const matched = Number(this.db.prepare(`SELECT COUNT(*) AS total ${whereSql}`).get(query, query, query, query)!.total);
+    const rows = this.db.prepare(`SELECT s.*,b.session_id AS bound_session,r.at AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason,
+      CASE WHEN s.name NOT GLOB 'Pi [0-9]*' THEN 0 ELSE 1 END AS is_default_name,
+      CASE WHEN EXISTS(SELECT 1 FROM handoff_tasks t WHERE t.creator=s.id OR t.assignee=s.id) THEN 0 ELSE 1 END AS has_no_tasks
+      ${whereSql}
+      ORDER BY is_default_name ASC, has_no_tasks ASC, CASE WHEN r.side_id IS NULL THEN 0 ELSE 1 END ASC, r.at DESC, s.name ASC, s.id ASC
+      LIMIT ?`).all(query, query, query, query, limit + 1);
+    const hasMore = rows.length > limit;
+    if (hasMore) rows.pop();
+    return {
+      sides: rows.map((row) => this.sideFromRow(row as Record<string, unknown>)),
+      matched,
+      hasMore,
+      unarchivedTotal: Number(counts.unarchived ?? 0),
+      archivedTotal: Number(counts.archived ?? 0),
+    };
   }
 
   sidePage(options: SidePageOptions = {}): SidePage {

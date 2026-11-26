@@ -801,6 +801,32 @@ test("Sides tab never truncates bound sides behind >120 historical rows, and pau
       const postArchiveSnap: any = (await server.callTool("cowork_app_snapshot", { cwd: agyRoot, sideId: lead.id })).structuredContent;
       assert.equal(postArchiveSnap.sideCounts.currentTotal, 2);
       assert.equal(postArchiveSnap.sideCounts.historyTotal, 131);
+      assert.equal(postArchiveSnap.sideCounts.historyUnarchivedCount, 130);
+      assert.equal(postArchiveSnap.sideCounts.historyArchivedCount, 1);
+      assert.equal(postArchiveSnap.sides.find((e: any) => e.side.id === lead.id)?.clientKind, "antigravity");
+
+      // 7. Batch archive all 130 unarchived dead historical sides in one shot while leaving current bound sides untouched.
+      const batchRes = await server.callTool("cowork_app_action", {
+        cwd: agyRoot,
+        sideId: lead.id,
+        action: "archive_history_batch",
+        reason: "Batch archive test",
+      });
+      assert.equal(batchRes.isError, undefined);
+      assert.equal((batchRes.structuredContent as any).archivedCount, 130);
+      assert.equal((batchRes.structuredContent as any).remainingUnarchived, 0);
+
+      const afterBatchSnap: any = (await server.callTool("cowork_app_snapshot", { cwd: agyRoot, sideId: lead.id, sideScope: "history", historyFilter: "archived" })).structuredContent;
+      assert.equal(afterBatchSnap.sideCounts.currentTotal, 2);
+      assert.equal(afterBatchSnap.sideCounts.historyUnarchivedCount, 0);
+      assert.equal(afterBatchSnap.sideCounts.historyArchivedCount, 131);
+      assert.equal(afterBatchSnap.sides[0].clientKind, "antigravity");
+      assert.ok(afterBatchSnap.sides[0].side.sessionId);
+
+      // 8. MCP server shutdown must NOT release active Antigravity side bindings!
+      await server.shutdown();
+      assert.equal(directStore.sidePage({ scope: "current", limit: 10 }).total, 2);
+      assert.equal(directStore.sessionSide("conv-lead")?.id, lead.id);
     } finally {
       directStore.close();
     }

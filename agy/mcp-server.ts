@@ -1,5 +1,5 @@
 import { Type } from "typebox";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { resolveChannel, type ChannelInfo } from "../channel.ts";
@@ -197,6 +197,7 @@ export class CoworkMcpServer {
             scope: Type.Optional(Type.Union([Type.Literal("own"), Type.Literal("project")])),
             sort: Type.Optional(Type.Union([Type.Literal("pending"), Type.Literal("reviewed"), Type.Literal("id")])),
             sideScope: Type.Optional(Type.Union([Type.Literal("current"), Type.Literal("history")])),
+            historyFilter: Type.Optional(Type.Union([Type.Literal("all"), Type.Literal("unarchived"), Type.Literal("archived")])),
             sideQuery: Type.Optional(Type.String()),
             rememberChannel: Type.Optional(Type.Boolean()),
           }),
@@ -222,11 +223,13 @@ export class CoworkMcpServer {
               Type.Literal("toggle_auto"),
               Type.Literal("rename_side"),
               Type.Literal("archive_side"),
+              Type.Literal("archive_history_batch"),
               Type.Literal("sync_main"),
               Type.Literal("cleanup_branches"),
             ]),
             enabled: Type.Optional(Type.Boolean()),
             name: Type.Optional(Type.String()),
+            query: Type.Optional(Type.String()),
             targetId: Type.Optional(Type.String()),
             expectedSessionId: Type.Optional(Type.String()),
             reason: Type.Optional(Type.String()),
@@ -496,6 +499,7 @@ export class CoworkMcpServer {
       const requestedScope = input.scope === "own" ? "own" : "project";
       const sort = input.sort === "reviewed" || input.sort === "id" ? input.sort : "pending";
       const sideScope = input.sideScope === "history" ? "history" : "current";
+      const historyFilter = input.historyFilter === "unarchived" || input.historyFilter === "archived" ? input.historyFilter : "all";
       const sideQuery = typeof input.sideQuery === "string" ? input.sideQuery.trim() : "";
       const page = requestedScope === "own" && !self
         ? { tasks: [], snapshot: { ids: [], eventSeq: 0, userRequestCount: 0 } }
@@ -518,17 +522,24 @@ export class CoworkMcpServer {
         after = curPage.nextAfter;
       }
 
+      const detectClientKind = (side: Side): "antigravity" | "pi" => {
+        const expectedAgyId = `pi_${createHash("sha256").update(`agy:${side.sessionId}`).digest("hex").slice(0, 24)}`;
+        return side.id === expectedAgyId ? "antigravity" : "pi";
+      };
+
       const enrichSide = (s: Side, isCurrent: boolean) => {
         const info = store.sideForHumanUi(s.id);
         const availability = info.side.availability ?? (info.side.removedAt ? "archived" : "offline");
         const alive = !info.side.removedAt && isPidAlive(info.side.pid);
         const routingPaused = !info.side.removedAt && Boolean(info.autoResume?.routingPaused);
+        const clientKind = detectClientKind(info.side);
         return {
           ...info,
           current: isCurrent,
           alive,
           routingPaused,
           availability,
+          clientKind,
         };
       };
 
@@ -547,7 +558,12 @@ export class CoworkMcpServer {
           || a.side.id.localeCompare(b.side.id),
         );
 
-      const historyTotal = store.sidePage({ scope: "history", limit: 1 }).total;
+      const histPage = store.historyPageForHumanUi({
+        filter: historyFilter,
+        query: sideScope === "history" ? sideQuery : "",
+        limit: sideScope === "history" ? 100 : 1,
+      });
+      const historyTotal = histPage.unarchivedTotal + histPage.archivedTotal;
       const sideCounts = {
         currentTotal: currentEntries.length,
         liveCount: currentEntries.filter((e) => e.alive).length,
@@ -557,10 +573,13 @@ export class CoworkMcpServer {
         pausedCount: currentEntries.filter((e) => e.availability === "paused").length,
         offlineCount: currentEntries.filter((e) => !e.alive && !e.routingPaused).length,
         historyTotal,
+        historyUnarchivedCount: histPage.unarchivedTotal,
+        historyArchivedCount: histPage.archivedTotal,
       };
       const boundSides = currentEntries.map((e) => ({
         id: e.side.id,
         name: e.side.name,
+        clientKind: e.clientKind,
         alive: e.alive,
         autoResumeEnabled: Boolean(e.autoResume?.enabled),
         routingPaused: e.routingPaused,
@@ -574,16 +593,16 @@ export class CoworkMcpServer {
       if (sideScope === "current") {
         const q = sideQuery.toLowerCase();
         sides = q
-          ? currentEntries.filter((e) => e.side.name.toLowerCase().includes(q) || e.side.id.toLowerCase().includes(q))
+          ? currentEntries.filter((e) =>
+              e.side.name.toLowerCase().includes(q)
+              || e.side.id.toLowerCase().includes(q)
+              || e.side.sessionId.toLowerCase().includes(q)
+              || e.clientKind.includes(q),
+            )
           : currentEntries;
       } else {
-        const histPage = store.sidePage({
-          scope: "history",
-          ...(sideQuery ? { query: sideQuery } : {}),
-          limit: 100,
-        });
         historyMatched = histPage.matched;
-        historyHasMore = histPage.nextAfter !== null;
+        historyHasMore = histPage.hasMore;
         sides = histPage.sides.map((s) => enrichSide(s, false));
       }
 
@@ -595,6 +614,7 @@ export class CoworkMcpServer {
         scope: requestedScope,
         sort,
         sideScope,
+        historyFilter,
         sideQuery,
         sideCounts,
         boundSides,
@@ -667,6 +687,20 @@ export class CoworkMcpServer {
         const reason = String(input.reason ?? "User archived side from Pi CoWork board");
         const removed = store.removeSide(actor, targetId, expectedSessionId, reason);
         const payload = { ok: true, removed };
+        return { content: [{ type: "text" as const, text: JSON.stringify(payload) }], structuredContent: payload };
+      }
+      if (action === "archive_history_batch") {
+        const actor = self ?? store.sidePage({ scope: "current", limit: 1 }).sides[0];
+        if (!actor) throw new Error("没有可用的当前绑定操作侧");
+        const query = typeof input.query === "string" ? input.query.trim() : "";
+        const reason = typeof input.reason === "string" && input.reason.trim()
+          ? input.reason.trim()
+          : "User batch-archived inactive historical sides from Pi CoWork board";
+        const excludeIds = listActiveAgySides()
+          .filter((s) => s.channelId === managed.channel.id)
+          .map((s) => s.sideId);
+        const result = store.archiveHistoryBatch(actor, { query, excludeIds, reason });
+        const payload = { ok: true, ...result };
         return { content: [{ type: "text" as const, text: JSON.stringify(payload) }], structuredContent: payload };
       }
       if (action === "sync_main") {
@@ -866,9 +900,9 @@ export class CoworkMcpServer {
       clearInterval(managed.auditTimer);
       await managed.integrationWorker?.stop();
       await managed.auditRun;
-      for (const { side } of managed.sides.values()) {
-        try { managed.store.release(side); } catch {}
-      }
+      // Do NOT call managed.store.release(side) on MCP server shutdown:
+      // restarting or refreshing the MCP server does not end Antigravity conversations.
+      managed.sides.clear();
       managed.store.close();
     }
     this.channels.clear();

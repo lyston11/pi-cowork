@@ -7,12 +7,14 @@ import {
 type TabKind = "tasks" | "sides" | "branches";
 type BranchSubTab = "active" | "archive" | "remote";
 type SideScope = "current" | "history";
+type HistoryFilter = "all" | "unarchived" | "archived";
 
 interface BoardState {
   tab: TabKind;
   scope: "own" | "project";
   sort: "pending" | "reviewed" | "id";
   sideScope: SideScope;
+  historyFilter: HistoryFilter;
   sideQuery: string;
   branchTab: BranchSubTab;
   query: string;
@@ -27,6 +29,7 @@ interface BoardState {
   selectedTaskId: number | null;
   selectedBranches: Set<string>;
   confirmArchiveSideId: string | null;
+  confirmArchiveHistory: boolean;
   confirmCleanup: boolean;
   autoPush: boolean;
   canSendMessage: boolean;
@@ -37,6 +40,7 @@ const state: BoardState = {
   scope: "project",
   sort: "pending",
   sideScope: "current",
+  historyFilter: "all",
   sideQuery: "",
   branchTab: "active",
   query: "",
@@ -51,6 +55,7 @@ const state: BoardState = {
   selectedTaskId: null,
   selectedBranches: new Set(),
   confirmArchiveSideId: null,
+  confirmArchiveHistory: false,
   confirmCleanup: false,
   autoPush: false,
   canSendMessage: false,
@@ -123,6 +128,7 @@ async function refreshSnapshot(rememberChannel = false): Promise<void> {
       scope: state.scope,
       sort: state.sort,
       sideScope: state.sideScope,
+      historyFilter: state.historyFilter,
       ...(state.sideQuery.trim() ? { sideQuery: state.sideQuery.trim() } : {}),
     });
     state.snapshot = data;
@@ -350,6 +356,7 @@ function renderSidesTab(): string {
   const rosterHtml = boundSides.length
     ? `<div class="badges" style="margin-top:6px;">
         ${boundSides.map((b) => {
+          const clientTag = b.clientKind === "antigravity" ? "AGY" : "Pi";
           const tag = b.routingPaused
             ? "已暂停·停单"
             : b.alive && b.autoResumeEnabled
@@ -364,7 +371,7 @@ function renderSidesTab(): string {
               : b.alive
                 ? "pill-p2"
                 : "pill-err";
-          return `<span class="pill ${cls}">${esc(b.name)}${b.isSelf ? " · 本侧" : ""} (${tag})</span>`;
+          return `<span class="pill ${cls}">[${clientTag}] ${esc(b.name)}${b.isSelf ? " · 本侧" : ""} (${tag})</span>`;
         }).join("")}
       </div>`
     : '<div class="muted" style="margin-top:4px;">当前没有已绑定的活动侧</div>';
@@ -376,6 +383,11 @@ function renderSidesTab(): string {
     const routingPaused = !archived && Boolean(entry.routingPaused || entry.autoResume?.routingPaused);
     const autoEnabled = !archived && Boolean(entry.autoResume?.enabled);
     const confirming = state.confirmArchiveSideId === s.id;
+    const clientKind = entry.clientKind === "antigravity" ? "antigravity" : "pi";
+    const clientPill = clientKind === "antigravity"
+      ? '<span class="pill pill-p2">Antigravity</span>'
+      : '<span class="pill">Pi</span>';
+    const isDefaultPidName = /^Pi \d+$/.test(String(s.name ?? ""));
     let controlBtns = "";
     if (!archived) {
       if (routingPaused) {
@@ -397,13 +409,16 @@ function renderSidesTab(): string {
         <div class="row">
           <div class="badges">
             <strong>${esc(s.name)}</strong>
+            ${isDefaultPidName ? '<span class="muted">(未设置角色名·默认PID)</span>' : ""}
+            ${clientPill}
             ${isSelf ? '<span class="pill pill-p2">当前会话</span>' : ""}
             ${renderSideStatusPills(entry)}
           </div>
           <div class="badges">${controlBtns}</div>
         </div>
-        <div class="mono muted">${esc(s.id)} · PID ${s.pid}${entry.alive ? " (进程存活)" : " (进程未运行)"} · 分支 ${esc(s.branch)}</div>
-        <div class="muted">工作区：${esc(s.worktree)} · 未关任务 ${entry.openTasks} · 活动工作树 ${entry.workspaces} · 待消费事件 ${entry.autoResume?.pendingEvents ?? 0}</div>
+        <div class="mono muted">侧 ID：${esc(s.id)} · Session ID：${esc(s.sessionId)}</div>
+        <div class="mono muted">PID ${s.pid}${entry.alive ? " (进程存活)" : " (进程未运行)"} · 分支 ${esc(s.branch)}${archived && s.removedAt ? ` · 归档于 ${esc(String(s.removedAt).slice(0, 19).replace("T", " "))}` : ""}</div>
+        <div class="muted">工作区：${esc(s.worktree)} · 未关任务 ${entry.openTasks} · 历史参与任务 ${entry.totalTasks ?? entry.openTasks} · 活动工作树 ${entry.workspaces} · 待消费事件 ${entry.autoResume?.pendingEvents ?? 0}</div>
         ${entry.autoResume?.reason && !entry.autoResume?.enabled ? `<div class="muted">续跑/暂停说明：${esc(entry.autoResume.reason)}</div>` : ""}
       </div>
     `;
@@ -414,7 +429,26 @@ function renderSidesTab(): string {
     : (state.sideQuery.trim() ? "没有匹配的历史侧" : "暂无历史登记侧");
 
   const historyNote = state.sideScope === "history" && snap.historyHasMore
-    ? `<div class="muted" style="text-align:center;">历史侧共匹配 ${snap.historyMatched} 条，当前展示前 ${sides.length} 条；请输入名称或 ID 进一步筛选。</div>`
+    ? `<div class="muted" style="text-align:center;">历史侧共匹配 ${snap.historyMatched} 条（已优先排前展示有角色名与任务记录的侧），当前展示前 ${sides.length} 条；可搜索侧名 / 侧 ID / Session ID 精确定位。</div>`
+    : "";
+
+  const unarchivedHistoryCount = counts.historyUnarchivedCount ?? 0;
+  const archivedHistoryCount = counts.historyArchivedCount ?? 0;
+  const historyToolbar = state.sideScope === "history"
+    ? `<div class="row">
+        <div class="badges">
+          <button class="btn ${state.historyFilter === "all" ? "btn-active" : ""}" data-history-filter="all">全部 (${counts.historyTotal})</button>
+          <button class="btn ${state.historyFilter === "unarchived" ? "btn-active" : ""}" data-history-filter="unarchived">未归档 (${unarchivedHistoryCount})</button>
+          <button class="btn ${state.historyFilter === "archived" ? "btn-active" : ""}" data-history-filter="archived">已归档 (${archivedHistoryCount})</button>
+        </div>
+        <div class="badges">
+          ${unarchivedHistoryCount > 0
+            ? (state.confirmArchiveHistory
+              ? `<button class="btn btn-danger" data-action="confirm-archive-history">确认一键归档${state.sideQuery.trim() ? "当前筛选" : `全部 (${unarchivedHistoryCount})`}</button><button class="btn" data-action="cancel-archive-history">取消</button>`
+              : `<button class="btn btn-danger" data-action="ask-archive-history">一键归档未归档历史 (${unarchivedHistoryCount})</button>`)
+            : '<span class="pill pill-ok">历史侧已全部归档</span>'}
+        </div>
+      </div>`
     : "";
 
   const staleServerBanner = !snap.sideCounts
@@ -424,7 +458,7 @@ function renderSidesTab(): string {
   return `
     ${staleServerBanner}
     <div class="banner banner-info">
-      <div><strong>当前共绑定 ${counts.currentTotal} 侧 · 进程运行中 ${counts.liveCount ?? counts.availableCount} 侧</strong>（正常接单 ${counts.availableCount} · 运行中但续跑停 ${counts.autoPausedCount ?? 0} · 手动停单 ${counts.routingPausedCount ?? 0} · 已离线 ${counts.offlineCount}）· 历史登记 ${counts.historyTotal} 侧</div>
+      <div><strong>当前共绑定 ${counts.currentTotal} 侧 · 进程运行中 ${counts.liveCount ?? counts.availableCount} 侧</strong>（正常接单 ${counts.availableCount} · 运行中但续跑停 ${counts.autoPausedCount ?? 0} · 手动停单 ${counts.routingPausedCount ?? 0} · 已离线 ${counts.offlineCount}）· 历史登记 ${counts.historyTotal} 侧（未归档 ${unarchivedHistoryCount}）</div>
       ${rosterHtml}
     </div>
     <div class="row">
@@ -432,8 +466,9 @@ function renderSidesTab(): string {
         <button class="btn ${state.sideScope === "current" ? "btn-active" : ""}" data-side-scope="current">当前绑定 (${counts.currentTotal})</button>
         <button class="btn ${state.sideScope === "history" ? "btn-active" : ""}" data-side-scope="history">历史登记 (${counts.historyTotal})</button>
       </div>
-      <input class="input" id="side-search-input" placeholder="搜索侧名称或 ID…" value="${esc(state.sideQuery)}" />
+      <input class="input" id="side-search-input" placeholder="搜索侧名 / 侧 ID / Session ID…" value="${esc(state.sideQuery)}" />
     </div>
+    ${historyToolbar}
     ${cards || `<div class="empty">${emptyMsg}</div>`}
     ${historyNote}
   `;
@@ -584,6 +619,15 @@ function bindEvents(root: HTMLElement): void {
     el.onclick = () => {
       state.sideScope = el.dataset.sideScope as SideScope;
       state.confirmArchiveSideId = null;
+      state.confirmArchiveHistory = false;
+      render(true);
+      void refreshSnapshot();
+    };
+  });
+  root.querySelectorAll<HTMLElement>("[data-history-filter]").forEach((el) => {
+    el.onclick = () => {
+      state.historyFilter = el.dataset.historyFilter as HistoryFilter;
+      state.confirmArchiveHistory = false;
       render(true);
       void refreshSnapshot();
     };
@@ -704,6 +748,26 @@ function bindEvents(root: HTMLElement): void {
           });
           state.confirmArchiveSideId = null;
           setToast(`已归档「${targetName}」：停止接单并已通知相关等待侧，原任务与提交历史保留。`);
+          await refreshSnapshot();
+        } catch (err) { setToast(String(err), "danger"); }
+      } else if (action === "ask-archive-history") {
+        state.confirmArchiveHistory = true;
+        render();
+      } else if (action === "cancel-archive-history") {
+        state.confirmArchiveHistory = false;
+        render();
+      } else if (action === "confirm-archive-history") {
+        try {
+          const res = await callAppTool("cowork_app_action", {
+            cwd: state.cwd,
+            ...(state.channelId ? { channelId: state.channelId } : {}),
+            ...(state.sideId ? { sideId: state.sideId } : {}),
+            action: "archive_history_batch",
+            ...(state.sideQuery.trim() ? { query: state.sideQuery.trim() } : {}),
+            reason: "Batch archived inactive historical sides from Antigravity Pi CoWork board",
+          });
+          state.confirmArchiveHistory = false;
+          setToast(`已一键归档 ${res?.archivedCount ?? 0} 个历史侧${res?.skippedAliveCount ? `（跳过 ${res.skippedAliveCount} 个仍存活/活跃侧）` : ""}，所有任务与提交历史完整保留。`);
           await refreshSnapshot();
         } catch (err) { setToast(String(err), "danger"); }
       } else if (action === "sync-main") {
