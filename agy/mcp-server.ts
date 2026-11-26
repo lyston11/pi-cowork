@@ -492,19 +492,27 @@ export class CoworkMcpServer {
       const enrichSide = (s: Side, isCurrent: boolean) => {
         const info = store.sideForHumanUi(s.id);
         const availability = info.side.availability ?? (info.side.removedAt ? "archived" : "offline");
+        const alive = !info.side.removedAt && isPidAlive(info.side.pid);
+        const routingPaused = !info.side.removedAt && Boolean(info.autoResume?.routingPaused);
         return {
           ...info,
           current: isCurrent,
-          alive: !info.side.removedAt && isPidAlive(info.side.pid),
+          alive,
+          routingPaused,
           availability,
         };
       };
 
-      const availabilityRank: Record<string, number> = { available: 0, paused: 1, offline: 2, archived: 3 };
+      const sideSortRank = (e: ReturnType<typeof enrichSide>) => {
+        if (e.alive && !e.routingPaused && e.autoResume?.enabled) return 0; // live + auto-resume on
+        if (e.alive && !e.routingPaused) return 1; // live + auto-resume off (e.g. Esc)
+        if (e.routingPaused) return 2; // explicitly paused (routing blocked)
+        return 3; // offline
+      };
       const currentEntries = allCurrentSides
         .map((s) => enrichSide(s, true))
         .sort((a, b) =>
-          (availabilityRank[a.availability] ?? 9) - (availabilityRank[b.availability] ?? 9)
+          sideSortRank(a) - sideSortRank(b)
           || Number(b.side.id === self?.id) - Number(a.side.id === self?.id)
           || a.side.name.localeCompare(b.side.name, "zh-CN")
           || a.side.id.localeCompare(b.side.id),
@@ -513,14 +521,20 @@ export class CoworkMcpServer {
       const historyTotal = store.sidePage({ scope: "history", limit: 1 }).total;
       const sideCounts = {
         currentTotal: currentEntries.length,
-        availableCount: currentEntries.filter((e) => e.availability === "available").length,
+        liveCount: currentEntries.filter((e) => e.alive).length,
+        availableCount: currentEntries.filter((e) => e.alive && !e.routingPaused && e.autoResume?.enabled).length,
+        autoPausedCount: currentEntries.filter((e) => e.alive && !e.routingPaused && !e.autoResume?.enabled).length,
+        routingPausedCount: currentEntries.filter((e) => e.routingPaused).length,
         pausedCount: currentEntries.filter((e) => e.availability === "paused").length,
-        offlineCount: currentEntries.filter((e) => e.availability === "offline").length,
+        offlineCount: currentEntries.filter((e) => !e.alive && !e.routingPaused).length,
         historyTotal,
       };
       const boundSides = currentEntries.map((e) => ({
         id: e.side.id,
         name: e.side.name,
+        alive: e.alive,
+        autoResumeEnabled: Boolean(e.autoResume?.enabled),
+        routingPaused: e.routingPaused,
         availability: e.availability,
         isSelf: self?.id === e.side.id,
       }));

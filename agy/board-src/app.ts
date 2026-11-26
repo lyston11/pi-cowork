@@ -311,15 +311,22 @@ function renderTasksTab(): string {
   return `${banner}${actionCards}${taskCards || '<div class="empty">当前视图下暂无任务</div>'}`;
 }
 
-function availabilityPill(availability: string): string {
-  const map: Record<string, [string, string]> = {
-    available: ["启用中", "pill-ok"],
-    paused: ["已暂停 · 不接新单", "pill-warn"],
-    offline: ["已离线", "pill-err"],
-    archived: ["已归档", "pill-p3"],
-  };
-  const [label, cls] = map[availability] ?? [availability, ""];
-  return `<span class="pill ${cls}">${esc(label)}</span>`;
+function renderSideStatusPills(entry: any): string {
+  const archived = !!entry.side?.removedAt;
+  if (archived) return '<span class="pill pill-p3">已归档</span>';
+  const routingPaused = Boolean(entry.routingPaused || entry.autoResume?.routingPaused);
+  const autoEnabled = Boolean(entry.autoResume?.enabled);
+  const alive = Boolean(entry.alive);
+  if (routingPaused) {
+    return `<span class="pill pill-warn">已暂停 · 不接新单</span>${alive ? '<span class="pill pill-ok">进程存活</span>' : '<span class="pill pill-p3">进程未运行</span>'}`;
+  }
+  if (alive && autoEnabled) {
+    return '<span class="pill pill-ok">运行中 · 正常接单</span>';
+  }
+  if (alive && !autoEnabled) {
+    return '<span class="pill pill-ok">进程运行中</span><span class="pill pill-warn">自动续跑已停</span>';
+  }
+  return '<span class="pill pill-err">进程已离线</span>';
 }
 
 function renderSidesTab(): string {
@@ -329,7 +336,10 @@ function renderSidesTab(): string {
   const boundSides: any[] = snap.boundSides ?? [];
   const counts = snap.sideCounts ?? {
     currentTotal: boundSides.length,
+    liveCount: boundSides.filter((s) => s.alive).length,
     availableCount: boundSides.filter((s) => s.availability === "available").length,
+    autoPausedCount: 0,
+    routingPausedCount: 0,
     pausedCount: boundSides.filter((s) => s.availability === "paused").length,
     offlineCount: boundSides.filter((s) => s.availability === "offline").length,
     historyTotal: 0,
@@ -339,8 +349,20 @@ function renderSidesTab(): string {
   const rosterHtml = boundSides.length
     ? `<div class="badges" style="margin-top:6px;">
         ${boundSides.map((b) => {
-          const tag = b.availability === "available" ? "启用" : b.availability === "paused" ? "暂停" : "离线";
-          const cls = b.availability === "available" ? "pill-ok" : b.availability === "paused" ? "pill-warn" : "pill-err";
+          const tag = b.routingPaused
+            ? "已暂停·停单"
+            : b.alive && b.autoResumeEnabled
+              ? "运行中"
+              : b.alive
+                ? "运行中·续跑停"
+                : "离线";
+          const cls = b.routingPaused
+            ? "pill-warn"
+            : b.alive && b.autoResumeEnabled
+              ? "pill-ok"
+              : b.alive
+                ? "pill-p2"
+                : "pill-err";
           return `<span class="pill ${cls}">${esc(b.name)}${b.isSelf ? " · 本侧" : ""} (${tag})</span>`;
         }).join("")}
       </div>`
@@ -350,28 +372,36 @@ function renderSidesTab(): string {
     const s = entry.side;
     const isSelf = s.id === currentId;
     const archived = !!s.removedAt;
-    const availability = entry.availability ?? s.availability ?? (archived ? "archived" : "offline");
-    const isPaused = !archived && (!entry.autoResume?.enabled || availability === "paused");
+    const routingPaused = !archived && Boolean(entry.routingPaused || entry.autoResume?.routingPaused);
+    const autoEnabled = !archived && Boolean(entry.autoResume?.enabled);
     const confirming = state.confirmArchiveSideId === s.id;
+    let controlBtns = "";
+    if (!archived) {
+      if (routingPaused) {
+        controlBtns += `<button class="btn btn-primary" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="1">继续执行</button>`;
+      } else if (!autoEnabled) {
+        controlBtns += `<button class="btn btn-primary" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="1">恢复自动续跑</button>`;
+        controlBtns += `<button class="btn" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="0">暂停接单</button>`;
+      } else {
+        controlBtns += `<button class="btn" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="0">暂停执行</button>`;
+      }
+      controlBtns += confirming
+        ? `<button class="btn btn-danger" data-action="confirm-archive" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-session-id="${esc(s.sessionId)}">确认归档</button><button class="btn" data-action="cancel-archive">取消</button>`
+        : `<button class="btn" data-action="ask-archive" data-side-id="${esc(s.id)}">归档</button>`;
+    }
     return `
       <div class="card">
         <div class="row">
           <div class="badges">
             <strong>${esc(s.name)}</strong>
             ${isSelf ? '<span class="pill pill-p2">当前会话</span>' : ""}
-            ${availabilityPill(availability)}
-            <span class="pill">续跑:${entry.autoResume?.enabled ? "开" : "停"}</span>
+            ${renderSideStatusPills(entry)}
           </div>
-          <div class="badges">
-            ${!archived ? `<button class="btn ${isPaused ? "btn-primary" : ""}" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="${isPaused ? "1" : "0"}">${isPaused ? "继续执行" : "暂停执行"}</button>` : ""}
-            ${!archived ? (confirming
-              ? `<button class="btn btn-danger" data-action="confirm-archive" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-session-id="${esc(s.sessionId)}">确认归档</button><button class="btn" data-action="cancel-archive">取消</button>`
-              : `<button class="btn" data-action="ask-archive" data-side-id="${esc(s.id)}">归档</button>`) : ""}
-          </div>
+          <div class="badges">${controlBtns}</div>
         </div>
-        <div class="mono muted">${esc(s.id)} · PID ${s.pid}${entry.alive ? " (存活)" : " (未运行)"} · 分支 ${esc(s.branch)}</div>
+        <div class="mono muted">${esc(s.id)} · PID ${s.pid}${entry.alive ? " (进程存活)" : " (进程未运行)"} · 分支 ${esc(s.branch)}</div>
         <div class="muted">工作区：${esc(s.worktree)} · 未关任务 ${entry.openTasks} · 活动工作树 ${entry.workspaces} · 待消费事件 ${entry.autoResume?.pendingEvents ?? 0}</div>
-        ${entry.autoResume?.reason && !entry.autoResume?.enabled ? `<div class="muted">暂停/归档说明：${esc(entry.autoResume.reason)}</div>` : ""}
+        ${entry.autoResume?.reason && !entry.autoResume?.enabled ? `<div class="muted">续跑/暂停说明：${esc(entry.autoResume.reason)}</div>` : ""}
       </div>
     `;
   }).join("");
@@ -391,7 +421,7 @@ function renderSidesTab(): string {
   return `
     ${staleServerBanner}
     <div class="banner banner-info">
-      <div><strong>当前共绑定 ${counts.currentTotal} 侧</strong>（启用 ${counts.availableCount} · 暂停 ${counts.pausedCount} · 离线 ${counts.offlineCount}）· 历史登记 ${counts.historyTotal} 侧</div>
+      <div><strong>当前共绑定 ${counts.currentTotal} 侧 · 进程运行中 ${counts.liveCount ?? counts.availableCount} 侧</strong>（正常接单 ${counts.availableCount} · 运行中但续跑停 ${counts.autoPausedCount ?? 0} · 手动停单 ${counts.routingPausedCount ?? 0} · 已离线 ${counts.offlineCount}）· 历史登记 ${counts.historyTotal} 侧</div>
       ${rosterHtml}
     </div>
     <div class="row">
