@@ -20,6 +20,10 @@ function lastContextPath(): string {
   return join(stateBaseDir(), "agy-last-context.json");
 }
 
+function injectedSessionsPath(): string {
+  return join(stateBaseDir(), "agy-injected-sessions.json");
+}
+
 export function saveAgyLastContext(ctx: Omit<AgyLastContext, "updatedAt">): void {
   try {
     const dir = stateBaseDir();
@@ -50,11 +54,41 @@ export function loadAgyLastContext(): AgyLastContext | null {
   }
 }
 
+export function hasInjectedSession(conversationId: string, channelId: string): boolean {
+  try {
+    const path = injectedSessionsPath();
+    if (!existsSync(path)) return false;
+    const data = JSON.parse(readFileSync(path, "utf8")) as Record<string, string>;
+    return data[`${conversationId}:${channelId}`] !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+export function markInjectedSession(conversationId: string, channelId: string): void {
+  try {
+    const dir = stateBaseDir();
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const path = injectedSessionsPath();
+    let data: Record<string, string> = {};
+    try {
+      if (existsSync(path)) data = JSON.parse(readFileSync(path, "utf8")) as Record<string, string>;
+    } catch {}
+    data[`${conversationId}:${channelId}`] = new Date().toISOString();
+    const entries = Object.entries(data);
+    if (entries.length > 500) {
+      data = Object.fromEntries(entries.slice(-400));
+    }
+    writeFileSync(path, `${JSON.stringify(data)}\n`, { mode: 0o600 });
+  } catch {}
+}
+
 export interface KnownChannelEntry {
   id: string;
   name: string;
   rootDir: string;
   projectKey: string;
+  repoPath?: string;
 }
 
 export function listKnownChannels(): KnownChannelEntry[] {
@@ -74,7 +108,8 @@ export function listKnownChannels(): KnownChannelEntry[] {
       if (!existsSync(join(rootDir, "pi-handoff", "handoff.sqlite"))) continue;
       if (seen.has(id)) continue;
       const rawPath = projectKey.replace(/^(?:git|cwd):/, "").replace(/\/\.git$/, "");
-      seen.set(id, { id, name: basename(rawPath) || id, rootDir, projectKey });
+      const repoPath = rawPath && existsSync(rawPath) ? rawPath : undefined;
+      seen.set(id, { id, name: basename(rawPath) || id, rootDir, projectKey, ...(repoPath ? { repoPath } : {}) });
     }
     return [...seen.values()];
   } catch {

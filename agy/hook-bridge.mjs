@@ -123,7 +123,7 @@ if (eventName === "PreToolUse") {
   process.exit(0);
 }
 
-if (eventName !== "SessionStart" && eventName !== "Stop") {
+if (eventName !== "SessionStart" && eventName !== "PreInvocation" && eventName !== "Stop") {
   process.stdout.write(`${JSON.stringify(fallbackResponse(eventName))}\n`);
   process.exit(0);
 }

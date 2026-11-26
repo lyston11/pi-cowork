@@ -345,10 +345,10 @@ export class CoworkMcpServer {
     if (input.channelId && !explicitCwd) {
       const entry = channels.find((c) => c.id === input.channelId);
       if (entry) {
-        const managed = this.ensureManagedChannel({ id: entry.id, name: entry.name, rootDir: entry.rootDir, source: "git" });
+        const managed = this.ensureManagedChannel({ id: entry.id, name: entry.name, rootDir: entry.rootDir, source: "git" }, entry.repoPath);
         const conversationId = persisted?.channelId === entry.id ? persisted.conversationId : "";
         const self = lookupSide(managed, conversationId);
-        const cwd = persisted?.channelId === entry.id ? persisted.cwd : (self?.worktree ?? "");
+        const cwd = persisted?.channelId === entry.id ? persisted.cwd : (self?.worktree ?? entry.repoPath ?? "");
         return { managed, cwd, conversationId, self, channels };
       }
     }
@@ -363,8 +363,8 @@ export class CoworkMcpServer {
 
     if (channels.length > 0) {
       const fallback = channels[0];
-      const managed = this.ensureManagedChannel({ id: fallback.id, name: fallback.name, rootDir: fallback.rootDir, source: "git" });
-      return { managed, cwd: "", conversationId: "", self: lookupSide(managed, ""), channels };
+      const managed = this.ensureManagedChannel({ id: fallback.id, name: fallback.name, rootDir: fallback.rootDir, source: "git" }, fallback.repoPath);
+      return { managed, cwd: fallback.repoPath ?? "", conversationId: "", self: lookupSide(managed, ""), channels };
     }
 
     return { managed: null, cwd: candidateCwd, conversationId: persisted?.conversationId ?? "", self: null, channels };

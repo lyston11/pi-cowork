@@ -57,6 +57,13 @@ const hooksConfig = {
         timeout: 20,
       },
     ],
+    PreInvocation: [
+      {
+        type: "command",
+        command: "node ./hook-bridge.mjs",
+        timeout: 15,
+      },
+    ],
     PreToolUse: [
       {
         matcher: ".*(mcp|cowork).*",

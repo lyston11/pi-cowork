@@ -118,9 +118,9 @@ async function refreshSnapshot(): Promise<void> {
       sort: state.sort,
     });
     state.snapshot = data;
-    if (data?.cwd) state.cwd = data.cwd;
+    state.cwd = data?.cwd ?? "";
     if (data?.channel?.id) state.channelId = data.channel.id;
-    if (data?.self?.id) state.sideId = data.self.id;
+    state.sideId = data?.self?.id ?? "";
   } catch (err) {
     state.error = err instanceof Error ? err.message : String(err);
   } finally {
@@ -502,8 +502,12 @@ function bindEvents(root: HTMLElement): void {
   if (channelSelect) channelSelect.onchange = () => {
     state.channelId = channelSelect.value;
     state.cwd = "";
+    state.sideId = "";
+    state.selectedTaskId = null;
     state.branchData = null;
-    void refreshSnapshot();
+    void refreshSnapshot().then(() => {
+      if (state.tab === "branches") void refreshBranches();
+    });
   };
 
   const searchInput = root.querySelector<HTMLInputElement>("#search-input");

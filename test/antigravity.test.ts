@@ -504,6 +504,14 @@ test("Phase 2 MCP App serves board.html resource, keeps project-wide data app-on
     assert.match(String(polled.structuredContent?.message), /#2 created：承接方读取任务/);
     const polledAgain = await server.callTool("cowork_app_poll_resume", { cwd: agyRoot, sideId: sideC.id });
     assert.equal(polledAgain.structuredContent?.hasEvents, false);
+
+    // 7. PreInvocation on an existing conversation injects rules once and updates last context; channelId lookup resolves repoPath.
+    const firstPre = await handleAgyHook({ hookEventName: "PreInvocation", conversationId: "legacy-conv-1", cwd: agyRoot });
+    assert.match(String((firstPre as any).injectSteps?.[0]?.systemMessage?.systemMessage ?? ""), /\[Pi CoWork · Antigravity 侧已就绪\]/);
+    const secondPre = await handleAgyHook({ hookEventName: "PreInvocation", conversationId: "legacy-conv-1", cwd: agyRoot });
+    assert.deepEqual(secondPre, {});
+    const switched = await server.callTool("cowork_app_snapshot", { channelId: snapData.channel.id, scope: "project" });
+    assert.ok((switched.structuredContent as any).cwd);
   } finally {
     await server.shutdown();
     if (previousState === undefined) delete process.env.PI_COWORK_STATE_DIR;

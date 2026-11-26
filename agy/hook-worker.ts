@@ -7,7 +7,7 @@ import { formatResumeMessage } from "../resume.ts";
 import { isCoworkEnabled, resolveSideIdentity, runWorkspaceAudit } from "../tools.ts";
 import { buildAgySessionStartupMessage } from "./instructions-agy.ts";
 import { toWslPath } from "./paths.ts";
-import { saveAgyLastContext } from "./board-state.ts";
+import { hasInjectedSession, markInjectedSession, saveAgyLastContext } from "./board-state.ts";
 
 export interface AgyHookPayload {
   hookEventName?: string;
@@ -97,7 +97,11 @@ export async function handleAgyHook(payload: AgyHookPayload): Promise<Record<str
     });
     saveAgyLastContext({ conversationId, sideId: side.id, cwd, channelId: channel.id, channelRootDir: channel.rootDir });
 
-    if (event === "SessionStart") {
+    if (event === "SessionStart" || event === "PreInvocation") {
+      if (event === "PreInvocation" && hasInjectedSession(conversationId, channel.id)) {
+        return {};
+      }
+      markInjectedSession(conversationId, channel.id);
       if (side.removedAt || store.isSideArchived(side.id)) {
         return {
           injectSteps: [
