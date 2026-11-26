@@ -223,6 +223,7 @@ export class CoworkMcpServer {
               Type.Literal("toggle_auto"),
               Type.Literal("rename_side"),
               Type.Literal("archive_side"),
+              Type.Literal("archive_sides_batch"),
               Type.Literal("archive_history_batch"),
               Type.Literal("sync_main"),
               Type.Literal("cleanup_branches"),
@@ -231,6 +232,7 @@ export class CoworkMcpServer {
             name: Type.Optional(Type.String()),
             query: Type.Optional(Type.String()),
             targetId: Type.Optional(Type.String()),
+            sideIds: Type.Optional(Type.Array(Type.String())),
             expectedSessionId: Type.Optional(Type.String()),
             reason: Type.Optional(Type.String()),
             note: Type.Optional(Type.String()),
@@ -530,8 +532,10 @@ export class CoworkMcpServer {
       const enrichSide = (s: Side, isCurrent: boolean) => {
         const info = store.sideForHumanUi(s.id);
         const availability = info.side.availability ?? (info.side.removedAt ? "archived" : "offline");
-        const alive = !info.side.removedAt && isPidAlive(info.side.pid);
-        const routingPaused = !info.side.removedAt && Boolean(info.autoResume?.routingPaused);
+        // An unbound historical side is never a live running side even if Linux reused its PID
+        // or the Pi process later ran cowork_takeover onto another side.
+        const alive = isCurrent && !info.side.removedAt && isPidAlive(info.side.pid);
+        const routingPaused = isCurrent && !info.side.removedAt && Boolean(info.autoResume?.routingPaused);
         const clientKind = detectClientKind(info.side);
         return {
           ...info,
@@ -687,6 +691,17 @@ export class CoworkMcpServer {
         const reason = String(input.reason ?? "User archived side from Pi CoWork board");
         const removed = store.removeSide(actor, targetId, expectedSessionId, reason);
         const payload = { ok: true, removed };
+        return { content: [{ type: "text" as const, text: JSON.stringify(payload) }], structuredContent: payload };
+      }
+      if (action === "archive_sides_batch") {
+        const actor = self ?? store.sidePage({ scope: "current", limit: 1 }).sides[0];
+        if (!actor) throw new Error("没有可用的当前绑定操作侧");
+        const sideIds = Array.isArray(input.sideIds) ? input.sideIds.map((v) => String(v)) : [];
+        const reason = typeof input.reason === "string" && input.reason.trim()
+          ? input.reason.trim()
+          : "User batch-archived selected sides from Pi CoWork board";
+        const result = store.archiveSidesByIds(actor, sideIds, reason);
+        const payload = { ok: true, ...result };
         return { content: [{ type: "text" as const, text: JSON.stringify(payload) }], structuredContent: payload };
       }
       if (action === "archive_history_batch") {

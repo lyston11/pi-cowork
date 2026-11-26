@@ -70,6 +70,7 @@ export default function piCowork(pi: ExtensionAPI): void {
     }
   };
   pi.on("session_start", (_event, ctx) => {
+    if (ctx.mode !== "tui" && ctx.mode !== "rpc") return;
     startResume(ctx); try { startIntegration(); } catch { /* No origin: handoffs still work without integration. */ }
     audit(ctx);
     if (auditTimer) clearInterval(auditTimer);

@@ -1036,17 +1036,11 @@ export class HandoffStore {
       let archivedCount = 0;
       let skippedAliveCount = 0;
       for (const row of candidates) {
+        // Every candidate here already has NO active session binding (bound_session IS NULL).
+        // Do not skip merely because its old PID is alive: Linux reuses PIDs (e.g. PID 555)
+        // and cowork_takeover moves a live Pi process onto another side while leaving the
+        // temporary pre-takeover side unbound.
         if (excluded.has(row.id) || row.id === actor.id) {
-          skippedAliveCount++;
-          continue;
-        }
-        let alive = false;
-        const pid = Number(row.pid);
-        if (Number.isInteger(pid) && pid > 0) {
-          try { process.kill(pid, 0); alive = true; }
-          catch (err) { if ((err as NodeJS.ErrnoException).code === "EPERM") alive = true; }
-        }
-        if (alive) {
           skippedAliveCount++;
           continue;
         }
@@ -1063,6 +1057,43 @@ export class HandoffStore {
         WHERE r.side_id IS NULL
           AND NOT EXISTS(SELECT 1 FROM handoff_side_bindings b WHERE b.side_id=s.id AND b.session_id IS NOT NULL)`).get()!.total);
       return { archivedCount, skippedAliveCount, remainingUnarchived: remaining };
+    });
+  }
+
+  archiveSidesByIds(
+    actor: Side,
+    sideIds: string[],
+    reason = "Batch archived selected sides",
+  ): { archivedCount: number; skippedCount: number } {
+    text(reason, "Removal reason", 2000);
+    const uniqueIds = [...new Set(sideIds.map((id) => String(id).trim()).filter(Boolean))];
+    if (!uniqueIds.length) throw new Error("Select at least one side to archive");
+    return this.transaction(() => {
+      const current = this.currentSides().find((side) => side.id === actor.id);
+      if (!current || current.sessionId !== actor.sessionId) throw new Error("Current side ownership has changed");
+
+      const at = new Date().toISOString();
+      const insertRemoval = this.db.prepare("INSERT INTO handoff_side_removals(side_id,session_id,actor,reason,at) VALUES(?,?,?,?,?)");
+      const updateBinding = this.db.prepare("UPDATE handoff_side_bindings SET session_id=NULL WHERE side_id=?");
+      const updateSession = this.db.prepare("UPDATE handoff_side_sessions SET released_at=COALESCE(released_at,?) WHERE side_id=? AND session_id=?");
+      const upsertResume = this.db.prepare("INSERT INTO handoff_resume_state(side_id,enabled,routing_paused,reason) VALUES(?,0,1,?) ON CONFLICT(side_id) DO UPDATE SET enabled=0,routing_paused=1,consumer=NULL,lease_until=0,reason=excluded.reason");
+
+      let archivedCount = 0;
+      let skippedCount = 0;
+      for (const targetId of uniqueIds) {
+        const target = this.sideById(targetId, true);
+        if (!target || target.removedAt) {
+          skippedCount++;
+          continue;
+        }
+        insertRemoval.run(target.id, target.sessionId, actor.id, reason, at);
+        updateBinding.run(target.id);
+        updateSession.run(at, target.id, target.sessionId);
+        upsertResume.run(target.id, "侧已归档");
+        this.notifyPeersSideUnavailable(target.id, "archived");
+        archivedCount++;
+      }
+      return { archivedCount, skippedCount };
     });
   }
 

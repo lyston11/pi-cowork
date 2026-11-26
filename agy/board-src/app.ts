@@ -28,8 +28,10 @@ interface BoardState {
   branchData: any | null;
   selectedTaskId: number | null;
   selectedBranches: Set<string>;
+  selectedSideIds: Set<string>;
   confirmArchiveSideId: string | null;
   confirmArchiveHistory: boolean;
+  confirmArchiveSelected: boolean;
   confirmCleanup: boolean;
   autoPush: boolean;
   canSendMessage: boolean;
@@ -54,8 +56,10 @@ const state: BoardState = {
   branchData: null,
   selectedTaskId: null,
   selectedBranches: new Set(),
+  selectedSideIds: new Set(),
   confirmArchiveSideId: null,
   confirmArchiveHistory: false,
+  confirmArchiveSelected: false,
   confirmCleanup: false,
   autoPush: false,
   canSendMessage: false,
@@ -321,6 +325,7 @@ function renderTasksTab(): string {
 function renderSideStatusPills(entry: any): string {
   const archived = !!entry.side?.removedAt;
   if (archived) return '<span class="pill pill-p3">已归档</span>';
+  if (!entry.current) return '<span class="pill pill-warn">历史未归档</span>';
   const routingPaused = Boolean(entry.routingPaused || entry.autoResume?.routingPaused);
   const autoEnabled = Boolean(entry.autoResume?.enabled);
   const alive = Boolean(entry.alive);
@@ -376,6 +381,9 @@ function renderSidesTab(): string {
       </div>`
     : '<div class="muted" style="margin-top:4px;">当前没有已绑定的活动侧</div>';
 
+  const selectableSides = sides.filter((entry) => !entry.side?.removedAt);
+  const allVisibleSelected = selectableSides.length > 0 && selectableSides.every((entry) => state.selectedSideIds.has(entry.side.id));
+
   const cards = sides.map((entry) => {
     const s = entry.side;
     const isSelf = s.id === currentId;
@@ -383,6 +391,7 @@ function renderSidesTab(): string {
     const routingPaused = !archived && Boolean(entry.routingPaused || entry.autoResume?.routingPaused);
     const autoEnabled = !archived && Boolean(entry.autoResume?.enabled);
     const confirming = state.confirmArchiveSideId === s.id;
+    const checked = !archived && state.selectedSideIds.has(s.id);
     const clientKind = entry.clientKind === "antigravity" ? "antigravity" : "pi";
     const clientPill = clientKind === "antigravity"
       ? '<span class="pill pill-p2">Antigravity</span>'
@@ -390,15 +399,17 @@ function renderSidesTab(): string {
     const isDefaultPidName = /^Pi \d+$/.test(String(s.name ?? ""));
     let controlBtns = "";
     if (!archived) {
-      if (routingPaused) {
-        controlBtns += `<button class="btn btn-primary" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="1">继续执行</button>`;
-      } else if (entry.alive && !autoEnabled) {
-        controlBtns += `<button class="btn btn-primary" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="1">恢复自动续跑</button>`;
-        controlBtns += `<button class="btn" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="0">暂停接单</button>`;
-      } else if (entry.alive) {
-        controlBtns += `<button class="btn" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="0">暂停执行</button>`;
-      } else {
-        controlBtns += `<button class="btn" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="0">暂停接单</button>`;
+      if (entry.current) {
+        if (routingPaused) {
+          controlBtns += `<button class="btn btn-primary" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="1">继续执行</button>`;
+        } else if (entry.alive && !autoEnabled) {
+          controlBtns += `<button class="btn btn-primary" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="1">恢复自动续跑</button>`;
+          controlBtns += `<button class="btn" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="0">暂停接单</button>`;
+        } else if (entry.alive) {
+          controlBtns += `<button class="btn" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="0">暂停执行</button>`;
+        } else {
+          controlBtns += `<button class="btn" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="0">暂停接单</button>`;
+        }
       }
       controlBtns += confirming
         ? `<button class="btn btn-danger" data-action="confirm-archive" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-session-id="${esc(s.sessionId)}">确认归档</button><button class="btn" data-action="cancel-archive">取消</button>`
@@ -408,6 +419,7 @@ function renderSidesTab(): string {
       <div class="card">
         <div class="row">
           <div class="badges">
+            ${!archived ? `<input type="checkbox" data-side-check="${esc(s.id)}" ${checked ? "checked" : ""} />` : ""}
             <strong>${esc(s.name)}</strong>
             ${isDefaultPidName ? '<span class="muted">(未设置角色名·默认PID)</span>' : ""}
             ${clientPill}
@@ -417,7 +429,7 @@ function renderSidesTab(): string {
           <div class="badges">${controlBtns}</div>
         </div>
         <div class="mono muted">侧 ID：${esc(s.id)} · Session ID：${esc(s.sessionId)}</div>
-        <div class="mono muted">PID ${s.pid}${entry.alive ? " (进程存活)" : " (进程未运行)"} · 分支 ${esc(s.branch)}${archived && s.removedAt ? ` · 归档于 ${esc(String(s.removedAt).slice(0, 19).replace("T", " "))}` : ""}</div>
+        <div class="mono muted">PID ${s.pid}${entry.current ? (entry.alive ? " (进程存活)" : " (进程未运行)") : " (已解绑历史)"} · 分支 ${esc(s.branch)}${archived && s.removedAt ? ` · 归档于 ${esc(String(s.removedAt).slice(0, 19).replace("T", " "))}` : ""}</div>
         <div class="muted">工作区：${esc(s.worktree)} · 未关任务 ${entry.openTasks} · 历史参与任务 ${entry.totalTasks ?? entry.openTasks} · 活动工作树 ${entry.workspaces} · 待消费事件 ${entry.autoResume?.pendingEvents ?? 0}</div>
         ${entry.autoResume?.reason && !entry.autoResume?.enabled ? `<div class="muted">续跑/暂停说明：${esc(entry.autoResume.reason)}</div>` : ""}
       </div>
@@ -434,6 +446,17 @@ function renderSidesTab(): string {
 
   const unarchivedHistoryCount = counts.historyUnarchivedCount ?? 0;
   const archivedHistoryCount = counts.historyArchivedCount ?? 0;
+  const selectedCount = state.selectedSideIds.size;
+  const batchSelectControls = selectableSides.length > 0
+    ? `<button class="btn" data-action="toggle-select-all-sides">${allVisibleSelected ? "取消全选" : "全选本页"}</button>${
+        selectedCount > 0
+          ? (state.confirmArchiveSelected
+            ? `<button class="btn btn-danger" data-action="confirm-archive-selected">确认批量归档 (${selectedCount})</button><button class="btn" data-action="cancel-archive-selected">取消</button>`
+            : `<button class="btn btn-danger" data-action="ask-archive-selected">批量归档 (${selectedCount})</button>`)
+          : ""
+      }`
+    : "";
+
   const historyToolbar = state.sideScope === "history"
     ? `<div class="row">
         <div class="badges">
@@ -442,14 +465,15 @@ function renderSidesTab(): string {
           <button class="btn ${state.historyFilter === "archived" ? "btn-active" : ""}" data-history-filter="archived">已归档 (${archivedHistoryCount})</button>
         </div>
         <div class="badges">
+          ${batchSelectControls}
           ${unarchivedHistoryCount > 0
             ? (state.confirmArchiveHistory
-              ? `<button class="btn btn-danger" data-action="confirm-archive-history">确认一键归档${state.sideQuery.trim() ? "当前筛选" : `全部 (${unarchivedHistoryCount})`}</button><button class="btn" data-action="cancel-archive-history">取消</button>`
-              : `<button class="btn btn-danger" data-action="ask-archive-history">一键归档未归档历史 (${unarchivedHistoryCount})</button>`)
-            : '<span class="pill pill-ok">历史侧已全部归档</span>'}
+              ? `<button class="btn btn-danger" data-action="confirm-archive-history">确认归档 (${unarchivedHistoryCount})</button><button class="btn" data-action="cancel-archive-history">取消</button>`
+              : `<button class="btn btn-danger" data-action="ask-archive-history">一键归档 (${unarchivedHistoryCount})</button>`)
+            : '<span class="pill pill-ok">已全部归档</span>'}
         </div>
       </div>`
-    : "";
+    : (batchSelectControls ? `<div class="row"><div class="badges">${batchSelectControls}</div></div>` : "");
 
   const staleServerBanner = !snap.sideCounts
     ? `<div class="banner banner-danger"><strong>检测到后端 MCP Server 仍是旧进程</strong>：请打开左侧 Customizations → Pi CoWork 重启/刷新 MCP Server，或重启窗口后再点击右上角「刷新」，即可显示正确的当前绑定侧。</div>`
@@ -620,6 +644,8 @@ function bindEvents(root: HTMLElement): void {
       state.sideScope = el.dataset.sideScope as SideScope;
       state.confirmArchiveSideId = null;
       state.confirmArchiveHistory = false;
+      state.confirmArchiveSelected = false;
+      state.selectedSideIds.clear();
       render(true);
       void refreshSnapshot();
     };
@@ -628,8 +654,19 @@ function bindEvents(root: HTMLElement): void {
     el.onclick = () => {
       state.historyFilter = el.dataset.historyFilter as HistoryFilter;
       state.confirmArchiveHistory = false;
+      state.confirmArchiveSelected = false;
+      state.selectedSideIds.clear();
       render(true);
       void refreshSnapshot();
+    };
+  });
+  root.querySelectorAll<HTMLInputElement>("[data-side-check]").forEach((el) => {
+    el.onchange = () => {
+      const id = el.dataset.sideCheck!;
+      if (el.checked) state.selectedSideIds.add(id);
+      else state.selectedSideIds.delete(id);
+      state.confirmArchiveSelected = false;
+      render();
     };
   });
   root.querySelectorAll<HTMLElement>("[data-branch-tab]").forEach((el) => {
@@ -665,7 +702,10 @@ function bindEvents(root: HTMLElement): void {
     state.scope = "project";
     state.sideScope = "current";
     state.sideQuery = "";
+    state.selectedSideIds.clear();
     state.confirmArchiveSideId = null;
+    state.confirmArchiveHistory = false;
+    state.confirmArchiveSelected = false;
     state.selectedTaskId = null;
     state.branchData = null;
     render(true);
@@ -748,6 +788,38 @@ function bindEvents(root: HTMLElement): void {
           });
           state.confirmArchiveSideId = null;
           setToast(`已归档「${targetName}」：停止接单并已通知相关等待侧，原任务与提交历史保留。`);
+          await refreshSnapshot();
+        } catch (err) { setToast(String(err), "danger"); }
+      } else if (action === "toggle-select-all-sides") {
+        const selectable = (state.snapshot?.sides ?? []).filter((e: any) => !e.side?.removedAt);
+        const allSelected = selectable.length > 0 && selectable.every((e: any) => state.selectedSideIds.has(e.side.id));
+        if (allSelected) {
+          for (const e of selectable) state.selectedSideIds.delete(e.side.id);
+        } else {
+          for (const e of selectable) state.selectedSideIds.add(e.side.id);
+        }
+        state.confirmArchiveSelected = false;
+        render();
+      } else if (action === "ask-archive-selected") {
+        state.confirmArchiveSelected = true;
+        render();
+      } else if (action === "cancel-archive-selected") {
+        state.confirmArchiveSelected = false;
+        render();
+      } else if (action === "confirm-archive-selected") {
+        try {
+          const sideIds = [...state.selectedSideIds];
+          const res = await callAppTool("cowork_app_action", {
+            cwd: state.cwd,
+            ...(state.channelId ? { channelId: state.channelId } : {}),
+            ...(state.sideId ? { sideId: state.sideId } : {}),
+            action: "archive_sides_batch",
+            sideIds,
+            reason: "Batch archived selected sides from Antigravity Pi CoWork board",
+          });
+          state.selectedSideIds.clear();
+          state.confirmArchiveSelected = false;
+          setToast(`已批量归档 ${res?.archivedCount ?? 0} 个选中侧，原任务与提交历史完整保留。`);
           await refreshSnapshot();
         } catch (err) { setToast(String(err), "danger"); }
       } else if (action === "ask-archive-history") {

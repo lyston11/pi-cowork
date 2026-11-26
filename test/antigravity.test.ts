@@ -805,7 +805,23 @@ test("Sides tab never truncates bound sides behind >120 historical rows, and pau
       assert.equal(postArchiveSnap.sideCounts.historyArchivedCount, 1);
       assert.equal(postArchiveSnap.sides.find((e: any) => e.side.id === lead.id)?.clientKind, "antigravity");
 
-      // 7. Batch archive all 130 unarchived dead historical sides in one shot while leaving current bound sides untouched.
+      // 7. Checkbox batch archive (archive_sides_batch) + one-click history archive (including unbound historical side whose old PID is alive due to takeover/PID reuse).
+      const reusedPidHist = { id: "pi_0000_livepid", name: "Pi Reused", sessionId: "hist-livepid-sess", pid: process.pid, worktree: piRoot, branch: "main" };
+      directStore.register(reusedPidHist);
+      directStore.release(reusedPidHist);
+      const beforeBatchHist: any = (await server.callTool("cowork_app_snapshot", { cwd: agyRoot, sideId: lead.id, sideScope: "history", sideQuery: "Reused" })).structuredContent;
+      assert.equal(beforeBatchHist.sides[0].alive, false, "unbound historical side must never display as alive even if its old PID is running");
+
+      const selectBatch = await server.callTool("cowork_app_action", {
+        cwd: agyRoot,
+        sideId: lead.id,
+        action: "archive_sides_batch",
+        sideIds: ["pi_0000_0000", "pi_0000_0001"],
+        reason: "Selected checkbox batch test",
+      });
+      assert.equal(selectBatch.isError, undefined);
+      assert.equal((selectBatch.structuredContent as any).archivedCount, 2);
+
       const batchRes = await server.callTool("cowork_app_action", {
         cwd: agyRoot,
         sideId: lead.id,
@@ -813,13 +829,13 @@ test("Sides tab never truncates bound sides behind >120 historical rows, and pau
         reason: "Batch archive test",
       });
       assert.equal(batchRes.isError, undefined);
-      assert.equal((batchRes.structuredContent as any).archivedCount, 130);
+      assert.equal((batchRes.structuredContent as any).archivedCount, 129);
       assert.equal((batchRes.structuredContent as any).remainingUnarchived, 0);
 
       const afterBatchSnap: any = (await server.callTool("cowork_app_snapshot", { cwd: agyRoot, sideId: lead.id, sideScope: "history", historyFilter: "archived" })).structuredContent;
       assert.equal(afterBatchSnap.sideCounts.currentTotal, 2);
       assert.equal(afterBatchSnap.sideCounts.historyUnarchivedCount, 0);
-      assert.equal(afterBatchSnap.sideCounts.historyArchivedCount, 131);
+      assert.equal(afterBatchSnap.sideCounts.historyArchivedCount, 132);
       assert.equal(afterBatchSnap.sides[0].clientKind, "antigravity");
       assert.ok(afterBatchSnap.sides[0].side.sessionId);
 
