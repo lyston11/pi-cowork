@@ -1049,7 +1049,7 @@ export class HandoffStore {
     });
   }
 
-  restoreSide(actor: Side, targetId: string, reason = "User restored archived side"): Side {
+  restoreSide(actor: Side, targetId: string, reason = "User restored archived side", rebind = true): Side {
     text(targetId, "Side id", 256);
     text(reason, "Restore reason", 2000);
     return this.transaction(() => {
@@ -1057,12 +1057,23 @@ export class HandoffStore {
       if (!current || current.sessionId !== actor.sessionId) throw new Error("Current side ownership has changed");
       const target = this.sideById(targetId, true);
       if (!target) throw new Error("Side not found; refresh the side directory");
-      if (!target.removedAt) return target;
       const at = new Date().toISOString();
-      this.db.prepare("INSERT INTO handoff_side_lifecycle(side_id,session_id,action,actor,reason,at) VALUES(?,?,'restore',?,?,?)")
-        .run(target.id, target.sessionId, actor.id, reason, at);
-      this.db.prepare("INSERT INTO handoff_resume_state(side_id,enabled,routing_paused,reason) VALUES(?,1,0,NULL) ON CONFLICT(side_id) DO UPDATE SET enabled=1,routing_paused=0,reason=NULL")
-        .run(target.id);
+      if (target.removedAt) {
+        this.db.prepare("INSERT INTO handoff_side_lifecycle(side_id,session_id,action,actor,reason,at) VALUES(?,?,'restore',?,?,?)")
+          .run(target.id, target.sessionId, actor.id, reason, at);
+        this.db.prepare("INSERT INTO handoff_resume_state(side_id,enabled,routing_paused,reason) VALUES(?,1,0,NULL) ON CONFLICT(side_id) DO UPDATE SET enabled=1,routing_paused=0,reason=NULL")
+          .run(target.id);
+      }
+      if (rebind) {
+        const sessionInUse = this.db.prepare("SELECT 1 FROM handoff_side_bindings WHERE session_id=? AND side_id<>? LIMIT 1").get(target.sessionId, target.id);
+        const sessionTransferred = this.db.prepare("SELECT 1 FROM handoff_side_transfers WHERE from_session=? LIMIT 1").get(target.sessionId);
+        if (!sessionInUse && !sessionTransferred) {
+          this.db.prepare("INSERT INTO handoff_side_bindings(side_id,session_id) VALUES(?,?) ON CONFLICT(side_id) DO UPDATE SET session_id=excluded.session_id")
+            .run(target.id, target.sessionId);
+          this.db.prepare("INSERT INTO handoff_side_sessions(session_id,side_id,released_at) VALUES(?,?,NULL) ON CONFLICT(session_id) DO UPDATE SET released_at=NULL WHERE side_id=excluded.side_id")
+            .run(target.sessionId, target.id);
+        }
+      }
       return this.sideById(target.id, true)!;
     });
   }

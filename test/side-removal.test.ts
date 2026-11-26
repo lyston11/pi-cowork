@@ -125,6 +125,7 @@ test('restoring an archived side appends lifecycle audit, allows resume/takeover
     const restored = f.store.restoreSide(owner, old.id, 'User asked to restore');
     assert.equal(restored.removedAt, undefined);
     assert.equal(f.store.isSideArchived(old.id), false);
+    assert.equal(f.store.sides().some(s => s.id === old.id), true, 'restored side should immediately return to current bindings');
     assert.equal(f.store.resumeStatus(old.id).enabled, true);
 
     // Restored side can re-register (resume its session) and receive tasks again.
