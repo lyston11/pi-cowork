@@ -911,11 +911,11 @@ export class HandoffStore {
 
   register(side: Side): void {
     this.transaction(() => {
-      if (this.db.prepare("SELECT 1 FROM handoff_side_removals WHERE side_id=?").get(side.id)) throw new Error("Side was removed; it cannot register again");
       const bound = this.sessionSide(side.sessionId);
       const historical = this.historicalSessionSide(side.sessionId);
       if (historical && historical.id !== side.id) throw new Error("Session belongs to another historical side; use its inherited identity");
       if (bound && bound.id !== side.id) throw new Error("Session is bound to another side; use its inherited identity");
+      if (this.db.prepare("SELECT 1 FROM handoff_side_removals WHERE side_id=?").get(side.id)) throw new Error("Side was removed; it cannot register again");
       this.db.prepare(`INSERT INTO handoff_sides(id,name,session_id,pid,worktree,branch) VALUES(?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET name=excluded.name,session_id=excluded.session_id,
         pid=excluded.pid,worktree=excluded.worktree,branch=excluded.branch`).run(
@@ -986,6 +986,11 @@ export class HandoffStore {
       this.db.prepare("UPDATE handoff_sides SET session_id=?,pid=?,worktree=?,branch=? WHERE id=?").run(actor.sessionId, actor.pid, actor.worktree, actor.branch, target.id);
       this.db.prepare("UPDATE handoff_side_sessions SET released_at=? WHERE side_id=? AND session_id=?").run(at,target.id,target.sessionId);
       this.db.prepare("INSERT INTO handoff_side_transfers(side_id,from_session,to_session,actor_side,reason,at) VALUES(?,?,?,?,?,?)").run(target.id, target.sessionId, actor.sessionId, actor.id, reason, at);
+      // Auto-archive the 0-task temporary side that performed the takeover so it never lingers as unarchived history.
+      this.db.prepare("INSERT OR IGNORE INTO handoff_side_removals(side_id,session_id,actor,reason,at) VALUES(?,?,?,?,?)")
+        .run(actor.id, actor.sessionId, target.id, `Auto-archived temporary side after taking over ${target.id}`, at);
+      this.db.prepare("INSERT INTO handoff_resume_state(side_id,enabled,routing_paused,reason) VALUES(?,0,1,?) ON CONFLICT(side_id) DO UPDATE SET enabled=0,routing_paused=1,consumer=NULL,lease_until=0,reason=excluded.reason")
+        .run(actor.id, "接管后自动归档临时侧");
       return { ...actor, id: target.id, name: target.name };
     });
   }

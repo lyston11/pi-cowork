@@ -38,6 +38,8 @@ test("takeover preserves both task roles, history and stable identity across res
     assert.deepEqual(f.store.read(received.id, inherited.id).events, originalEvents);
     assert.equal(f.store.read(received.id, inherited.id).items[0].checked, true);
     assert.equal(f.store.sides().some((side) => side.id === fresh.id), false);
+    assert.equal(f.store.isSideArchived(fresh.id), true, "temporary empty side should be auto-archived after takeover");
+    assert.equal(f.store.historyPageForHumanUi({ filter: "unarchived", query: fresh.id }).matched, 0);
     assert.throws(() => f.store.read(received.id, third.id), /not found or not visible/);
     assert.throws(() => f.store.register(old), /replaced/);
     assert.throws(() => f.store.register(fresh), /inherited identity/);
