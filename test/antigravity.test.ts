@@ -10,6 +10,8 @@ import { CoworkMcpServer } from "../agy/mcp-server.ts";
 import { handleAgyHook } from "../agy/hook-worker.ts";
 import { waitForCoworkResume } from "../agy/wait-resume.ts";
 import { ResumeDaemon, type DispatchPacket } from "../agy/resume-daemon.ts";
+import { resolveChannel } from "../channel.ts";
+import { HandoffStore } from "../store.ts";
 
 const repoRoot = resolve(import.meta.dirname, "..");
 
@@ -583,6 +585,205 @@ test("ResumeDaemon discovers Antigravity sides, defers while busy, advances curs
     assert.equal(packets.length, 3);
   } finally {
     daemon.stop();
+    await server.shutdown();
+    if (previousState === undefined) delete process.env.PI_COWORK_STATE_DIR;
+    else process.env.PI_COWORK_STATE_DIR = previousState;
+    rmSync(temp, { recursive: true, force: true });
+    rmSync(state, { recursive: true, force: true });
+  }
+});
+
+test("Sides tab never truncates bound sides behind >120 historical rows, and pause/archive blocks new routing and wakes waiting peers", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "pi-agy-sides-routing-"));
+  const state = mkdtempSync(join(tmpdir(), "pi-agy-sides-routing-state-"));
+  const previousState = process.env.PI_COWORK_STATE_DIR;
+  process.env.PI_COWORK_STATE_DIR = state;
+  const server = new CoworkMcpServer();
+
+  try {
+    const { piRoot, agyRoot } = initGitPair(temp);
+
+    // 1. Register 3 active bound sides (Lead, Worker B, Worker C) and seed 130 historical pi_00... sides.
+    const lead = JSON.parse((await server.callTool("cowork_identity", { name: "总设计师", __agySession: { conversationId: "conv-lead", cwd: agyRoot } })).content[0].text).self;
+    const workerB = JSON.parse((await server.callTool("cowork_identity", { name: "2侧·后端", __agySession: { conversationId: "conv-b", cwd: piRoot } })).content[0].text).self;
+    const workerC = JSON.parse((await server.callTool("cowork_identity", { name: "3侧·工具", __agySession: { conversationId: "conv-c", cwd: piRoot } })).content[0].text).self;
+
+    const channel = resolveChannel(agyRoot);
+    const directStore = new HandoffStore(channel.rootDir);
+    try {
+      for (let i = 0; i < 130; i++) {
+        const histId = `pi_0000_${String(i).padStart(4, "0")}`;
+        const histSide = { id: histId, name: `历史旧侧 ${i}`, sessionId: `hist-sess-${i}`, pid: 2147483647, worktree: piRoot, branch: "main" };
+        directStore.register(histSide);
+        directStore.release(histSide);
+      }
+
+      // 2. cowork_app_snapshot defaults to current bound sides and reports exact counts + roster.
+      const snapRes = await server.callTool("cowork_app_snapshot", { cwd: agyRoot, sideId: lead.id, scope: "project" });
+      assert.equal(snapRes.isError, undefined);
+      const snap: any = snapRes.structuredContent;
+      assert.equal(snap.sideCounts.currentTotal, 3);
+      assert.equal(snap.sideCounts.availableCount, 3);
+      assert.equal(snap.sideCounts.pausedCount, 0);
+      assert.equal(snap.sideCounts.historyTotal, 130);
+      assert.deepEqual(snap.boundSides.map((s: any) => s.id).sort(), [lead.id, workerB.id, workerC.id].sort());
+      assert.equal(snap.sides.length, 3);
+
+      const histSnapRes = await server.callTool("cowork_app_snapshot", { cwd: agyRoot, sideId: lead.id, sideScope: "history" });
+      const histSnap: any = histSnapRes.structuredContent;
+      assert.equal(histSnap.sides.length, 100);
+      assert.equal(histSnap.historyMatched, 130);
+      assert.equal(histSnap.historyHasMore, true);
+
+      // 3. Create cross-side work: Lead -> Worker B (open), Worker C -> blocked on internalAction owned by Worker B,
+      //    and Worker B -> Worker C (completed awaiting B's review).
+      const openTask = JSON.parse((await server.callTool("cowork_create", {
+        to: workerB.id,
+        subject: "Backend API fix",
+        body: "Fix backend",
+        items: ["done"],
+        requiresIntegration: false,
+        __agySession: { conversationId: "conv-lead", cwd: agyRoot },
+      })).content[0].text).task;
+
+      const cTask = JSON.parse((await server.callTool("cowork_create", {
+        to: workerC.id,
+        subject: "Tools sync",
+        body: "Sync tools",
+        items: ["done"],
+        requiresIntegration: false,
+        __agySession: { conversationId: "conv-lead", cwd: agyRoot },
+      })).content[0].text).task;
+
+      const blockedC = JSON.parse((await server.callTool("cowork_block", {
+        id: cTask.id,
+        reason: "Need backend window",
+        internalAction: { owner: workerB.id, action: "Provide window", expectedResult: "Window timestamp" },
+        __agySession: { conversationId: "conv-c", cwd: piRoot },
+      })).content[0].text).task;
+      const actionId = blockedC.block.action.id;
+
+      // Clear any prior pending resume events for Lead and Worker C before pausing Worker B.
+      for (const side of [lead, workerC]) {
+        assert(directStore.acquireResume(side.id, side.sessionId, `drain-${side.id}`));
+        const pre = directStore.pendingResume(side.id, `drain-${side.id}`);
+        if (pre) directStore.acknowledgeResume(side.id, `drain-${side.id}`, pre.throughSeq);
+        directStore.releaseResume(side.id, `drain-${side.id}`);
+      }
+
+      // 4. Pause Worker B from the board (targeting another side, NOT self!).
+      const pauseRes = await server.callTool("cowork_app_action", {
+        cwd: agyRoot,
+        sideId: lead.id,
+        action: "toggle_auto",
+        targetId: workerB.id,
+        enabled: false,
+        reason: "临时暂停2侧",
+      });
+      assert.equal(pauseRes.isError, undefined);
+      assert.equal((pauseRes.structuredContent as any).autoResume.enabled, false);
+      assert.equal((pauseRes.structuredContent as any).autoResume.routingPaused, true);
+
+      // All sides see Worker B's availability as "paused" in cowork_sides AND cowork_list!
+      const sidesForLead = JSON.parse((await server.callTool("cowork_sides", { __agySession: { conversationId: "conv-lead", cwd: agyRoot } })).content[0].text);
+      const bEntry = sidesForLead.sides.find((s: any) => s.id === workerB.id);
+      assert.equal(bEntry.availability, "paused");
+      assert.equal(bEntry.pauseReason, "临时暂停2侧");
+
+      const listForLead = JSON.parse((await server.callTool("cowork_list", { activeOnly: true, __agySession: { conversationId: "conv-lead", cwd: agyRoot } })).content[0].text);
+      const listedOpen = listForLead.tasks.find((t: any) => t.id === openTask.id);
+      assert.equal(listedOpen.assignee.availability, "paused");
+
+      // New delegation and new internalAction targeting paused Worker B are rejected!
+      const rejectedCreate = await server.callTool("cowork_create", {
+        to: workerB.id,
+        subject: "Should be blocked",
+        body: "Cannot route to paused side",
+        items: ["nope"],
+        requiresIntegration: false,
+        __agySession: { conversationId: "conv-lead", cwd: agyRoot },
+      });
+      assert.equal(rejectedCreate.isError, true);
+      assert.match(rejectedCreate.content[0].text, /paused/);
+
+      const cTask2 = JSON.parse((await server.callTool("cowork_create", {
+        to: workerC.id,
+        subject: "Another tool task",
+        body: "Still works because C is available",
+        items: ["done"],
+        requiresIntegration: false,
+        __agySession: { conversationId: "conv-lead", cwd: agyRoot },
+      })).content[0].text).task;
+      const rejectedAction = await server.callTool("cowork_block", {
+        id: cTask2.id,
+        reason: "Try paused owner",
+        internalAction: { owner: workerB.id, action: "Check", expectedResult: "Result" },
+        __agySession: { conversationId: "conv-c", cwd: piRoot },
+      });
+      assert.equal(rejectedAction.isError, true);
+      assert.match(rejectedAction.content[0].text, /paused/);
+
+      // Waiting peers (Lead for openTask, Worker C for actionId) IMMEDIATELY receive peer-unavailable events!
+      assert(directStore.acquireResume(lead.id, lead.sessionId, "check-lead"));
+      const leadBatch = directStore.pendingResume(lead.id, "check-lead");
+      assert.ok(leadBatch);
+      assert(leadBatch.events.some((e) => e.kind === "peer-unavailable" && e.taskId === openTask.id));
+      directStore.acknowledgeResume(lead.id, "check-lead", leadBatch.throughSeq);
+      directStore.releaseResume(lead.id, "check-lead");
+
+      assert(directStore.acquireResume(workerC.id, workerC.sessionId, "check-c"));
+      const cBatch = directStore.pendingResume(workerC.id, "check-c");
+      assert.ok(cBatch);
+      assert(cBatch.events.some((e) => e.kind === "peer-unavailable" && e.taskId === cTask.id && e.actionId === actionId));
+      directStore.acknowledgeResume(workerC.id, "check-c", cBatch.throughSeq);
+      directStore.releaseResume(workerC.id, "check-c");
+
+      // 5. Resuming Worker B restores availability="available" and allows delegation again!
+      const resumeRes = await server.callTool("cowork_app_action", {
+        cwd: agyRoot,
+        sideId: lead.id,
+        action: "toggle_auto",
+        targetId: workerB.id,
+        enabled: true,
+      });
+      assert.equal(resumeRes.isError, undefined);
+      assert.equal((resumeRes.structuredContent as any).autoResume.enabled, true);
+      assert.equal((resumeRes.structuredContent as any).autoResume.routingPaused, false);
+
+      const allowedCreate = await server.callTool("cowork_create", {
+        to: workerB.id,
+        subject: "Allowed after resume",
+        body: "Worker B is active again",
+        items: ["ok"],
+        requiresIntegration: false,
+        __agySession: { conversationId: "conv-lead", cwd: agyRoot },
+      });
+      assert.equal(allowedCreate.isError, undefined);
+
+      // 6. Archiving Worker B notifies Lead (who has open tasks assigned to Worker B) via peer-unavailable!
+      const archiveRes = await server.callTool("cowork_app_action", {
+        cwd: agyRoot,
+        sideId: lead.id,
+        action: "archive_side",
+        targetId: workerB.id,
+        expectedSessionId: workerB.sessionId,
+        reason: "Archived in test",
+      });
+      assert.equal(archiveRes.isError, undefined);
+
+      assert(directStore.acquireResume(lead.id, lead.sessionId, "check-lead-archive"));
+      const leadArchiveBatch = directStore.pendingResume(lead.id, "check-lead-archive");
+      assert.ok(leadArchiveBatch);
+      assert(leadArchiveBatch.events.some((e) => e.kind === "peer-unavailable" && e.taskId === openTask.id));
+      directStore.releaseResume(lead.id, "check-lead-archive");
+
+      const postArchiveSnap: any = (await server.callTool("cowork_app_snapshot", { cwd: agyRoot, sideId: lead.id })).structuredContent;
+      assert.equal(postArchiveSnap.sideCounts.currentTotal, 2);
+      assert.equal(postArchiveSnap.sideCounts.historyTotal, 131);
+    } finally {
+      directStore.close();
+    }
+  } finally {
     await server.shutdown();
     if (previousState === undefined) delete process.env.PI_COWORK_STATE_DIR;
     else process.env.PI_COWORK_STATE_DIR = previousState;

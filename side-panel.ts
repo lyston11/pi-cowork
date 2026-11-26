@@ -71,7 +71,7 @@ export async function showSides(ctx: ExtensionContext, store: HandoffStore, self
           const entries = sides.slice(start, start + Math.ceil((visibleCount + 1) / 2)).flatMap((side, n) => {
             const i = start + n;
             return [
-            `${i === selected ? '> ' : '  '}${plain(side.name)}${side.id === self.id ? ' [本侧]' : ''} · ${side.removedAt ? '已归档' : processStatus(side)}`,
+            `${i === selected ? '> ' : '  '}${plain(side.name)}${side.id === self.id ? ' [本侧]' : ''} · ${side.removedAt ? '已归档' : side.availability === 'paused' ? '已暂停' : processStatus(side)}`,
             `  ${plain(side.id)} · ${plain(side.branch)}`,
           ]; });
           lines = [...prefix, ...(entries.length ? entries.slice(listOffset % 2, listOffset % 2 + visibleCount) : ['没有匹配的侧'])];

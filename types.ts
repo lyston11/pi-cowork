@@ -1,5 +1,7 @@
 export const HANDOFF_EXTENSION_VERSION = "5.4.10";
 
+export type SideAvailability = "available" | "paused" | "offline" | "archived";
+
 export interface Side {
   id: string;
   name: string;
@@ -8,6 +10,8 @@ export interface Side {
   worktree: string;
   branch: string;
   removedAt?: string;
+  availability?: SideAvailability;
+  pauseReason?: string | null;
 }
 
 export type TaskPriority = "urgent" | "high" | "normal" | "low";
@@ -35,7 +39,7 @@ export interface BlockerAction {
   evidence?: string;
   dependencyId?: number;
   priority: TaskPriority;
-  ownerAvailability: "available" | "paused" | "offline" | "archived";
+  ownerAvailability: SideAvailability;
 }
 
 export interface TaskBlock {

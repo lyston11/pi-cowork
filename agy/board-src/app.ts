@@ -6,11 +6,14 @@ import {
 
 type TabKind = "tasks" | "sides" | "branches";
 type BranchSubTab = "active" | "archive" | "remote";
+type SideScope = "current" | "history";
 
 interface BoardState {
   tab: TabKind;
   scope: "own" | "project";
   sort: "pending" | "reviewed" | "id";
+  sideScope: SideScope;
+  sideQuery: string;
   branchTab: BranchSubTab;
   query: string;
   cwd: string;
@@ -33,6 +36,8 @@ const state: BoardState = {
   tab: "tasks",
   scope: "project",
   sort: "pending",
+  sideScope: "current",
+  sideQuery: "",
   branchTab: "active",
   query: "",
   cwd: "",
@@ -116,6 +121,8 @@ async function refreshSnapshot(): Promise<void> {
       ...(state.sideId ? { sideId: state.sideId } : {}),
       scope: state.scope,
       sort: state.sort,
+      sideScope: state.sideScope,
+      ...(state.sideQuery.trim() ? { sideQuery: state.sideQuery.trim() } : {}),
     });
     state.snapshot = data;
     state.cwd = data?.cwd ?? "";
@@ -278,6 +285,8 @@ function renderTasksTab(): string {
             ${stateBadge(t.state)}
             <span class="pill">${t.kind === "local" ? "本侧" : "跨侧"}</span>
             ${t.block ? `<span class="pill ${t.block.needsReview ? "pill-warn" : "pill-err"}">${t.block.userRequest ? "需用户配合" : t.block.needsReview ? "待复核" : "阻塞"}</span>` : ""}
+            ${t.state === "open" && t.assignee?.availability === "paused" ? '<span class="pill pill-warn">承接侧已暂停</span>' : ""}
+            ${t.state === "open" && t.assignee?.availability === "archived" ? '<span class="pill pill-err">承接侧已归档</span>' : ""}
             ${t.integration ? `<span class="pill ${t.integration.state === "pushed" ? "pill-ok" : t.integration.state === "blocked" ? "pill-err" : "pill-warn"}">集成:${esc(t.integration.state)}</span>` : ""}
           </div>
           <span class="muted">清单 ${checked}/${total}</span>
@@ -302,23 +311,47 @@ function renderTasksTab(): string {
   return `${banner}${actionCards}${taskCards || '<div class="empty">当前视图下暂无任务</div>'}`;
 }
 
+function availabilityPill(availability: string): string {
+  const map: Record<string, [string, string]> = {
+    available: ["启用中", "pill-ok"],
+    paused: ["已暂停 · 不接新单", "pill-warn"],
+    offline: ["已离线", "pill-err"],
+    archived: ["已归档", "pill-p3"],
+  };
+  const [label, cls] = map[availability] ?? [availability, ""];
+  return `<span class="pill ${cls}">${esc(label)}</span>`;
+}
+
 function renderSidesTab(): string {
   const snap = state.snapshot;
   if (!snap) return '<div class="empty">暂无侧信息</div>';
   const sides: any[] = snap.sides ?? [];
+  const boundSides: any[] = snap.boundSides ?? [];
+  const counts = snap.sideCounts ?? {
+    currentTotal: boundSides.length,
+    availableCount: boundSides.filter((s) => s.availability === "available").length,
+    pausedCount: boundSides.filter((s) => s.availability === "paused").length,
+    offlineCount: boundSides.filter((s) => s.availability === "offline").length,
+    historyTotal: 0,
+  };
   const currentId = snap.self?.id;
-  const liveCount = sides.filter((s) => s.alive && !s.side.removedAt).length;
-  const activeCount = sides.filter((s) => s.current && !s.side.removedAt).length;
+
+  const rosterHtml = boundSides.length
+    ? `<div class="badges" style="margin-top:6px;">
+        ${boundSides.map((b) => {
+          const tag = b.availability === "available" ? "启用" : b.availability === "paused" ? "暂停" : "离线";
+          const cls = b.availability === "available" ? "pill-ok" : b.availability === "paused" ? "pill-warn" : "pill-err";
+          return `<span class="pill ${cls}">${esc(b.name)}${b.isSelf ? " · 本侧" : ""} (${tag})</span>`;
+        }).join("")}
+      </div>`
+    : '<div class="muted" style="margin-top:4px;">当前没有已绑定的活动侧</div>';
 
   const cards = sides.map((entry) => {
     const s = entry.side;
     const isSelf = s.id === currentId;
     const archived = !!s.removedAt;
-    const statusPill = archived
-      ? '<span class="pill pill-p3">已归档</span>'
-      : entry.alive
-        ? '<span class="pill pill-ok">进程存活</span>'
-        : '<span class="pill pill-warn">已离线</span>';
+    const availability = entry.availability ?? s.availability ?? (archived ? "archived" : "offline");
+    const isPaused = !archived && (!entry.autoResume?.enabled || availability === "paused");
     const confirming = state.confirmArchiveSideId === s.id;
     return `
       <div class="card">
@@ -326,25 +359,45 @@ function renderSidesTab(): string {
           <div class="badges">
             <strong>${esc(s.name)}</strong>
             ${isSelf ? '<span class="pill pill-p2">当前会话</span>' : ""}
-            ${statusPill}
+            ${availabilityPill(availability)}
             <span class="pill">续跑:${entry.autoResume?.enabled ? "开" : "停"}</span>
           </div>
           <div class="badges">
-            ${!archived && isSelf ? `<button class="btn" data-action="toggle-auto" data-enabled="${entry.autoResume?.enabled ? "0" : "1"}">${entry.autoResume?.enabled ? "暂停续跑" : "恢复续跑"}</button>` : ""}
+            ${!archived ? `<button class="btn ${isPaused ? "btn-primary" : ""}" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="${isPaused ? "1" : "0"}">${isPaused ? "继续执行" : "暂停执行"}</button>` : ""}
             ${!archived ? (confirming
-              ? `<button class="btn btn-danger" data-action="confirm-archive" data-side-id="${esc(s.id)}" data-session-id="${esc(s.sessionId)}">确认归档</button><button class="btn" data-action="cancel-archive">取消</button>`
+              ? `<button class="btn btn-danger" data-action="confirm-archive" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-session-id="${esc(s.sessionId)}">确认归档</button><button class="btn" data-action="cancel-archive">取消</button>`
               : `<button class="btn" data-action="ask-archive" data-side-id="${esc(s.id)}">归档</button>`) : ""}
           </div>
         </div>
-        <div class="mono muted">${esc(s.id)} · PID ${s.pid} · 分支 ${esc(s.branch)}</div>
-        <div class="muted">工作区：${esc(s.worktree)} · 未关任务 ${entry.openTasks} · 活动工作树 ${entry.workspaces}</div>
+        <div class="mono muted">${esc(s.id)} · PID ${s.pid}${entry.alive ? " (存活)" : " (未运行)"} · 分支 ${esc(s.branch)}</div>
+        <div class="muted">工作区：${esc(s.worktree)} · 未关任务 ${entry.openTasks} · 活动工作树 ${entry.workspaces} · 待消费事件 ${entry.autoResume?.pendingEvents ?? 0}</div>
+        ${entry.autoResume?.reason && !entry.autoResume?.enabled ? `<div class="muted">暂停/归档说明：${esc(entry.autoResume.reason)}</div>` : ""}
       </div>
     `;
   }).join("");
 
+  const emptyMsg = state.sideScope === "current"
+    ? (state.sideQuery.trim() ? "没有匹配的当前绑定侧" : "当前项目暂无绑定侧")
+    : (state.sideQuery.trim() ? "没有匹配的历史侧" : "暂无历史登记侧");
+
+  const historyNote = state.sideScope === "history" && snap.historyHasMore
+    ? `<div class="muted" style="text-align:center;">历史侧共匹配 ${snap.historyMatched} 条，当前展示前 ${sides.length} 条；请输入名称或 ID 进一步筛选。</div>`
+    : "";
+
   return `
-    <div class="banner banner-info">当前绑定 ${activeCount} 侧 · 进程存活 ${liveCount} 侧 · 历史及总计 ${sides.length} 侧</div>
-    ${cards || '<div class="empty">暂无已登记侧</div>'}
+    <div class="banner banner-info">
+      <div><strong>当前共绑定 ${counts.currentTotal} 侧</strong>（启用 ${counts.availableCount} · 暂停 ${counts.pausedCount} · 离线 ${counts.offlineCount}）· 历史登记 ${counts.historyTotal} 侧</div>
+      ${rosterHtml}
+    </div>
+    <div class="row">
+      <div class="badges">
+        <button class="btn ${state.sideScope === "current" ? "btn-active" : ""}" data-side-scope="current">当前绑定 (${counts.currentTotal})</button>
+        <button class="btn ${state.sideScope === "history" ? "btn-active" : ""}" data-side-scope="history">历史登记 (${counts.historyTotal})</button>
+      </div>
+      <input class="input" id="side-search-input" placeholder="搜索侧名称或 ID…" value="${esc(state.sideQuery)}" />
+    </div>
+    ${cards || `<div class="empty">${emptyMsg}</div>`}
+    ${historyNote}
   `;
 }
 
@@ -452,7 +505,7 @@ function render(): void {
     </div>
     <div class="tabs">
       <button class="tab ${state.tab === "tasks" ? "active" : ""}" data-tab="tasks">任务看板</button>
-      <button class="tab ${state.tab === "sides" ? "active" : ""}" data-tab="sides">项目侧</button>
+      <button class="tab ${state.tab === "sides" ? "active" : ""}" data-tab="sides">项目侧${snap?.sideCounts ? ` (${snap.sideCounts.currentTotal})` : ""}</button>
       <button class="tab ${state.tab === "branches" ? "active" : ""}" data-tab="branches">分支收口</button>
     </div>
     ${subbar}
@@ -478,6 +531,13 @@ function bindEvents(root: HTMLElement): void {
   root.querySelectorAll<HTMLElement>("[data-scope]").forEach((el) => {
     el.onclick = () => {
       state.scope = el.dataset.scope as "own" | "project";
+      void refreshSnapshot();
+    };
+  });
+  root.querySelectorAll<HTMLElement>("[data-side-scope]").forEach((el) => {
+    el.onclick = () => {
+      state.sideScope = el.dataset.sideScope as SideScope;
+      state.confirmArchiveSideId = null;
       void refreshSnapshot();
     };
   });
@@ -512,6 +572,9 @@ function bindEvents(root: HTMLElement): void {
     state.cwd = "";
     state.sideId = "";
     state.scope = "project";
+    state.sideScope = "current";
+    state.sideQuery = "";
+    state.confirmArchiveSideId = null;
     state.selectedTaskId = null;
     state.branchData = null;
     void refreshSnapshot().then(() => {
@@ -527,6 +590,25 @@ function bindEvents(root: HTMLElement): void {
     if (nextInput) { nextInput.focus(); nextInput.setSelectionRange(nextInput.value.length, nextInput.value.length); }
   };
 
+  const sideSearchInput = root.querySelector<HTMLInputElement>("#side-search-input");
+  if (sideSearchInput) {
+    sideSearchInput.onkeydown = (ev) => {
+      if (ev.key === "Enter") {
+        state.sideQuery = sideSearchInput.value;
+        void refreshSnapshot();
+      }
+    };
+    sideSearchInput.oninput = () => {
+      state.sideQuery = sideSearchInput.value;
+      if (state.sideScope === "current") {
+        void refreshSnapshot().then(() => {
+          const nextInput = document.getElementById("side-search-input") as HTMLInputElement | null;
+          if (nextInput) { nextInput.focus(); nextInput.setSelectionRange(nextInput.value.length, nextInput.value.length); }
+        });
+      }
+    };
+  }
+
   root.querySelectorAll<HTMLElement>("[data-action]").forEach((el) => {
     el.onclick = async () => {
       const action = el.dataset.action;
@@ -541,8 +623,17 @@ function bindEvents(root: HTMLElement): void {
       } else if (action === "toggle-auto") {
         try {
           const enabled = el.dataset.enabled === "1";
-          await callAppTool("cowork_app_action", { cwd: state.cwd, ...(state.sideId ? { sideId: state.sideId } : {}), action: "toggle_auto", enabled });
-          setToast(enabled ? "已恢复本侧自动续跑" : "已暂停本侧自动续跑");
+          const targetId = el.dataset.sideId || state.sideId;
+          const targetName = el.dataset.sideName || targetId;
+          await callAppTool("cowork_app_action", {
+            cwd: state.cwd,
+            ...(state.channelId ? { channelId: state.channelId } : {}),
+            ...(state.sideId ? { sideId: state.sideId } : {}),
+            action: "toggle_auto",
+            targetId,
+            enabled,
+          });
+          setToast(enabled ? `已恢复「${targetName}」继续执行并允许接单` : `已暂停「${targetName}」执行：停止接收新转交并已通知相关等待侧`);
           await refreshSnapshot();
         } catch (err) { setToast(String(err), "danger"); }
       } else if (action === "ask-archive") {
@@ -553,8 +644,10 @@ function bindEvents(root: HTMLElement): void {
         render();
       } else if (action === "confirm-archive") {
         try {
+          const targetName = el.dataset.sideName || el.dataset.sideId || "";
           await callAppTool("cowork_app_action", {
             cwd: state.cwd,
+            ...(state.channelId ? { channelId: state.channelId } : {}),
             ...(state.sideId ? { sideId: state.sideId } : {}),
             action: "archive_side",
             targetId: el.dataset.sideId,
@@ -562,7 +655,7 @@ function bindEvents(root: HTMLElement): void {
             reason: "Archived from Antigravity Pi CoWork board",
           });
           state.confirmArchiveSideId = null;
-          setToast("侧已归档，原任务与提交历史保留。");
+          setToast(`已归档「${targetName}」：停止接单并已通知相关等待侧，原任务与提交历史保留。`);
           await refreshSnapshot();
         } catch (err) { setToast(String(err), "danger"); }
       } else if (action === "sync-main") {

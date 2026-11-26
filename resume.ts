@@ -19,6 +19,7 @@ export const RESUME_EVENT_ACTIONS: Record<ResumeEvent["kind"], string> = {
   integration: "发起方读取集成结果和检查；已推送则核对并关闭，受阻则处理原因，排队或运行中等待事件。",
   close: "读取验收结果，继续因此可推进的相关待办，不重做已关闭交付。",
   cancel: "任务已正式取消：停止该任务的后续实施，不重开、不继续交付；代码和历史保留。相关依赖重新核对，不能把取消当成产物已交付。",
+  'peer-unavailable': '对侧已暂停或归档，不再继续承接或执行。先用 cowork_sides 核对各侧 availability（available/paused/offline/archived），并用 cowork_read 或 cowork_action 复核受影响项：不要继续等待已暂停或已归档的侧，应取消原转交改为本侧实施，或撤回/改派给仍为 available 的侧。',
   checkpoint: "必须重读指定未收口任务，即使摘要未变；核对相关依赖、授权和实际阻塞。userRequestNeedsReview 表示旧用户请求须由 Agent 复核：已有授权内自行继续，内部依赖由责任侧处理；仅本人操作或缺失输入才保留用户请求；旧审批等待由 Agent 撤下并自行处理，不再转交用户批准。",
 };
 

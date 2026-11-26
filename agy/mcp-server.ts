@@ -196,6 +196,8 @@ export class CoworkMcpServer {
             sideId: Type.Optional(Type.String()),
             scope: Type.Optional(Type.Union([Type.Literal("own"), Type.Literal("project")])),
             sort: Type.Optional(Type.Union([Type.Literal("pending"), Type.Literal("reviewed"), Type.Literal("id")])),
+            sideScope: Type.Optional(Type.Union([Type.Literal("current"), Type.Literal("history")])),
+            sideQuery: Type.Optional(Type.String()),
           }),
           false,
         ),
@@ -213,6 +215,7 @@ export class CoworkMcpServer {
         inputSchema: toMcpJsonSchema(
           Type.Object({
             cwd: Type.Optional(Type.String()),
+            channelId: Type.Optional(Type.String()),
             sideId: Type.Optional(Type.String()),
             action: Type.Union([
               Type.Literal("toggle_auto"),
@@ -463,6 +466,8 @@ export class CoworkMcpServer {
     if (name === "cowork_app_snapshot") {
       const requestedScope = input.scope === "own" ? "own" : "project";
       const sort = input.sort === "reviewed" || input.sort === "id" ? input.sort : "pending";
+      const sideScope = input.sideScope === "history" ? "history" : "current";
+      const sideQuery = typeof input.sideQuery === "string" ? input.sideQuery.trim() : "";
       const page = requestedScope === "own" && !self
         ? { tasks: [], snapshot: { ids: [], eventSeq: 0, userRequestCount: 0 } }
         : store.listForHumanUi({
@@ -473,16 +478,72 @@ export class CoworkMcpServer {
       const actions = requestedScope === "own" && !self
         ? []
         : store.blockerActions(requestedScope === "own" ? self!.id : undefined);
-      const currentSet = new Set(store.sidePage({ scope: "current", limit: 100 }).sides.map((s) => s.id));
-      const allSides = store.sidePage({ scope: "all", limit: 100 }).sides;
-      const sides = allSides.map((s) => {
+
+      // Load ALL currently bound sides (never truncated by historical rows).
+      const allCurrentSides: Side[] = [];
+      let after: string | undefined;
+      for (;;) {
+        const curPage = store.sidePage({ scope: "current", after, limit: 100 });
+        allCurrentSides.push(...curPage.sides);
+        if (!curPage.nextAfter) break;
+        after = curPage.nextAfter;
+      }
+
+      const enrichSide = (s: Side, isCurrent: boolean) => {
         const info = store.sideForHumanUi(s.id);
+        const availability = info.side.availability ?? (info.side.removedAt ? "archived" : "offline");
         return {
           ...info,
-          current: currentSet.has(s.id),
-          alive: !s.removedAt && isPidAlive(s.pid),
+          current: isCurrent,
+          alive: !info.side.removedAt && isPidAlive(info.side.pid),
+          availability,
         };
-      });
+      };
+
+      const availabilityRank: Record<string, number> = { available: 0, paused: 1, offline: 2, archived: 3 };
+      const currentEntries = allCurrentSides
+        .map((s) => enrichSide(s, true))
+        .sort((a, b) =>
+          (availabilityRank[a.availability] ?? 9) - (availabilityRank[b.availability] ?? 9)
+          || Number(b.side.id === self?.id) - Number(a.side.id === self?.id)
+          || a.side.name.localeCompare(b.side.name, "zh-CN")
+          || a.side.id.localeCompare(b.side.id),
+        );
+
+      const historyTotal = store.sidePage({ scope: "history", limit: 1 }).total;
+      const sideCounts = {
+        currentTotal: currentEntries.length,
+        availableCount: currentEntries.filter((e) => e.availability === "available").length,
+        pausedCount: currentEntries.filter((e) => e.availability === "paused").length,
+        offlineCount: currentEntries.filter((e) => e.availability === "offline").length,
+        historyTotal,
+      };
+      const boundSides = currentEntries.map((e) => ({
+        id: e.side.id,
+        name: e.side.name,
+        availability: e.availability,
+        isSelf: self?.id === e.side.id,
+      }));
+
+      let sides: ReturnType<typeof enrichSide>[];
+      let historyMatched = historyTotal;
+      let historyHasMore = false;
+      if (sideScope === "current") {
+        const q = sideQuery.toLowerCase();
+        sides = q
+          ? currentEntries.filter((e) => e.side.name.toLowerCase().includes(q) || e.side.id.toLowerCase().includes(q))
+          : currentEntries;
+      } else {
+        const histPage = store.sidePage({
+          scope: "history",
+          ...(sideQuery ? { query: sideQuery } : {}),
+          limit: 100,
+        });
+        historyMatched = histPage.matched;
+        historyHasMore = histPage.nextAfter !== null;
+        sides = histPage.sides.map((s) => enrichSide(s, false));
+      }
+
       const payload = {
         cwd,
         channel: managed.channel,
@@ -490,6 +551,12 @@ export class CoworkMcpServer {
         self,
         scope: requestedScope,
         sort,
+        sideScope,
+        sideQuery,
+        sideCounts,
+        boundSides,
+        historyMatched,
+        historyHasMore,
         tasks: page.tasks,
         userRequestCount: page.snapshot.userRequestCount ?? 0,
         actions,
@@ -497,7 +564,7 @@ export class CoworkMcpServer {
         autoResume: self ? store.resumeStatus(self.id) : null,
       };
       return {
-        content: [{ type: "text" as const, text: JSON.stringify({ tasks: page.tasks.length, sides: sides.length }) }],
+        content: [{ type: "text" as const, text: JSON.stringify({ tasks: page.tasks.length, currentSides: sideCounts.currentTotal, sides: sides.length }) }],
         structuredContent: payload,
       };
     }
@@ -532,10 +599,13 @@ export class CoworkMcpServer {
     if (name === "cowork_app_action") {
       const action = String(input.action ?? "");
       if (action === "toggle_auto") {
-        if (!self) throw new Error("未绑定当前 Antigravity 会话侧。");
+        const targetId = typeof input.targetId === "string" && input.targetId.trim() ? input.targetId.trim() : self?.id;
+        if (!targetId) throw new Error("未指定要暂停或继续的协作侧。");
+        const target = store.sideForHumanUi(targetId).side;
         const enabled = Boolean(input.enabled);
-        store.setResumeEnabled(self.id, enabled, enabled ? null : "用户在看板暂停自动续跑", true);
-        const payload = { ok: true, autoResume: store.resumeStatus(self.id) };
+        const pauseReason = typeof input.reason === "string" && input.reason.trim() ? input.reason.trim() : "用户在看板暂停该侧执行";
+        store.setResumeEnabled(target.id, enabled, enabled ? null : pauseReason, true);
+        const payload = { ok: true, targetId: target.id, targetName: target.name, autoResume: store.resumeStatus(target.id) };
         return { content: [{ type: "text" as const, text: JSON.stringify(payload) }], structuredContent: payload };
       }
       if (action === "rename_side") {

@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { HANDOFF_EXTENSION_VERSION, type CreateInput, type HandoffTask, type Side, type TaskEvent, type TaskPriority, type TaskSummary, type BackgroundResult, type UserAction, type BlockerAction, type BlockerActionInput } from "./types.ts";
+import { HANDOFF_EXTENSION_VERSION, type CreateInput, type HandoffTask, type Side, type SideAvailability, type TaskEvent, type TaskPriority, type TaskSummary, type BackgroundResult, type UserAction, type BlockerAction, type BlockerActionInput } from "./types.ts";
 
 function text(value: unknown, name: string, max: number): string {
   if (typeof value !== "string" || !value.trim() || value.length > max) {
@@ -105,7 +105,7 @@ export interface HumanTaskSnapshot {
 export interface ResumeEvent {
   seq: number;
   taskId: number;
-  kind: "created" | "complete" | "reopen" | "close" | "cancel" | "dependency" | "checkpoint" | "integration" | "blocked" | "reply" | "priority" | "background" | "action-request" | "action-result";
+  kind: "created" | "complete" | "reopen" | "close" | "cancel" | "dependency" | "checkpoint" | "integration" | "blocked" | "reply" | "priority" | "background" | "action-request" | "action-result" | "peer-unavailable";
   actionId?: number;
 }
 
@@ -300,6 +300,7 @@ export class HandoffStore {
           side_id TEXT PRIMARY KEY REFERENCES handoff_sides(id),
           ack_seq INTEGER NOT NULL DEFAULT 0,
           enabled INTEGER NOT NULL DEFAULT 1,
+          routing_paused INTEGER NOT NULL DEFAULT 0,
           reason TEXT,
           consumer TEXT,
           lease_until INTEGER NOT NULL DEFAULT 0
@@ -418,6 +419,9 @@ export class HandoffStore {
       `);
       // Bootstrap old clients' records once. Triggers also cover writes by Pi
       // processes still running an earlier extension version.
+      if (!(this.db.prepare("PRAGMA table_info(handoff_resume_state)").all() as Array<{ name: string }>).some(column => column.name === "routing_paused")) {
+        this.db.exec("ALTER TABLE handoff_resume_state ADD COLUMN routing_paused INTEGER NOT NULL DEFAULT 0");
+      }
       if (!exists) this.db.exec(`
         INSERT OR IGNORE INTO handoff_resume_events(recipient,task_id,kind,source)
           SELECT assignee,id,'created','task:'||id FROM handoff_tasks WHERE creator<>assignee;
@@ -720,6 +724,18 @@ export class HandoffStore {
         events.set(`${kind}:${id}`, { seq: Number(row.seq), taskId: Number(row.task_id), kind, actionId: Number(id) });
         continue;
       }
+      if (kind === 'peer-unavailable') {
+        if (row.current_kind === 'close' || row.current_kind === 'cancel') continue;
+        const actionMatch = /:action:(\d+)$/.exec(String(row.source));
+        const actionId = actionMatch ? Number(actionMatch[1]) : undefined;
+        events.set(`peer-unavailable:${row.task_id}:${actionId ?? 0}`, {
+          seq: Number(row.seq),
+          taskId: Number(row.task_id),
+          kind,
+          ...(actionId === undefined ? {} : { actionId }),
+        });
+        continue;
+      }
       if (row.current_kind === "cancel" && kind !== "cancel") relevant = false;
       if (relevant) events.set(kind === 'background' ? String(row.source) : Number(row.task_id), { seq: Number(row.seq), taskId: Number(row.task_id), kind });
     }
@@ -738,15 +754,114 @@ export class HandoffStore {
     this.db.prepare("UPDATE handoff_resume_state SET consumer=NULL,lease_until=0 WHERE side_id=? AND consumer=?").run(actor, consumer);
   }
 
+  private isRoutingPaused(sideId: string): { paused: boolean; reason: string | null } {
+    const row = this.db.prepare("SELECT enabled,routing_paused,reason FROM handoff_resume_state WHERE side_id=?").get(sideId) as { enabled?: number; routing_paused?: number; reason?: string | null } | undefined;
+    return {
+      paused: row?.enabled === 0 && row?.routing_paused === 1,
+      reason: row?.reason ? String(row.reason) : null,
+    };
+  }
+
+  private computeSideAvailability(row: { pid: unknown; removed_at?: unknown; bound_session?: unknown; resume_enabled?: unknown; routing_paused?: unknown }): SideAvailability {
+    if (row.removed_at) return "archived";
+    if (!row.bound_session) return "offline";
+    if (row.resume_enabled === 0 && row.routing_paused === 1) return "paused";
+    let alive = false;
+    const pid = Number(row.pid);
+    if (Number.isInteger(pid) && pid > 0) {
+      try { process.kill(pid, 0); alive = true; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "EPERM") alive = true; }
+    }
+    if (!alive) return "offline";
+    return row.resume_enabled === 0 ? "paused" : "available";
+  }
+
+  private sideFromRow(row: Record<string, unknown>): Side {
+    const availability = this.computeSideAvailability({
+      pid: row.pid,
+      removed_at: row.removed_at,
+      bound_session: row.bound_session,
+      resume_enabled: row.resume_enabled,
+      routing_paused: row.routing_paused,
+    });
+    const pauseReason = availability === "paused" && row.resume_reason ? String(row.resume_reason) : undefined;
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      sessionId: String(row.session_id),
+      pid: Number(row.pid),
+      worktree: String(row.worktree),
+      branch: String(row.branch),
+      availability,
+      ...(pauseReason ? { pauseReason } : {}),
+      ...(row.removed_at ? { removedAt: String(row.removed_at) } : {}),
+    };
+  }
+
+  private notifyPeersSideUnavailable(sideId: string, state: "paused" | "archived"): void {
+    const token = randomUUID();
+    const insert = this.db.prepare("INSERT OR IGNORE INTO handoff_resume_events(recipient,task_id,kind,source) VALUES(?,?,'peer-unavailable',?)");
+
+    // 1. Notify creators of open cross-side tasks currently assigned to this side.
+    const openAssigned = this.db.prepare(`SELECT t.id,t.creator FROM handoff_tasks t
+      WHERE t.assignee=? AND t.creator<>?
+        AND COALESCE((SELECT kind FROM handoff_task_events WHERE task_id=t.id
+          AND kind IN ('complete','close','reopen','cancel') ORDER BY seq DESC LIMIT 1),'reopen')='reopen'`).all(sideId, sideId);
+    for (const row of openAssigned) {
+      insert.run(String(row.creator), Number(row.id), `peer-unavailable:${state}:${sideId}:${token}:assigned:${row.id}`);
+    }
+
+    // 2. Notify assignees of completed cross-side tasks awaiting review by this side.
+    const awaitingReview = this.db.prepare(`SELECT t.id,t.assignee FROM handoff_tasks t
+      WHERE t.creator=? AND t.assignee<>?
+        AND (SELECT kind FROM handoff_task_events WHERE task_id=t.id
+          AND kind IN ('complete','close','reopen','cancel') ORDER BY seq DESC LIMIT 1)='complete'`).all(sideId, sideId);
+    for (const row of awaitingReview) {
+      insert.run(String(row.assignee), Number(row.id), `peer-unavailable:${state}:${sideId}:${token}:review:${row.id}`);
+    }
+
+    // 3. Notify requesters waiting on active prerequisite actions owned by this side.
+    for (const row of this.actionRows('active', 'a.owner=?', sideId)) {
+      if (String(row.assignee) === sideId) continue;
+      insert.run(String(row.assignee), Number(row.task_id), `peer-unavailable:${state}:${sideId}:${token}:action:${row.id}`);
+    }
+
+    // 4. Notify assignees of open blocked tasks whose active dependency is an open task on this side.
+    const dependentBlocked = this.db.prepare(`SELECT DISTINCT waiting.id AS waiting_id, waiting.assignee AS recipient, dep.id AS dep_id
+      FROM handoff_task_dependencies d
+      JOIN handoff_tasks waiting ON waiting.id=d.task_id
+      JOIN handoff_tasks dep ON dep.id=d.dependency_id
+      WHERE dep.assignee=? AND waiting.assignee<>?
+        AND d.block_seq=(SELECT seq FROM handoff_task_events WHERE task_id=waiting.id
+          AND kind IN ('block','unblock','complete','close','reopen','cancel') ORDER BY seq DESC LIMIT 1)
+        AND COALESCE((SELECT kind FROM handoff_task_events WHERE task_id=dep.id
+          AND kind IN ('complete','close','reopen','cancel') ORDER BY seq DESC LIMIT 1),'reopen')='reopen'`).all(sideId, sideId);
+    for (const row of dependentBlocked) {
+      insert.run(String(row.recipient), Number(row.waiting_id), `peer-unavailable:${state}:${sideId}:${token}:dep:${row.waiting_id}:${row.dep_id}`);
+    }
+  }
+
   setResumeEnabled(actor: string, enabled: boolean, reason: string | null = null, requestedByUser = false): void {
     this.transaction(() => {
+      if (!this.sideById(actor, true)) throw new Error('Side not found');
       if (this.isSideArchived(actor)) {
         if (enabled) throw new Error('Side was removed (archived); start a new Pi session to join again');
         return;
       }
-      const previous = this.db.prepare("SELECT enabled,ack_seq FROM handoff_resume_state WHERE side_id=?").get(actor);
-      this.db.prepare(`INSERT INTO handoff_resume_state(side_id,enabled,reason) VALUES(?,?,?)
-        ON CONFLICT(side_id) DO UPDATE SET enabled=excluded.enabled,reason=excluded.reason`).run(actor, Number(enabled), reason);
+      const previous = this.db.prepare("SELECT enabled,routing_paused,ack_seq FROM handoff_resume_state WHERE side_id=?").get(actor);
+      if (!enabled && requestedByUser) {
+        this.db.prepare(`INSERT INTO handoff_resume_state(side_id,enabled,routing_paused,reason,consumer,lease_until) VALUES(?,0,1,?,NULL,0)
+          ON CONFLICT(side_id) DO UPDATE SET enabled=0,routing_paused=1,reason=excluded.reason,consumer=NULL,lease_until=0`).run(actor, reason);
+        if (previous?.enabled !== 0 || previous?.routing_paused !== 1) {
+          this.notifyPeersSideUnavailable(actor, "paused");
+        }
+      } else if (!enabled) {
+        this.db.prepare(`INSERT INTO handoff_resume_state(side_id,enabled,reason) VALUES(?,0,?)
+          ON CONFLICT(side_id) DO UPDATE SET enabled=0,reason=excluded.reason`).run(actor, reason);
+      } else {
+        this.db.prepare(`INSERT INTO handoff_resume_state(side_id,enabled,routing_paused,reason) VALUES(?,1,0,?)
+          ON CONFLICT(side_id) DO UPDATE SET enabled=1,routing_paused=0,reason=excluded.reason`).run(actor, reason);
+      }
       if (enabled && (previous?.enabled === 0 || requestedByUser)) {
         // A human recovery command checks current work, never replays the old cursor.
         // Keep at most one outstanding retry for a task until it is consumed.
@@ -765,10 +880,15 @@ export class HandoffStore {
   }
 
   resumeStatus(actor: string): Record<string, unknown> {
-    const state = this.db.prepare("SELECT enabled,ack_seq,reason FROM handoff_resume_state WHERE side_id=?").get(actor);
+    const state = this.db.prepare("SELECT enabled,routing_paused,ack_seq,reason FROM handoff_resume_state WHERE side_id=?").get(actor);
     const ackSeq = Number(state?.ack_seq ?? 0);
-    return { enabled: state ? !!state.enabled : true, ackSeq, reason: state?.reason ?? null,
-      pendingEvents: Number(this.db.prepare("SELECT COUNT(*) AS total FROM handoff_resume_events WHERE recipient=? AND seq>?").get(actor, ackSeq)!.total) };
+    return {
+      enabled: state ? !!state.enabled : true,
+      routingPaused: state ? !!(state.enabled === 0 && state.routing_paused) : false,
+      ackSeq,
+      reason: state?.reason ?? null,
+      pendingEvents: Number(this.db.prepare("SELECT COUNT(*) AS total FROM handoff_resume_events WHERE recipient=? AND seq>?").get(actor, ackSeq)!.total),
+    };
   }
 
   close(): void {
@@ -883,41 +1003,47 @@ export class HandoffStore {
       this.db.prepare('INSERT INTO handoff_side_removals(side_id,session_id,actor,reason,at) VALUES(?,?,?,?,?)').run(target.id, target.sessionId, actor.id, reason, at);
       this.db.prepare("UPDATE handoff_side_bindings SET session_id=NULL WHERE side_id=?").run(target.id);
       this.db.prepare("UPDATE handoff_side_sessions SET released_at=? WHERE side_id=? AND session_id=?").run(at,target.id,target.sessionId);
-      this.db.prepare("INSERT INTO handoff_resume_state(side_id,enabled,reason) VALUES(?,0,?) ON CONFLICT(side_id) DO UPDATE SET enabled=0,consumer=NULL,lease_until=0,reason=excluded.reason").run(target.id, '侧已归档');
-      return { ...target, removedAt: at };
+      this.db.prepare("INSERT INTO handoff_resume_state(side_id,enabled,routing_paused,reason) VALUES(?,0,1,?) ON CONFLICT(side_id) DO UPDATE SET enabled=0,routing_paused=1,consumer=NULL,lease_until=0,reason=excluded.reason").run(target.id, '侧已归档');
+      this.notifyPeersSideUnavailable(target.id, "archived");
+      return { ...target, removedAt: at, availability: "archived" };
     });
   }
 
   private sideById(id: string, includeRemoved = false): Side | undefined {
-    const row = this.db.prepare(`SELECT s.*,r.at AS removed_at FROM handoff_sides s
-      LEFT JOIN handoff_side_removals r ON r.side_id=s.id WHERE s.id=? AND (? OR r.side_id IS NULL)`).get(id, Number(includeRemoved)) as Record<string, unknown> | undefined;
+    const row = this.db.prepare(`SELECT s.*,b.session_id AS bound_session,r.at AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason
+      FROM handoff_sides s
+      LEFT JOIN handoff_side_bindings b ON b.side_id=s.id
+      LEFT JOIN handoff_side_removals r ON r.side_id=s.id
+      LEFT JOIN handoff_resume_state rs ON rs.side_id=s.id
+      WHERE s.id=? AND (? OR r.side_id IS NULL)`).get(id, Number(includeRemoved)) as Record<string, unknown> | undefined;
     if (!row) return undefined;
-    return { id: String(row.id), name: String(row.name), sessionId: String(row.session_id), pid: Number(row.pid), worktree: String(row.worktree), branch: String(row.branch), ...(row.removed_at ? { removedAt: String(row.removed_at) } : {}) };
+    return this.sideFromRow(row);
   }
 
   private currentSides(): Side[] {
-    return this.db.prepare(`SELECT s.* FROM handoff_sides s WHERE EXISTS(
-      SELECT 1 FROM handoff_side_bindings b WHERE b.side_id=s.id AND b.session_id IS NOT NULL
-    ) AND NOT EXISTS(SELECT 1 FROM handoff_side_removals r WHERE r.side_id=s.id) ORDER BY s.name,s.id`).all().map((row) => ({
-      id: String(row.id), name: String(row.name), sessionId: String(row.session_id), pid: Number(row.pid), worktree: String(row.worktree), branch: String(row.branch),
-    }));
+    return this.db.prepare(`SELECT s.*,b.session_id AS bound_session,NULL AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason
+      FROM handoff_sides s
+      JOIN handoff_side_bindings b ON b.side_id=s.id AND b.session_id IS NOT NULL
+      LEFT JOIN handoff_resume_state rs ON rs.side_id=s.id
+      WHERE NOT EXISTS(SELECT 1 FROM handoff_side_removals r WHERE r.side_id=s.id) ORDER BY s.name,s.id`).all().map((row) => this.sideFromRow(row as Record<string, unknown>));
   }
 
   private allSides(includeRemoved = false): Side[] {
-    return this.db.prepare(`SELECT s.*,r.at AS removed_at FROM handoff_sides s LEFT JOIN handoff_side_removals r ON r.side_id=s.id
-      WHERE (? OR r.side_id IS NULL) ORDER BY name,id`).all(Number(includeRemoved)).map((row) => ({
-        id: String(row.id), name: String(row.name), sessionId: String(row.session_id), pid: Number(row.pid), worktree: String(row.worktree), branch: String(row.branch),
-        ...(row.removed_at ? { removedAt: String(row.removed_at) } : {}),
-      }));
+    return this.db.prepare(`SELECT s.*,b.session_id AS bound_session,r.at AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason
+      FROM handoff_sides s
+      LEFT JOIN handoff_side_bindings b ON b.side_id=s.id
+      LEFT JOIN handoff_side_removals r ON r.side_id=s.id
+      LEFT JOIN handoff_resume_state rs ON rs.side_id=s.id
+      WHERE (? OR r.side_id IS NULL) ORDER BY s.name,s.id`).all(Number(includeRemoved)).map((row) => this.sideFromRow(row as Record<string, unknown>));
   }
 
   sides(includeRemoved = false): Side[] {
-    return this.db.prepare(`SELECT s.*,r.at AS removed_at FROM handoff_sides s LEFT JOIN handoff_side_removals r ON r.side_id=s.id WHERE (? OR r.side_id IS NULL) AND EXISTS(
-      SELECT 1 FROM handoff_side_bindings b WHERE b.side_id=s.id AND b.session_id IS NOT NULL
-    ) ORDER BY name,id`).all(Number(includeRemoved)).map((row) => ({
-      id: String(row.id), name: String(row.name), sessionId: String(row.session_id), pid: Number(row.pid), worktree: String(row.worktree), branch: String(row.branch),
-      ...(row.removed_at ? { removedAt: String(row.removed_at) } : {}),
-    }));
+    return this.db.prepare(`SELECT s.*,b.session_id AS bound_session,r.at AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason
+      FROM handoff_sides s
+      JOIN handoff_side_bindings b ON b.side_id=s.id AND b.session_id IS NOT NULL
+      LEFT JOIN handoff_side_removals r ON r.side_id=s.id
+      LEFT JOIN handoff_resume_state rs ON rs.side_id=s.id
+      WHERE (? OR r.side_id IS NULL) ORDER BY s.name,s.id`).all(Number(includeRemoved)).map((row) => this.sideFromRow(row as Record<string, unknown>));
   }
 
   sideForHumanUi(id: string) {
@@ -941,12 +1067,12 @@ export class HandoffStore {
       : scope === 'history'
         ? 'AND NOT EXISTS(SELECT 1 FROM handoff_side_bindings hb WHERE hb.side_id=s.id AND hb.session_id IS NOT NULL)'
         : '';
-    const base = `FROM handoff_sides s LEFT JOIN handoff_side_removals r ON r.side_id=s.id WHERE s.id>? ${scopeSql}
+    const base = `FROM handoff_sides s LEFT JOIN handoff_side_bindings b ON b.side_id=s.id LEFT JOIN handoff_side_removals r ON r.side_id=s.id LEFT JOIN handoff_resume_state rs ON rs.side_id=s.id WHERE s.id>? ${scopeSql}
       AND (instr(lower(s.name),lower(?))>0 OR instr(lower(s.id),lower(?))>0)`;
-    const rows = this.db.prepare(`SELECT s.*,r.at AS removed_at ${base} ORDER BY s.id LIMIT ?`).all(after, query, query, limit + 1);
+    const rows = this.db.prepare(`SELECT s.*,b.session_id AS bound_session,r.at AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason ${base} ORDER BY s.id LIMIT ?`).all(after, query, query, limit + 1);
     const hasMore = rows.length > limit;
     if (hasMore) rows.pop();
-    const sides = rows.map(row => ({ id: String(row.id), name: String(row.name), sessionId: String(row.session_id), pid: Number(row.pid), worktree: String(row.worktree), branch: String(row.branch), ...(row.removed_at ? { removedAt: String(row.removed_at) } : {}) }));
+    const sides = rows.map(row => this.sideFromRow(row as Record<string, unknown>));
     const counts = this.db.prepare(`SELECT COUNT(*) AS total ${base}`).get('', query, query)!;
     return { sides, nextAfter: hasMore ? sides.at(-1)!.id : null, total: Number(counts.total), matched: Number(counts.total) };
   }
@@ -967,6 +1093,12 @@ export class HandoffStore {
       const matches = this.currentSides().filter((side) => side.id === to || side.name === to);
       if (matches.length !== 1) throw new Error("Assignee not found or name is ambiguous; use an id from cowork_sides");
       const assignee = matches[0].id;
+      if (assignee !== actor) {
+        const paused = this.isRoutingPaused(assignee);
+        if (paused.paused) {
+          throw new Error(`Assignee side ${matches[0].name} (${assignee}) is paused${paused.reason ? ` (${paused.reason})` : ""}; execute locally or delegate to an available side from cowork_sides`);
+        }
+      }
       const hash = createHash("sha256").update(JSON.stringify({ assignee, subject, ...(taskPriority !== 'normal' ? { priority: taskPriority } : {}), body, items, refs, ...(requiresIntegration ? { requiresIntegration } : {}) })).digest("hex");
       if (key !== null) {
         const existing = this.db.prepare("SELECT id,payload_hash FROM handoff_tasks WHERE creator=? AND idempotency_key=?").get(actor, key);
@@ -997,7 +1129,7 @@ export class HandoffStore {
   private actionRows(scope: 'active' | number, where: 'a.owner=? OR t.assignee=?' | 'a.id=?' | 'a.owner=?' | '1', ...params: (string | number)[]) {
     const eventSeq = scope === 'active' ? Number.MAX_SAFE_INTEGER : scope;
     return this.db.prepare(`SELECT a.*,t.assignee, owner.name AS owner_name, owner.pid, requester.name AS requester_name,
-      binding.session_id AS bound_session, archived.at AS archived_at,s.enabled,r.seq AS result_seq,r.data_json AS result
+      binding.session_id AS bound_session, archived.at AS archived_at,s.enabled,s.routing_paused,r.seq AS result_seq,r.data_json AS result
       FROM handoff_blocker_actions a JOIN handoff_tasks t ON t.id=a.task_id
       JOIN handoff_sides owner ON owner.id=a.owner JOIN handoff_sides requester ON requester.id=t.assignee
       LEFT JOIN handoff_side_bindings binding ON binding.side_id=a.owner
@@ -1021,11 +1153,13 @@ export class HandoffStore {
     const effective = inherited.map(r => priority(r.priority)).reduce<TaskPriority>((max, value) => priorityRank[value] > priorityRank[max] ? value : max, 'low');
     const result = row.result === null ? undefined : JSON.parse(String(row.result)) as { status: 'ready' | 'waiting'; evidence: string; dependencyId?: number; observedSeq?: number };
     const dependencyChanged = result?.dependencyId !== undefined && this.dependencyRevision(result.dependencyId, through) > (result.observedSeq ?? 0);
-    let ownerAvailability: BlockerAction['ownerAvailability'] = row.archived_at ? 'archived' : 'offline';
-    if (row.bound_session && !row.archived_at) {
-      try { process.kill(Number(row.pid), 0); ownerAvailability = row.enabled === 0 ? 'paused' : 'available'; }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === 'EPERM') ownerAvailability = row.enabled === 0 ? 'paused' : 'available'; }
-    }
+    const ownerAvailability = this.computeSideAvailability({
+      pid: row.pid,
+      removed_at: row.archived_at,
+      bound_session: row.bound_session,
+      resume_enabled: row.enabled,
+      routing_paused: row.routing_paused,
+    });
     return { id: Number(row.id), taskId: Number(row.task_id), owner: { id: String(row.owner), name: String(row.owner_name) },
       requester: { id: String(row.assignee), name: String(row.requester_name) }, action: String(row.action), expectedResult: String(row.expected_result),
       status: dependencyChanged ? 'pending' : result?.status ?? 'pending', revision: Number(row.result_seq ?? 0), evidence: result?.evidence,
@@ -1290,8 +1424,16 @@ export class HandoffStore {
       if (withdrawAction && action) throw new Error('Cannot withdraw and set an internalAction together');
       let actionId: number | null | undefined = existing ? null : undefined;
       if (action) {
-        if (!this.sideById(action.owner)) throw new Error('Unknown or removed action owner; use an exact ID from cowork_sides');
-        if (existing?.owner.id === action.owner && existing.action === action.action.trim() && existing.expectedResult === action.expectedResult.trim()) actionId = existing.id;
+        const ownerSide = this.sideById(action.owner);
+        if (!ownerSide) throw new Error('Unknown or removed action owner; use an exact ID from cowork_sides');
+        const sameExisting = existing?.owner.id === action.owner && existing.action === action.action.trim() && existing.expectedResult === action.expectedResult.trim();
+        if (!sameExisting) {
+          const ownerPaused = this.isRoutingPaused(action.owner);
+          if (ownerPaused.paused) {
+            throw new Error(`Action owner side ${ownerSide.name} (${action.owner}) is paused${ownerPaused.reason ? ` (${ownerPaused.reason})` : ""}; do it locally, withdrawAction, or assign an available side from cowork_sides`);
+          }
+        }
+        if (sameExisting) actionId = existing.id;
         else actionId = Number(this.db.prepare('INSERT INTO handoff_blocker_actions(task_id,owner,action,expected_result) VALUES(?,?,?,?)')
           .run(id, action.owner, action.action.trim(), action.expectedResult.trim()).lastInsertRowid);
       }
@@ -1405,6 +1547,12 @@ export class HandoffStore {
       if (task.creator.id !== actor || task.state !== "completed") throw new Error("Only the creator can return a completed task for changes");
       if (task.integration?.state === "queued" || task.integration?.state === "running") throw new Error("Integration is queued/running; wait for its result before returning changes");
       if (task.integration?.state === "pushed") throw new Error("Already integrated code requires a new corrective task, not reopening the delivered commit");
+      if (task.assignee.id !== actor && !this.isSideArchived(task.assignee.id)) {
+        const paused = this.isRoutingPaused(task.assignee.id);
+        if (paused.paused) {
+          throw new Error(`Cannot return work to paused side ${task.assignee.name} (${task.assignee.id})${paused.reason ? ` (${paused.reason})` : ""}; handle locally or create a new task for an available side`);
+        }
+      }
       return true;
     });
   }
