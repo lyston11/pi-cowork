@@ -113,3 +113,39 @@ test('a current side archives itself and releases its live consumer atomically',
     assert.throws(() => f.store.register(owner), /removed/);
   } finally { f.close(); }
 });
+
+test('restoring an archived side appends lifecycle audit, allows resume/takeover and re-archiving without deleting removal history', () => {
+  const f = fixture();
+  try {
+    const archived = f.store.removeSide(owner, old.id, old.sessionId, 'Archived by mistake');
+    assert.ok(archived.removedAt);
+    assert.equal(f.store.isSideArchived(old.id), true);
+    assert.throws(() => f.store.register(old), /removed/);
+
+    const restored = f.store.restoreSide(owner, old.id, 'User asked to restore');
+    assert.equal(restored.removedAt, undefined);
+    assert.equal(f.store.isSideArchived(old.id), false);
+    assert.equal(f.store.resumeStatus(old.id).enabled, true);
+
+    // Restored side can re-register (resume its session) and receive tasks again.
+    f.store.register({ ...old, pid: process.pid });
+    assert.equal(f.store.sides().some(s => s.id === old.id), true);
+    const task = f.store.create({ to: old.id, subject: 'back in action', body: 'restored', items: ['ok'] }, owner.id);
+    assert.equal(task.assignee.id, old.id);
+
+    // Can also be archived a second time without hitting PRIMARY KEY conflict on handoff_side_removals.
+    const reArchived = f.store.removeSide(owner, old.id, old.sessionId, 'Archived again later');
+    assert.ok(reArchived.removedAt);
+    assert.equal(f.store.isSideArchived(old.id), true);
+    assert.throws(() => f.store.register(old), /removed/);
+
+    // Original append-only audit guarantees remain intact.
+    const db = new DatabaseSync(f.store.dbPath);
+    try {
+      assert.throws(() => db.exec('DELETE FROM handoff_side_removals'), /append-only/);
+      assert.throws(() => db.exec('DELETE FROM handoff_side_lifecycle'), /append-only/);
+      const actions = db.prepare('SELECT action FROM handoff_side_lifecycle WHERE side_id=? ORDER BY seq').all(old.id).map((r: any) => r.action);
+      assert.deepEqual(actions, ['archive', 'restore', 'archive']);
+    } finally { db.close(); }
+  } finally { f.close(); }
+});

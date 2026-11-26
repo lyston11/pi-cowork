@@ -414,6 +414,8 @@ function renderSidesTab(): string {
       controlBtns += confirming
         ? `<button class="btn btn-danger" data-action="confirm-archive" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-session-id="${esc(s.sessionId)}">确认归档</button><button class="btn" data-action="cancel-archive">取消</button>`
         : `<button class="btn" data-action="ask-archive" data-side-id="${esc(s.id)}">归档</button>`;
+    } else {
+      controlBtns += `<button class="btn btn-primary" data-action="restore-side" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}">取消归档</button>`;
     }
     return `
       <div class="card">
@@ -788,6 +790,21 @@ function bindEvents(root: HTMLElement): void {
           });
           state.confirmArchiveSideId = null;
           setToast(`已归档「${targetName}」：停止接单并已通知相关等待侧，原任务与提交历史保留。`);
+          await refreshSnapshot();
+        } catch (err) { setToast(String(err), "danger"); }
+      } else if (action === "restore-side") {
+        try {
+          const targetId = el.dataset.sideId;
+          const targetName = el.dataset.sideName || targetId || "";
+          await callAppTool("cowork_app_action", {
+            cwd: state.cwd,
+            ...(state.channelId ? { channelId: state.channelId } : {}),
+            ...(state.sideId ? { sideId: state.sideId } : {}),
+            action: "restore_side",
+            targetId,
+            reason: "Restored from Antigravity Pi CoWork board",
+          });
+          setToast(`已取消归档「${targetName}」，可恢复原会话或通过 cowork_takeover 接管继续使用。`);
           await refreshSnapshot();
         } catch (err) { setToast(String(err), "danger"); }
       } else if (action === "toggle-select-all-sides") {

@@ -95,6 +95,9 @@ const immutable = (table: string) => `
     BEGIN SELECT RAISE(ABORT, 'CoWork records are append-only'); END;
 `;
 
+const isArchivedSql = (sideExpr: string) => `COALESCE((SELECT l.action='archive' FROM handoff_side_lifecycle l WHERE l.side_id=${sideExpr} ORDER BY l.seq DESC LIMIT 1), EXISTS(SELECT 1 FROM handoff_side_removals r WHERE r.side_id=${sideExpr}))=1`;
+const archivedAtSql = (sideExpr: string) => `CASE WHEN ${isArchivedSql(sideExpr)} THEN COALESCE((SELECT l.at FROM handoff_side_lifecycle l WHERE l.side_id=${sideExpr} AND l.action='archive' ORDER BY l.seq DESC LIMIT 1), (SELECT r.at FROM handoff_side_removals r WHERE r.side_id=${sideExpr})) ELSE NULL END`;
+
 export interface HumanTaskSnapshot {
   ids: number[];
   eventSeq: number;
@@ -187,11 +190,30 @@ export class HandoffStore {
           at TEXT NOT NULL
         );
         ${immutable("handoff_side_removals")}
-        CREATE TRIGGER IF NOT EXISTS handoff_removed_side_update BEFORE UPDATE ON handoff_sides
-          WHEN EXISTS(SELECT 1 FROM handoff_side_removals WHERE side_id=OLD.id)
+        CREATE TABLE IF NOT EXISTS handoff_side_lifecycle (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          side_id TEXT NOT NULL REFERENCES handoff_sides(id),
+          session_id TEXT NOT NULL,
+          action TEXT NOT NULL CHECK(action IN ('archive','restore')),
+          actor TEXT NOT NULL REFERENCES handoff_sides(id),
+          reason TEXT NOT NULL,
+          at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS handoff_side_lifecycle_side ON handoff_side_lifecycle(side_id,seq);
+        ${immutable("handoff_side_lifecycle")}
+        CREATE TRIGGER IF NOT EXISTS handoff_side_removals_mirror AFTER INSERT ON handoff_side_removals
+          BEGIN INSERT INTO handoff_side_lifecycle(side_id,session_id,action,actor,reason,at)
+            VALUES(NEW.side_id,NEW.session_id,'archive',NEW.actor,NEW.reason,NEW.at); END;
+        INSERT INTO handoff_side_lifecycle(side_id,session_id,action,actor,reason,at)
+          SELECT r.side_id,r.session_id,'archive',r.actor,r.reason,r.at FROM handoff_side_removals r
+          WHERE NOT EXISTS(SELECT 1 FROM handoff_side_lifecycle l WHERE l.side_id=r.side_id);
+        DROP TRIGGER IF EXISTS handoff_removed_side_update;
+        CREATE TRIGGER handoff_removed_side_update BEFORE UPDATE ON handoff_sides
+          WHEN ${isArchivedSql("OLD.id")}
           BEGIN SELECT RAISE(ABORT,'Side was removed; it cannot register again'); END;
-        CREATE TRIGGER IF NOT EXISTS handoff_removed_side_insert BEFORE INSERT ON handoff_sides
-          WHEN EXISTS(SELECT 1 FROM handoff_side_removals WHERE side_id=NEW.id)
+        DROP TRIGGER IF EXISTS handoff_removed_side_insert;
+        CREATE TRIGGER handoff_removed_side_insert BEFORE INSERT ON handoff_sides
+          WHEN ${isArchivedSql("NEW.id")}
           BEGIN SELECT RAISE(ABORT,'Side was removed; it cannot register again'); END;
         DROP TRIGGER IF EXISTS handoff_side_owner_guard_v2;
         CREATE TRIGGER IF NOT EXISTS handoff_side_owner_guard_v3 BEFORE UPDATE ON handoff_sides
@@ -227,21 +249,23 @@ export class HandoffStore {
         CREATE INDEX IF NOT EXISTS handoff_tasks_creator ON handoff_tasks(creator,id);
         CREATE INDEX IF NOT EXISTS handoff_tasks_assignee ON handoff_tasks(assignee,id);
         CREATE INDEX IF NOT EXISTS handoff_task_history ON handoff_task_events(task_id,seq);
-        CREATE TRIGGER IF NOT EXISTS handoff_removed_side_task BEFORE INSERT ON handoff_tasks
-          WHEN EXISTS(SELECT 1 FROM handoff_side_removals WHERE side_id IN (NEW.creator,NEW.assignee))
+        DROP TRIGGER IF EXISTS handoff_removed_side_task;
+        CREATE TRIGGER handoff_removed_side_task BEFORE INSERT ON handoff_tasks
+          WHEN ${isArchivedSql("NEW.creator")} OR ${isArchivedSql("NEW.assignee")}
           BEGIN SELECT RAISE(ABORT,'Removed sides cannot send or receive tasks'); END;
         DROP TRIGGER IF EXISTS handoff_removed_side_event;
         CREATE TRIGGER handoff_removed_side_event BEFORE INSERT ON handoff_task_events
-          WHEN EXISTS(SELECT 1 FROM handoff_side_removals WHERE side_id=NEW.actor)
+          WHEN ${isArchivedSql("NEW.actor")}
             AND NOT (NEW.kind='integration' AND COALESCE((
               SELECT json_extract(e.data_json,'$.state') IN ('queued','running') FROM handoff_task_events e
               WHERE e.task_id=NEW.task_id AND e.actor=NEW.actor AND e.kind='integration'
                 AND json_extract(e.data_json,'$.jobId')=json_extract(NEW.data_json,'$.jobId')
               ORDER BY e.seq DESC LIMIT 1),0))
           BEGIN SELECT RAISE(ABORT,'Archived sides cannot change tasks'); END;
-        CREATE TRIGGER IF NOT EXISTS handoff_archived_side_reopen BEFORE INSERT ON handoff_task_events
+        DROP TRIGGER IF EXISTS handoff_archived_side_reopen;
+        CREATE TRIGGER handoff_archived_side_reopen BEFORE INSERT ON handoff_task_events
           WHEN NEW.kind='reopen' AND EXISTS(SELECT 1 FROM handoff_tasks t
-            JOIN handoff_side_removals r ON r.side_id=t.assignee WHERE t.id=NEW.task_id)
+            WHERE t.id=NEW.task_id AND ${isArchivedSql("t.assignee")})
           BEGIN SELECT RAISE(ABORT,'Cannot return work to an archived side'); END;
         ${immutable("handoff_tasks")}
         ${immutable("handoff_task_events")}
@@ -293,8 +317,9 @@ export class HandoffStore {
           source TEXT NOT NULL UNIQUE
         );
         CREATE INDEX IF NOT EXISTS handoff_resume_recipient ON handoff_resume_events(recipient,seq);
-        CREATE TRIGGER IF NOT EXISTS handoff_archived_side_resume_event BEFORE INSERT ON handoff_resume_events
-          WHEN EXISTS(SELECT 1 FROM handoff_side_removals WHERE side_id=NEW.recipient)
+        DROP TRIGGER IF EXISTS handoff_archived_side_resume_event;
+        CREATE TRIGGER handoff_archived_side_resume_event BEFORE INSERT ON handoff_resume_events
+          WHEN ${isArchivedSql("NEW.recipient")}
           BEGIN SELECT RAISE(IGNORE); END;
         CREATE TABLE IF NOT EXISTS handoff_resume_state (
           side_id TEXT PRIMARY KEY REFERENCES handoff_sides(id),
@@ -350,8 +375,9 @@ export class HandoffStore {
           PRIMARY KEY(task_id,block_seq,side_id)
         );
         CREATE INDEX IF NOT EXISTS handoff_user_request_pending ON handoff_user_request_notifications(side_id,delivered_at,block_seq);
-        CREATE TRIGGER IF NOT EXISTS handoff_archived_side_notification BEFORE UPDATE OF delivered_at ON handoff_user_request_notifications
-          WHEN EXISTS(SELECT 1 FROM handoff_side_removals WHERE side_id=OLD.side_id)
+        DROP TRIGGER IF EXISTS handoff_archived_side_notification;
+        CREATE TRIGGER handoff_archived_side_notification BEFORE UPDATE OF delivered_at ON handoff_user_request_notifications
+          WHEN ${isArchivedSql("OLD.side_id")}
           BEGIN SELECT RAISE(IGNORE); END;
         DROP TRIGGER IF EXISTS handoff_suppress_user_request_placeholders;
         CREATE TRIGGER handoff_suppress_user_request_placeholders BEFORE INSERT ON handoff_user_request_notifications
@@ -482,14 +508,14 @@ export class HandoffStore {
       JOIN handoff_tasks t ON t.id=n.task_id
       JOIN handoff_task_events e ON e.seq=n.block_seq
       WHERE n.side_id=? AND n.delivered_at IS NULL AND ${userActionEvidenceSql}
-        AND NOT EXISTS(SELECT 1 FROM handoff_side_removals r WHERE r.side_id=n.side_id)
+        AND NOT (${isArchivedSql("n.side_id")})
         AND n.block_seq=(SELECT seq FROM handoff_task_events WHERE task_id=t.id
           AND kind IN ('block','unblock','complete','close','reopen','cancel') ORDER BY seq DESC LIMIT 1)
       ORDER BY n.block_seq,n.task_id LIMIT ?`).all(sideId, limit).map((row) => ({ taskId: Number(row.task_id), blockSeq: Number(row.block_seq) }));
   }
 
   isSideArchived(id: string): boolean {
-    return !!this.db.prepare('SELECT 1 FROM handoff_side_removals WHERE side_id=?').get(id);
+    return !!this.db.prepare(`SELECT 1 WHERE ${isArchivedSql("?")}`).get(id, id);
   }
 
   acquireResume(actor: string, sessionId: string, consumer: string, now = Date.now()): boolean {
@@ -915,7 +941,7 @@ export class HandoffStore {
       const historical = this.historicalSessionSide(side.sessionId);
       if (historical && historical.id !== side.id) throw new Error("Session belongs to another historical side; use its inherited identity");
       if (bound && bound.id !== side.id) throw new Error("Session is bound to another side; use its inherited identity");
-      if (this.db.prepare("SELECT 1 FROM handoff_side_removals WHERE side_id=?").get(side.id)) throw new Error("Side was removed; it cannot register again");
+      if (this.isSideArchived(side.id)) throw new Error("Side was removed; it cannot register again");
       this.db.prepare(`INSERT INTO handoff_sides(id,name,session_id,pid,worktree,branch) VALUES(?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET name=excluded.name,session_id=excluded.session_id,
         pid=excluded.pid,worktree=excluded.worktree,branch=excluded.branch`).run(
@@ -987,12 +1013,21 @@ export class HandoffStore {
       this.db.prepare("UPDATE handoff_side_sessions SET released_at=? WHERE side_id=? AND session_id=?").run(at,target.id,target.sessionId);
       this.db.prepare("INSERT INTO handoff_side_transfers(side_id,from_session,to_session,actor_side,reason,at) VALUES(?,?,?,?,?,?)").run(target.id, target.sessionId, actor.sessionId, actor.id, reason, at);
       // Auto-archive the 0-task temporary side that performed the takeover so it never lingers as unarchived history.
-      this.db.prepare("INSERT OR IGNORE INTO handoff_side_removals(side_id,session_id,actor,reason,at) VALUES(?,?,?,?,?)")
-        .run(actor.id, actor.sessionId, target.id, `Auto-archived temporary side after taking over ${target.id}`, at);
+      this.recordSideArchive(actor.id, actor.sessionId, target.id, `Auto-archived temporary side after taking over ${target.id}`, at);
       this.db.prepare("INSERT INTO handoff_resume_state(side_id,enabled,routing_paused,reason) VALUES(?,0,1,?) ON CONFLICT(side_id) DO UPDATE SET enabled=0,routing_paused=1,consumer=NULL,lease_until=0,reason=excluded.reason")
         .run(actor.id, "接管后自动归档临时侧");
       return { ...actor, id: target.id, name: target.name };
     });
+  }
+
+  private recordSideArchive(sideId: string, sessionId: string, actorId: string, reason: string, at: string): void {
+    if (!this.db.prepare("SELECT 1 FROM handoff_side_removals WHERE side_id=?").get(sideId)) {
+      this.db.prepare("INSERT INTO handoff_side_removals(side_id,session_id,actor,reason,at) VALUES(?,?,?,?,?)")
+        .run(sideId, sessionId, actorId, reason, at);
+    } else {
+      this.db.prepare("INSERT INTO handoff_side_lifecycle(side_id,session_id,action,actor,reason,at) VALUES(?,?,'archive',?,?,?)")
+        .run(sideId, sessionId, actorId, reason, at);
+    }
   }
 
   removeSide(actor: Side, targetId: string, expectedSessionId: string, reason: string): Side {
@@ -1005,12 +1040,30 @@ export class HandoffStore {
       if (target.sessionId !== expectedSessionId) throw new Error('Side ownership changed; read cowork_sides again');
       if (target.removedAt) return target;
       const at = new Date().toISOString();
-      this.db.prepare('INSERT INTO handoff_side_removals(side_id,session_id,actor,reason,at) VALUES(?,?,?,?,?)').run(target.id, target.sessionId, actor.id, reason, at);
+      this.recordSideArchive(target.id, target.sessionId, actor.id, reason, at);
       this.db.prepare("UPDATE handoff_side_bindings SET session_id=NULL WHERE side_id=?").run(target.id);
       this.db.prepare("UPDATE handoff_side_sessions SET released_at=? WHERE side_id=? AND session_id=?").run(at,target.id,target.sessionId);
       this.db.prepare("INSERT INTO handoff_resume_state(side_id,enabled,routing_paused,reason) VALUES(?,0,1,?) ON CONFLICT(side_id) DO UPDATE SET enabled=0,routing_paused=1,consumer=NULL,lease_until=0,reason=excluded.reason").run(target.id, '侧已归档');
       this.notifyPeersSideUnavailable(target.id, "archived");
       return { ...target, removedAt: at, availability: "archived" };
+    });
+  }
+
+  restoreSide(actor: Side, targetId: string, reason = "User restored archived side"): Side {
+    text(targetId, "Side id", 256);
+    text(reason, "Restore reason", 2000);
+    return this.transaction(() => {
+      const current = this.currentSides().find((side) => side.id === actor.id);
+      if (!current || current.sessionId !== actor.sessionId) throw new Error("Current side ownership has changed");
+      const target = this.sideById(targetId, true);
+      if (!target) throw new Error("Side not found; refresh the side directory");
+      if (!target.removedAt) return target;
+      const at = new Date().toISOString();
+      this.db.prepare("INSERT INTO handoff_side_lifecycle(side_id,session_id,action,actor,reason,at) VALUES(?,?,'restore',?,?,?)")
+        .run(target.id, target.sessionId, actor.id, reason, at);
+      this.db.prepare("INSERT INTO handoff_resume_state(side_id,enabled,routing_paused,reason) VALUES(?,1,0,NULL) ON CONFLICT(side_id) DO UPDATE SET enabled=1,routing_paused=0,reason=NULL")
+        .run(target.id);
+      return this.sideById(target.id, true)!;
     });
   }
 
@@ -1026,14 +1079,12 @@ export class HandoffStore {
       if (!current || current.sessionId !== actor.sessionId) throw new Error("Current side ownership has changed");
       const candidates = this.db.prepare(`SELECT s.id,s.name,s.session_id,s.pid
         FROM handoff_sides s
-        LEFT JOIN handoff_side_removals r ON r.side_id=s.id
-        WHERE r.side_id IS NULL
+        WHERE NOT (${isArchivedSql("s.id")})
           AND NOT EXISTS(SELECT 1 FROM handoff_side_bindings b WHERE b.side_id=s.id AND b.session_id IS NOT NULL)
           AND (?='' OR instr(lower(s.name),lower(?))>0 OR instr(lower(s.id),lower(?))>0 OR instr(lower(s.session_id),lower(?))>0)
         ORDER BY s.id`).all(query, query, query, query) as Array<{ id: string; name: string; session_id: string; pid: number }>;
 
       const at = new Date().toISOString();
-      const insertRemoval = this.db.prepare("INSERT INTO handoff_side_removals(side_id,session_id,actor,reason,at) VALUES(?,?,?,?,?)");
       const updateBinding = this.db.prepare("UPDATE handoff_side_bindings SET session_id=NULL WHERE side_id=?");
       const updateSession = this.db.prepare("UPDATE handoff_side_sessions SET released_at=COALESCE(released_at,?) WHERE side_id=? AND session_id=?");
       const upsertResume = this.db.prepare("INSERT INTO handoff_resume_state(side_id,enabled,routing_paused,reason) VALUES(?,0,1,?) ON CONFLICT(side_id) DO UPDATE SET enabled=0,routing_paused=1,consumer=NULL,lease_until=0,reason=excluded.reason");
@@ -1041,15 +1092,11 @@ export class HandoffStore {
       let archivedCount = 0;
       let skippedAliveCount = 0;
       for (const row of candidates) {
-        // Every candidate here already has NO active session binding (bound_session IS NULL).
-        // Do not skip merely because its old PID is alive: Linux reuses PIDs (e.g. PID 555)
-        // and cowork_takeover moves a live Pi process onto another side while leaving the
-        // temporary pre-takeover side unbound.
         if (excluded.has(row.id) || row.id === actor.id) {
           skippedAliveCount++;
           continue;
         }
-        insertRemoval.run(row.id, row.session_id, actor.id, reason, at);
+        this.recordSideArchive(row.id, row.session_id, actor.id, reason, at);
         updateBinding.run(row.id);
         updateSession.run(at, row.id, row.session_id);
         upsertResume.run(row.id, "侧已归档");
@@ -1058,8 +1105,7 @@ export class HandoffStore {
       }
 
       const remaining = Number(this.db.prepare(`SELECT COUNT(*) AS total FROM handoff_sides s
-        LEFT JOIN handoff_side_removals r ON r.side_id=s.id
-        WHERE r.side_id IS NULL
+        WHERE NOT (${isArchivedSql("s.id")})
           AND NOT EXISTS(SELECT 1 FROM handoff_side_bindings b WHERE b.side_id=s.id AND b.session_id IS NOT NULL)`).get()!.total);
       return { archivedCount, skippedAliveCount, remainingUnarchived: remaining };
     });
@@ -1078,7 +1124,6 @@ export class HandoffStore {
       if (!current || current.sessionId !== actor.sessionId) throw new Error("Current side ownership has changed");
 
       const at = new Date().toISOString();
-      const insertRemoval = this.db.prepare("INSERT INTO handoff_side_removals(side_id,session_id,actor,reason,at) VALUES(?,?,?,?,?)");
       const updateBinding = this.db.prepare("UPDATE handoff_side_bindings SET session_id=NULL WHERE side_id=?");
       const updateSession = this.db.prepare("UPDATE handoff_side_sessions SET released_at=COALESCE(released_at,?) WHERE side_id=? AND session_id=?");
       const upsertResume = this.db.prepare("INSERT INTO handoff_resume_state(side_id,enabled,routing_paused,reason) VALUES(?,0,1,?) ON CONFLICT(side_id) DO UPDATE SET enabled=0,routing_paused=1,consumer=NULL,lease_until=0,reason=excluded.reason");
@@ -1091,7 +1136,7 @@ export class HandoffStore {
           skippedCount++;
           continue;
         }
-        insertRemoval.run(target.id, target.sessionId, actor.id, reason, at);
+        this.recordSideArchive(target.id, target.sessionId, actor.id, reason, at);
         updateBinding.run(target.id);
         updateSession.run(at, target.id, target.sessionId);
         upsertResume.run(target.id, "侧已归档");
@@ -1103,12 +1148,11 @@ export class HandoffStore {
   }
 
   private sideById(id: string, includeRemoved = false): Side | undefined {
-    const row = this.db.prepare(`SELECT s.*,b.session_id AS bound_session,r.at AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason
+    const row = this.db.prepare(`SELECT s.*,b.session_id AS bound_session,${archivedAtSql("s.id")} AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason
       FROM handoff_sides s
       LEFT JOIN handoff_side_bindings b ON b.side_id=s.id
-      LEFT JOIN handoff_side_removals r ON r.side_id=s.id
       LEFT JOIN handoff_resume_state rs ON rs.side_id=s.id
-      WHERE s.id=? AND (? OR r.side_id IS NULL)`).get(id, Number(includeRemoved)) as Record<string, unknown> | undefined;
+      WHERE s.id=? AND (? OR NOT (${isArchivedSql("s.id")}))`).get(id, Number(includeRemoved)) as Record<string, unknown> | undefined;
     if (!row) return undefined;
     return this.sideFromRow(row);
   }
@@ -1118,25 +1162,23 @@ export class HandoffStore {
       FROM handoff_sides s
       JOIN handoff_side_bindings b ON b.side_id=s.id AND b.session_id IS NOT NULL
       LEFT JOIN handoff_resume_state rs ON rs.side_id=s.id
-      WHERE NOT EXISTS(SELECT 1 FROM handoff_side_removals r WHERE r.side_id=s.id) ORDER BY s.name,s.id`).all().map((row) => this.sideFromRow(row as Record<string, unknown>));
+      WHERE NOT (${isArchivedSql("s.id")}) ORDER BY s.name,s.id`).all().map((row) => this.sideFromRow(row as Record<string, unknown>));
   }
 
   private allSides(includeRemoved = false): Side[] {
-    return this.db.prepare(`SELECT s.*,b.session_id AS bound_session,r.at AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason
+    return this.db.prepare(`SELECT s.*,b.session_id AS bound_session,${archivedAtSql("s.id")} AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason
       FROM handoff_sides s
       LEFT JOIN handoff_side_bindings b ON b.side_id=s.id
-      LEFT JOIN handoff_side_removals r ON r.side_id=s.id
       LEFT JOIN handoff_resume_state rs ON rs.side_id=s.id
-      WHERE (? OR r.side_id IS NULL) ORDER BY s.name,s.id`).all(Number(includeRemoved)).map((row) => this.sideFromRow(row as Record<string, unknown>));
+      WHERE (? OR NOT (${isArchivedSql("s.id")})) ORDER BY s.name,s.id`).all(Number(includeRemoved)).map((row) => this.sideFromRow(row as Record<string, unknown>));
   }
 
   sides(includeRemoved = false): Side[] {
-    return this.db.prepare(`SELECT s.*,b.session_id AS bound_session,r.at AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason
+    return this.db.prepare(`SELECT s.*,b.session_id AS bound_session,${archivedAtSql("s.id")} AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason
       FROM handoff_sides s
       JOIN handoff_side_bindings b ON b.side_id=s.id AND b.session_id IS NOT NULL
-      LEFT JOIN handoff_side_removals r ON r.side_id=s.id
       LEFT JOIN handoff_resume_state rs ON rs.side_id=s.id
-      WHERE (? OR r.side_id IS NULL) ORDER BY s.name,s.id`).all(Number(includeRemoved)).map((row) => this.sideFromRow(row as Record<string, unknown>));
+      WHERE (? OR NOT (${isArchivedSql("s.id")})) ORDER BY s.name,s.id`).all(Number(includeRemoved)).map((row) => this.sideFromRow(row as Record<string, unknown>));
   }
 
   sideForHumanUi(id: string) {
@@ -1161,27 +1203,26 @@ export class HandoffStore {
     const query = (options.query ?? "").trim();
     const limit = options.limit === undefined ? 100 : Math.min(100, Math.max(1, options.limit));
     const filterSql = filter === "unarchived"
-      ? "AND r.side_id IS NULL"
+      ? `AND NOT (${isArchivedSql("s.id")})`
       : filter === "archived"
-        ? "AND r.side_id IS NOT NULL"
+        ? `AND (${isArchivedSql("s.id")})`
         : "";
     const base = `FROM handoff_sides s
       LEFT JOIN handoff_side_bindings b ON b.side_id=s.id
-      LEFT JOIN handoff_side_removals r ON r.side_id=s.id
       LEFT JOIN handoff_resume_state rs ON rs.side_id=s.id
       WHERE NOT EXISTS(SELECT 1 FROM handoff_side_bindings hb WHERE hb.side_id=s.id AND hb.session_id IS NOT NULL)`;
     const counts = this.db.prepare(`SELECT
-      SUM(CASE WHEN r.side_id IS NULL THEN 1 ELSE 0 END) AS unarchived,
-      SUM(CASE WHEN r.side_id IS NOT NULL THEN 1 ELSE 0 END) AS archived
+      SUM(CASE WHEN NOT (${isArchivedSql("s.id")}) THEN 1 ELSE 0 END) AS unarchived,
+      SUM(CASE WHEN (${isArchivedSql("s.id")}) THEN 1 ELSE 0 END) AS archived
       ${base}`).get() as { unarchived?: number | null; archived?: number | null };
     const whereSql = `${base} ${filterSql}
       AND (?='' OR instr(lower(s.name),lower(?))>0 OR instr(lower(s.id),lower(?))>0 OR instr(lower(s.session_id),lower(?))>0)`;
     const matched = Number(this.db.prepare(`SELECT COUNT(*) AS total ${whereSql}`).get(query, query, query, query)!.total);
-    const rows = this.db.prepare(`SELECT s.*,b.session_id AS bound_session,r.at AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason,
+    const rows = this.db.prepare(`SELECT s.*,b.session_id AS bound_session,${archivedAtSql("s.id")} AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason,
       CASE WHEN s.name NOT GLOB 'Pi [0-9]*' THEN 0 ELSE 1 END AS is_default_name,
       CASE WHEN EXISTS(SELECT 1 FROM handoff_tasks t WHERE t.creator=s.id OR t.assignee=s.id) THEN 0 ELSE 1 END AS has_no_tasks
       ${whereSql}
-      ORDER BY is_default_name ASC, has_no_tasks ASC, CASE WHEN r.side_id IS NULL THEN 0 ELSE 1 END ASC, r.at DESC, s.name ASC, s.id ASC
+      ORDER BY is_default_name ASC, has_no_tasks ASC, CASE WHEN NOT (${isArchivedSql("s.id")}) THEN 0 ELSE 1 END ASC, removed_at DESC, s.name ASC, s.id ASC
       LIMIT ?`).all(query, query, query, query, limit + 1);
     const hasMore = rows.length > limit;
     if (hasMore) rows.pop();
@@ -1201,13 +1242,13 @@ export class HandoffStore {
     const query = options.query === undefined ? '' : text(options.query, 'query', 256);
     const scope = options.scope ?? 'current';
     const scopeSql = scope === 'current'
-      ? 'AND r.side_id IS NULL AND EXISTS(SELECT 1 FROM handoff_side_bindings cb WHERE cb.side_id=s.id AND cb.session_id IS NOT NULL)'
+      ? `AND NOT (${isArchivedSql("s.id")}) AND EXISTS(SELECT 1 FROM handoff_side_bindings cb WHERE cb.side_id=s.id AND cb.session_id IS NOT NULL)`
       : scope === 'history'
         ? 'AND NOT EXISTS(SELECT 1 FROM handoff_side_bindings hb WHERE hb.side_id=s.id AND hb.session_id IS NOT NULL)'
         : '';
-    const base = `FROM handoff_sides s LEFT JOIN handoff_side_bindings b ON b.side_id=s.id LEFT JOIN handoff_side_removals r ON r.side_id=s.id LEFT JOIN handoff_resume_state rs ON rs.side_id=s.id WHERE s.id>? ${scopeSql}
+    const base = `FROM handoff_sides s LEFT JOIN handoff_side_bindings b ON b.side_id=s.id LEFT JOIN handoff_resume_state rs ON rs.side_id=s.id WHERE s.id>? ${scopeSql}
       AND (instr(lower(s.name),lower(?))>0 OR instr(lower(s.id),lower(?))>0)`;
-    const rows = this.db.prepare(`SELECT s.*,b.session_id AS bound_session,r.at AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason ${base} ORDER BY s.id LIMIT ?`).all(after, query, query, limit + 1);
+    const rows = this.db.prepare(`SELECT s.*,b.session_id AS bound_session,${archivedAtSql("s.id")} AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason ${base} ORDER BY s.id LIMIT ?`).all(after, query, query, limit + 1);
     const hasMore = rows.length > limit;
     if (hasMore) rows.pop();
     const sides = rows.map(row => this.sideFromRow(row as Record<string, unknown>));
@@ -1267,11 +1308,10 @@ export class HandoffStore {
   private actionRows(scope: 'active' | number, where: 'a.owner=? OR t.assignee=?' | 'a.id=?' | 'a.owner=?' | '1', ...params: (string | number)[]) {
     const eventSeq = scope === 'active' ? Number.MAX_SAFE_INTEGER : scope;
     return this.db.prepare(`SELECT a.*,t.assignee, owner.name AS owner_name, owner.pid, requester.name AS requester_name,
-      binding.session_id AS bound_session, archived.at AS archived_at,s.enabled,s.routing_paused,r.seq AS result_seq,r.data_json AS result
+      binding.session_id AS bound_session, ${archivedAtSql("a.owner")} AS archived_at,s.enabled,s.routing_paused,r.seq AS result_seq,r.data_json AS result
       FROM handoff_blocker_actions a JOIN handoff_tasks t ON t.id=a.task_id
       JOIN handoff_sides owner ON owner.id=a.owner JOIN handoff_sides requester ON requester.id=t.assignee
       LEFT JOIN handoff_side_bindings binding ON binding.side_id=a.owner
-      LEFT JOIN handoff_side_removals archived ON archived.side_id=a.owner
       LEFT JOIN handoff_resume_state s ON s.side_id=a.owner
       LEFT JOIN handoff_task_events r ON r.seq=(SELECT MAX(e.seq) FROM handoff_task_events e
         WHERE e.task_id=a.task_id AND e.kind='action_result' AND json_extract(e.data_json,'$.actionId')=a.id AND e.seq<=?)

@@ -223,6 +223,7 @@ export class CoworkMcpServer {
               Type.Literal("toggle_auto"),
               Type.Literal("rename_side"),
               Type.Literal("archive_side"),
+              Type.Literal("restore_side"),
               Type.Literal("archive_sides_batch"),
               Type.Literal("archive_history_batch"),
               Type.Literal("sync_main"),
@@ -691,6 +692,17 @@ export class CoworkMcpServer {
         const reason = String(input.reason ?? "User archived side from Pi CoWork board");
         const removed = store.removeSide(actor, targetId, expectedSessionId, reason);
         const payload = { ok: true, removed };
+        return { content: [{ type: "text" as const, text: JSON.stringify(payload) }], structuredContent: payload };
+      }
+      if (action === "restore_side") {
+        const actor = self ?? store.sidePage({ scope: "current", limit: 1 }).sides[0];
+        if (!actor) throw new Error("没有可用的当前绑定操作侧");
+        const targetId = String(input.targetId ?? "");
+        const reason = typeof input.reason === "string" && input.reason.trim()
+          ? input.reason.trim()
+          : "User restored archived side from Pi CoWork board";
+        const restored = store.restoreSide(actor, targetId, reason);
+        const payload = { ok: true, restored };
         return { content: [{ type: "text" as const, text: JSON.stringify(payload) }], structuredContent: payload };
       }
       if (action === "archive_sides_batch") {
