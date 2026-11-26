@@ -19,7 +19,7 @@ import {
   type CoworkToolSpec,
 } from "../tools.ts";
 import { toWslPath } from "./paths.ts";
-import { listKnownChannels, loadAgyLastContext, saveAgyLastContext, type AgyLastContext } from "./board-state.ts";
+import { listActiveAgySides, listKnownChannels, loadAgyLastContext, saveAgyLastContext, type AgyLastContext } from "./board-state.ts";
 
 export const BOARD_APP_URI = "ui://cowork/board.html";
 const BOARD_APP_MIME = "text/html;profile=mcp-app";
@@ -198,6 +198,7 @@ export class CoworkMcpServer {
             sort: Type.Optional(Type.Union([Type.Literal("pending"), Type.Literal("reviewed"), Type.Literal("id")])),
             sideScope: Type.Optional(Type.Union([Type.Literal("current"), Type.Literal("history")])),
             sideQuery: Type.Optional(Type.String()),
+            rememberChannel: Type.Optional(Type.Boolean()),
           }),
           false,
         ),
@@ -325,7 +326,14 @@ export class CoworkMcpServer {
     saveAgyLastContext(ctx);
   }
 
-  private resolveUiContext(input: { cwd?: string; channelId?: string; sideId?: string }): {
+  private latestContext(): AgyLastContext | null {
+    const disk = loadAgyLastContext();
+    if (!disk) return this.lastContext;
+    if (!this.lastContext) return disk;
+    return disk.updatedAt >= this.lastContext.updatedAt ? disk : this.lastContext;
+  }
+
+  private resolveUiContext(input: { cwd?: string; channelId?: string; sideId?: string; rememberChannel?: boolean }): {
     managed: ManagedChannel | null;
     cwd: string;
     conversationId: string;
@@ -333,7 +341,7 @@ export class CoworkMcpServer {
     channels: ReturnType<typeof listKnownChannels>;
   } {
     const channels = listKnownChannels();
-    const persisted = this.lastContext ?? loadAgyLastContext();
+    const persisted = this.latestContext();
     const explicitCwd = typeof input.cwd === "string" && input.cwd.trim() ? resolve(toWslPath(input.cwd.trim())) : "";
     const explicitSideId = typeof input.sideId === "string" && input.sideId.trim() ? input.sideId.trim() : "";
 
@@ -341,8 +349,17 @@ export class CoworkMcpServer {
       if (explicitSideId) {
         try { return managed.store.sideForHumanUi(explicitSideId).side; } catch { return null; }
       }
-      if (!fallbackConvId) return null;
-      return managed.store.sessionSide(fallbackConvId) ?? managed.store.historicalSessionSide(fallbackConvId) ?? null;
+      if (fallbackConvId) {
+        return managed.store.sessionSide(fallbackConvId) ?? managed.store.historicalSessionSide(fallbackConvId) ?? null;
+      }
+      const activeForChannel = listActiveAgySides()
+        .filter((s) => s.channelId === managed.channel.id)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+      if (activeForChannel) {
+        const bound = managed.store.sessionSide(activeForChannel.conversationId);
+        if (bound && !bound.removedAt) return bound;
+      }
+      return null;
     };
 
     if (input.channelId && !explicitCwd) {
@@ -351,23 +368,34 @@ export class CoworkMcpServer {
         const managed = this.ensureManagedChannel({ id: entry.id, name: entry.name, rootDir: entry.rootDir, source: "git" }, entry.repoPath);
         const conversationId = persisted?.channelId === entry.id ? persisted.conversationId : "";
         const self = lookupSide(managed, conversationId);
+        const resolvedConvId = self?.sessionId ?? conversationId;
         const cwd = persisted?.channelId === entry.id ? persisted.cwd : (self?.worktree ?? entry.repoPath ?? "");
-        return { managed, cwd, conversationId, self, channels };
+        if (input.rememberChannel && cwd) {
+          this.recordContext({
+            conversationId: resolvedConvId,
+            sideId: self?.id,
+            cwd,
+            channelId: entry.id,
+            channelRootDir: entry.rootDir,
+          });
+        }
+        return { managed, cwd, conversationId: resolvedConvId, self, channels };
       }
     }
 
     const candidateCwd = explicitCwd || persisted?.cwd || "";
     if (candidateCwd && isCoworkEnabled(candidateCwd)) {
       const managed = this.ensureChannel(candidateCwd);
-      const conversationId = persisted?.conversationId ?? "";
+      const conversationId = persisted?.channelId === managed.channel.id || !persisted?.channelId ? (persisted?.conversationId ?? "") : "";
       const self = lookupSide(managed, conversationId);
-      return { managed, cwd: candidateCwd, conversationId, self, channels };
+      return { managed, cwd: candidateCwd, conversationId: self?.sessionId ?? conversationId, self, channels };
     }
 
     if (channels.length > 0) {
       const fallback = channels[0];
       const managed = this.ensureManagedChannel({ id: fallback.id, name: fallback.name, rootDir: fallback.rootDir, source: "git" }, fallback.repoPath);
-      return { managed, cwd: fallback.repoPath ?? "", conversationId: "", self: lookupSide(managed, ""), channels };
+      const self = lookupSide(managed, "");
+      return { managed, cwd: self?.worktree ?? fallback.repoPath ?? "", conversationId: self?.sessionId ?? "", self, channels };
     }
 
     return { managed: null, cwd: candidateCwd, conversationId: persisted?.conversationId ?? "", self: null, channels };
@@ -454,6 +482,7 @@ export class CoworkMcpServer {
       cwd: typeof input.cwd === "string" ? input.cwd : undefined,
       channelId: typeof input.channelId === "string" ? input.channelId : undefined,
       sideId: typeof input.sideId === "string" ? input.sideId : undefined,
+      rememberChannel: input.rememberChannel === true,
     });
 
     if (!uiCtx.managed) {

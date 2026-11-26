@@ -523,6 +523,27 @@ test("Phase 2 MCP App serves board.html resource, keeps project-wide data app-on
     assert.equal(unregisteredData.self, null);
     assert.deepEqual(unregisteredData.tasks, []);
     assert.deepEqual(unregisteredData.actions, []);
+
+    // 9. Disk context written by PreInvocation overrides stale in-memory lastContext, and rememberChannel persists dropdown selection + active side.
+    const repo2Dir = mkdtempSync(join(tmpdir(), "pi-agy-repo2-"));
+    try {
+      const { agyRoot: repo2Root } = initGitPair(repo2Dir);
+      const sideInRepo2 = JSON.parse((await server.callTool("cowork_identity", { name: "Repo2 Lead", __agySession: { conversationId: "conv-repo2", cwd: repo2Root } })).content[0].text).self;
+      // Now PreInvocation runs in repo1 (writes agy-last-context.json on disk while server.lastContext in memory still points to repo2).
+      await handleAgyHook({ hookEventName: "PreInvocation", conversationId: "conv-c", cwd: agyRoot });
+      const launchedAfterHook = await server.callTool("cowork_board", {});
+      assert.equal(launchedAfterHook.structuredContent?.channelId, snapData.channel.id);
+
+      // User manually switches dropdown back to repo2 with rememberChannel=true -> persists across reopen and binds Repo2 Lead.
+      const repo2Channel = resolveChannel(repo2Root);
+      const remembered = await server.callTool("cowork_app_snapshot", { channelId: repo2Channel.id, rememberChannel: true });
+      assert.equal((remembered.structuredContent as any).self?.id, sideInRepo2.id);
+      const reopened = await server.callTool("cowork_board", {});
+      assert.equal(reopened.structuredContent?.channelId, repo2Channel.id);
+      assert.equal(reopened.structuredContent?.sideId, sideInRepo2.id);
+    } finally {
+      rmSync(repo2Dir, { recursive: true, force: true });
+    }
   } finally {
     await server.shutdown();
     if (previousState === undefined) delete process.env.PI_COWORK_STATE_DIR;

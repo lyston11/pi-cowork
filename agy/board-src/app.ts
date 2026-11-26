@@ -110,7 +110,7 @@ async function callAppTool(name: string, args: Record<string, unknown> = {}): Pr
   return data;
 }
 
-async function refreshSnapshot(): Promise<void> {
+async function refreshSnapshot(rememberChannel = false): Promise<void> {
   state.loading = true;
   state.error = null;
   render();
@@ -119,6 +119,7 @@ async function refreshSnapshot(): Promise<void> {
       ...(state.cwd ? { cwd: state.cwd } : {}),
       ...(state.channelId ? { channelId: state.channelId } : {}),
       ...(state.sideId ? { sideId: state.sideId } : {}),
+      ...(rememberChannel ? { rememberChannel: true } : {}),
       scope: state.scope,
       sort: state.sort,
       sideScope: state.sideScope,
@@ -623,7 +624,8 @@ function bindEvents(root: HTMLElement): void {
     state.confirmArchiveSideId = null;
     state.selectedTaskId = null;
     state.branchData = null;
-    void refreshSnapshot().then(() => {
+    render(true);
+    void refreshSnapshot(true).then(() => {
       if (state.tab === "branches") void refreshBranches();
     });
   };
