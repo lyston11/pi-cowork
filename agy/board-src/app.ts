@@ -379,11 +379,13 @@ function renderSidesTab(): string {
     if (!archived) {
       if (routingPaused) {
         controlBtns += `<button class="btn btn-primary" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="1">继续执行</button>`;
-      } else if (!autoEnabled) {
+      } else if (entry.alive && !autoEnabled) {
         controlBtns += `<button class="btn btn-primary" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="1">恢复自动续跑</button>`;
         controlBtns += `<button class="btn" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="0">暂停接单</button>`;
-      } else {
+      } else if (entry.alive) {
         controlBtns += `<button class="btn" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="0">暂停执行</button>`;
+      } else {
+        controlBtns += `<button class="btn" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="0">暂停接单</button>`;
       }
       controlBtns += confirming
         ? `<button class="btn btn-danger" data-action="confirm-archive" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-session-id="${esc(s.sessionId)}">确认归档</button><button class="btn" data-action="cancel-archive">取消</button>`
@@ -504,9 +506,11 @@ function renderBranchesTab(): string {
   return `${mainCard}${subTabs}${body}`;
 }
 
-function render(): void {
+function render(resetScroll = false): void {
   const root = document.getElementById("root");
   if (!root) return;
+  const prevContent = root.querySelector<HTMLElement>(".content");
+  const savedScrollTop = resetScroll ? 0 : (prevContent?.scrollTop ?? 0);
   const snap = state.snapshot;
   const channelName = snap?.channel?.name || "Pi CoWork";
   const selfName = snap?.self?.name ? `本侧: ${snap.self.name}` : "未注册本侧 · 只读总览";
@@ -551,6 +555,11 @@ function render(): void {
     </div>
   `;
 
+  const nextContent = root.querySelector<HTMLElement>(".content");
+  if (nextContent && savedScrollTop > 0) {
+    nextContent.scrollTop = savedScrollTop;
+  }
+
   bindEvents(root);
 }
 
@@ -560,12 +569,13 @@ function bindEvents(root: HTMLElement): void {
       state.tab = el.dataset.tab as TabKind;
       state.selectedTaskId = null;
       if (state.tab === "branches" && !state.branchData) void refreshBranches();
-      else render();
+      else render(true);
     };
   });
   root.querySelectorAll<HTMLElement>("[data-scope]").forEach((el) => {
     el.onclick = () => {
       state.scope = el.dataset.scope as "own" | "project";
+      render(true);
       void refreshSnapshot();
     };
   });
@@ -573,19 +583,20 @@ function bindEvents(root: HTMLElement): void {
     el.onclick = () => {
       state.sideScope = el.dataset.sideScope as SideScope;
       state.confirmArchiveSideId = null;
+      render(true);
       void refreshSnapshot();
     };
   });
   root.querySelectorAll<HTMLElement>("[data-branch-tab]").forEach((el) => {
     el.onclick = () => {
       state.branchTab = el.dataset.branchTab as BranchSubTab;
-      render();
+      render(true);
     };
   });
   root.querySelectorAll<HTMLElement>("[data-task-id]").forEach((el) => {
     el.onclick = () => {
       state.selectedTaskId = Number(el.dataset.taskId);
-      render();
+      render(true);
     };
   });
   root.querySelectorAll<HTMLInputElement>("[data-branch-check]").forEach((el) => {
