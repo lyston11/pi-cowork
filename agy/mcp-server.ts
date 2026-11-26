@@ -336,7 +336,7 @@ export class CoworkMcpServer {
 
     const lookupSide = (managed: ManagedChannel, fallbackConvId: string): Side | null => {
       if (explicitSideId) {
-        try { return managed.store.sideForHumanUi(explicitSideId).side; } catch {}
+        try { return managed.store.sideForHumanUi(explicitSideId).side; } catch { return null; }
       }
       if (!fallbackConvId) return null;
       return managed.store.sessionSide(fallbackConvId) ?? managed.store.historicalSessionSide(fallbackConvId) ?? null;
@@ -461,14 +461,18 @@ export class CoworkMcpServer {
     const store = managed.store;
 
     if (name === "cowork_app_snapshot") {
-      const requestedScope = input.scope === "own" && self ? "own" : "project";
+      const requestedScope = input.scope === "own" ? "own" : "project";
       const sort = input.sort === "reviewed" || input.sort === "id" ? input.sort : "pending";
-      const page = store.listForHumanUi({
-        actor: requestedScope === "own" ? self!.id : undefined,
-        sort,
-        limit: 100,
-      });
-      const actions = store.blockerActions(requestedScope === "own" ? self!.id : undefined);
+      const page = requestedScope === "own" && !self
+        ? { tasks: [], snapshot: { ids: [], eventSeq: 0, userRequestCount: 0 } }
+        : store.listForHumanUi({
+            actor: requestedScope === "own" ? self!.id : undefined,
+            sort,
+            limit: 100,
+          });
+      const actions = requestedScope === "own" && !self
+        ? []
+        : store.blockerActions(requestedScope === "own" ? self!.id : undefined);
       const currentSet = new Set(store.sidePage({ scope: "current", limit: 100 }).sides.map((s) => s.id));
       const allSides = store.sidePage({ scope: "all", limit: 100 }).sides;
       const sides = allSides.map((s) => {

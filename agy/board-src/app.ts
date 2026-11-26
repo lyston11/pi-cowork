@@ -121,6 +121,7 @@ async function refreshSnapshot(): Promise<void> {
     state.cwd = data?.cwd ?? "";
     if (data?.channel?.id) state.channelId = data.channel.id;
     state.sideId = data?.self?.id ?? "";
+    if (!state.sideId && state.autoPush) toggleAutoPush(false);
   } catch (err) {
     state.error = err instanceof Error ? err.message : String(err);
   } finally {
@@ -291,6 +292,13 @@ function renderTasksTab(): string {
     `;
   }).join("");
 
+  if (state.scope === "own" && !snap.self) {
+    return `<div class="empty">
+      <div><strong>当前 Antigravity 会话尚未在 ${esc(snap.channel?.name ?? "本项目")} 注册为协作侧</strong></div>
+      <div class="muted" style="margin-top:6px;">因此暂无「本侧任务」。在该项目对话中发送任意消息或调用 <code>cowork_*</code> 工具后会自动注册；也可点击上方「全项目总览」查看全部 Pi 侧任务。</div>
+    </div>`;
+  }
+
   return `${banner}${actionCards}${taskCards || '<div class="empty">当前视图下暂无任务</div>'}`;
 }
 
@@ -413,7 +421,7 @@ function render(): void {
   if (!root) return;
   const snap = state.snapshot;
   const channelName = snap?.channel?.name || "Pi CoWork";
-  const selfName = snap?.self?.name ? `本侧: ${snap.self.name}` : "只读总览";
+  const selfName = snap?.self?.name ? `本侧: ${snap.self.name}` : "未注册本侧 · 只读总览";
   const channels: any[] = snap?.channels ?? [];
 
   const subbar = state.tab === "tasks" && state.selectedTaskId === null ? `
@@ -438,7 +446,7 @@ function render(): void {
       </div>
       <div class="toolbar">
         ${channels.length > 1 ? `<select class="select" id="channel-select">${channels.map((c) => `<option value="${esc(c.id)}" ${c.id === state.channelId ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select>` : ""}
-        ${state.canSendMessage ? `<button class="btn ${state.autoPush ? "btn-active" : ""}" data-action="toggle-push">${state.autoPush ? "自动唤醒: 开" : "自动唤醒: 关"}</button>` : ""}
+        ${state.canSendMessage ? `<button class="btn ${state.autoPush ? "btn-active" : ""}" data-action="toggle-push" ${!state.sideId ? 'disabled title="当前会话尚未在该项目注册为协作侧"' : ""}>${state.autoPush ? "自动唤醒: 开" : "自动唤醒: 关"}</button>` : ""}
         <button class="btn" data-action="refresh" ${state.loading ? "disabled" : ""}>${state.loading ? "刷新中…" : "刷新"}</button>
       </div>
     </div>
@@ -503,6 +511,7 @@ function bindEvents(root: HTMLElement): void {
     state.channelId = channelSelect.value;
     state.cwd = "";
     state.sideId = "";
+    state.scope = "project";
     state.selectedTaskId = null;
     state.branchData = null;
     void refreshSnapshot().then(() => {

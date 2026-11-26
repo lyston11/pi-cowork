@@ -512,6 +512,14 @@ test("Phase 2 MCP App serves board.html resource, keeps project-wide data app-on
     assert.deepEqual(secondPre, {});
     const switched = await server.callTool("cowork_app_snapshot", { channelId: snapData.channel.id, scope: "project" });
     assert.ok((switched.structuredContent as any).cwd);
+
+    // 8. Requesting scope="own" without a registered side in the target channel returns empty tasks/actions (never leaks project tasks as own).
+    const unregisteredOwn = await server.callTool("cowork_app_snapshot", { channelId: snapData.channel.id, sideId: "pi_nonexistent_side", scope: "own" });
+    const unregisteredData: any = unregisteredOwn.structuredContent;
+    assert.equal(unregisteredData.scope, "own");
+    assert.equal(unregisteredData.self, null);
+    assert.deepEqual(unregisteredData.tasks, []);
+    assert.deepEqual(unregisteredData.actions, []);
   } finally {
     await server.shutdown();
     if (previousState === undefined) delete process.env.PI_COWORK_STATE_DIR;
