@@ -551,11 +551,13 @@ test("ResumeDaemon discovers Antigravity sides, defers while busy, advances curs
       __agySession: { conversationId: "conv-peer-pi", cwd: piRoot },
     });
 
-    // 1. First tick dispatches the event; busy ACK preserves cursor for retry.
+    // 1. First tick dispatches the event and writes Sidecar heartbeat; wait-resume immediately yields to Sidecar.
     daemon.tick();
     assert.equal(packets.length, 1);
     assert.equal(packets[0].conversationId, "conv-sidecar-1");
     assert.match(packets[0].message, /#1 created：承接方读取任务/);
+    const deferredWait = await waitForCoworkResume({ cwd: agyRoot, sessionId: "conv-sidecar-1", timeoutSeconds: 5, pollMs: 50 });
+    assert.equal(deferredWait.status, "managed_by_sidecar");
     daemon.handleAck({ type: "ack", requestId: packets[0].requestId, ok: false, busy: true });
 
     // 2. Second tick re-dispatches; ok ACK advances ack_seq so third tick is quiet.

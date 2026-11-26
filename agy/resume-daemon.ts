@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { HandoffStore } from "../store.ts";
 import { formatResumeMessage } from "../resume.ts";
 import { isCoworkEnabled } from "../tools.ts";
-import { listActiveAgySides, listKnownChannels, trackActiveAgySide, untrackActiveAgySide, type TrackedAgySide } from "./board-state.ts";
+import { listActiveAgySides, listKnownChannels, touchSidecarHeartbeat, trackActiveAgySide, untrackActiveAgySide, type TrackedAgySide } from "./board-state.ts";
 
 export interface DispatchPacket {
   type: "dispatch";
@@ -101,6 +101,7 @@ export class ResumeDaemon {
   }
 
   private lastDiscoveryAt = 0;
+  private lastHeartbeatAt = 0;
 
   private discoverPreexistingAgySides(now: number): void {
     if (now - this.lastDiscoveryAt < 10_000) return;
@@ -133,6 +134,10 @@ export class ResumeDaemon {
   tick(): void {
     if (this.stopped) return;
     const now = Date.now();
+    if (now - this.lastHeartbeatAt >= 4_000) {
+      this.lastHeartbeatAt = now;
+      touchSidecarHeartbeat(process.pid);
+    }
     this.discoverPreexistingAgySides(now);
     for (const [reqId, item] of this.inflight.entries()) {
       if (now - item.sentAt > 30_000) this.inflight.delete(reqId);

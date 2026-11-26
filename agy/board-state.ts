@@ -28,6 +28,34 @@ function activeSidesPath(): string {
   return join(stateBaseDir(), "agy-active-sides.json");
 }
 
+function sidecarHeartbeatPath(): string {
+  return join(stateBaseDir(), "agy-sidecar-heartbeat.json");
+}
+
+export function touchSidecarHeartbeat(pid = process.pid): void {
+  try {
+    const dir = stateBaseDir();
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(sidecarHeartbeatPath(), `${JSON.stringify({ pid, at: Date.now() })}\n`, { mode: 0o600 });
+  } catch {}
+}
+
+export function isSidecarHeartbeatAlive(maxAgeMs = 15_000): boolean {
+  try {
+    const path = sidecarHeartbeatPath();
+    if (!existsSync(path)) return false;
+    const data = JSON.parse(readFileSync(path, "utf8")) as { pid?: number; at?: number };
+    if (!data || typeof data.at !== "number" || Date.now() - data.at > maxAgeMs) return false;
+    if (typeof data.pid === "number" && data.pid > 0) {
+      try { process.kill(data.pid, 0); return true; }
+      catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export interface TrackedAgySide {
   sideId: string;
   conversationId: string;

@@ -4,6 +4,7 @@ import { resolveChannel } from "../channel.ts";
 import { HandoffStore } from "../store.ts";
 import { formatResumeMessage } from "../resume.ts";
 import { isCoworkEnabled, resolveSideIdentity } from "../tools.ts";
+import { isSidecarHeartbeatAlive } from "./board-state.ts";
 import { toWslPath } from "./paths.ts";
 
 function argValue(argv: string[], flag: string): string | undefined {
@@ -22,7 +23,7 @@ export interface WaitResumeOptions {
 }
 
 export interface WaitResumeOutcome {
-  status: "events" | "paused" | "archived" | "disabled" | "already_watching" | "timeout";
+  status: "events" | "paused" | "archived" | "disabled" | "already_watching" | "managed_by_sidecar" | "timeout";
   sideId?: string;
   throughSeq?: number;
   message?: string;
@@ -33,6 +34,12 @@ export async function waitForCoworkResume(options: WaitResumeOptions, signal?: A
   const cwd = resolve(toWslPath(options.cwd));
   if (!isCoworkEnabled(cwd)) {
     return { status: "disabled", message: `pi-cowork is not enabled in ${cwd}` };
+  }
+  if (process.env.PI_COWORK_IGNORE_SIDECAR !== "1" && isSidecarHeartbeatAlive()) {
+    return {
+      status: "managed_by_sidecar",
+      message: "Pi CoWork Auto-Resume Sidecar 已在后台托管本侧事件推送；无需挂起 wait-resume.ts 占用会话，请直接结束当前回合回到空闲态，对侧事件到达时将自动唤醒本对话。",
+    };
   }
 
   const timeoutSeconds = Math.min(86400, Math.max(1, Math.trunc(options.timeoutSeconds ?? 3600)));
