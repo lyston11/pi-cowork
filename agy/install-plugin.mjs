@@ -1,5 +1,5 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 const agyDir = import.meta.dirname;
@@ -127,25 +127,28 @@ Never enable \`pi-cowork.enabled\` on an unrelated repository without explicit u
 
 - **Visual Side-Pane Board (MCP App)**: Call \`cowork_board({ view: "tasks" | "sides" | "branches" })\` or click **+** → **Pi CoWork** in Antigravity's side pane to open the interactive task board, side manager, branch closeout viewer, and optional live auto-push toggle. Project-wide views are restricted to app-only tools (\`visibility: ["app"]\`) and never leaked into model context.
 
-## 3. Automatic Event Resume & Reactive Wakeup
+## 3. Automatic Event Resume (Zero-Occupation Background Sidecar)
 
-- **In-Turn / Turn-End Resume (\`Stop\` Hook)**: Any peer events arriving while you are working automatically continue the next turn when your turn finishes. Canceling (\`Esc\`) or model errors automatically pause auto-resume (\`cowork_auto({ enabled: true })\` restores it when the user asks).
-- **Idle Waiting Across Turns (Zero-Token Reactive Wakeup)**:
-  When all currently actionable tasks are done and you are waiting on a peer \`Pi\` side (for task completion, \`cowork_action\` result, \`cowork_wait_result\`, or \`cowork_integrate\` push) while \`autoResume\` is enabled:
-  1. Launch the one-shot WSL event watcher in the background via \`run_command\` with \`WaitMsBeforeAsync: 500\`, \`NotificationTimeoutSeconds: 3600\`, \`IsDaemon: false\`:
-     \`\`\`powershell
-     wsl.exe -d ${wslDistro} --exec ${wslRepoRoot}/agy/run-node.sh ${wslRepoRoot}/agy/wait-resume.ts --cwd "<wsl_repo_path>" --session "$env:ANTIGRAVITY_CONVERSATION_ID"
-     \`\`\`
-  2. Immediately end your turn without polling. When a peer \`Pi\` writes a relevant event to SQLite, the background command prints the \`CoWork 事件定向续跑\` plan and exits \`0\`, automatically waking this conversation!
+- **No Blocking Waits**: When all currently actionable work is done and you are waiting on peer \`Pi\` sides (task deliveries, \`cowork_action\` results, \`cowork_wait_result\` files, or \`cowork_integrate\` pushes), **simply end your turn cleanly so this conversation returns to \`RUN_STATE_IDLE\`**. Do **NOT** hold the conversation busy with a background \`wait-resume.ts\` shell command or polling loop.
+- **Background Sidecar Push (\`pi-cowork/cowork_resume\`)**: The bundled \`Pi CoWork Auto-Resume\` sidecar watches all enabled \`handoff.sqlite\` channels in WSL and pushes \`CoWork 事件定向续跑\` into idle conversations via Antigravity's official \`agentapi send-message\`, matching Pi's \`EventResume\` 1:1.
+- **Turn-End Safeguard (\`Stop\` Hook)**: Canceling (\`Esc\`) or model errors automatically pause auto-resume (\`cowork_auto({ enabled: true })\` restores it). If the sidecar is not enabled, \`Stop\` hook still handles in-turn arrivals automatically.
 `;
+
+const sidecarManifest = {
+  display_name: "Pi CoWork Auto-Resume",
+  description: "Watches enabled pi-cowork SQLite channels in WSL and wakes idle Antigravity conversations via agentapi send-message when peer Pi sides deliver, reply, block, or finish integration.",
+  command: "node",
+  args: ["resume-sidecar.mjs"],
+  restart_policy: "always",
+};
 
 const pluginReadme = `# Pi CoWork Plugin for Antigravity
 
 Bridges Google Antigravity conversations into \`pi-cowork\` multi-agent channels running in WSL (${wslDistro}).
 
 - **MCP Server**: \`${wslRepoRoot}/agy/mcp-server.ts\`
-- **Lifecycle Hooks**: \`SessionStart\`, \`PreToolUse\`, \`Stop\` via \`hook-bridge.mjs\` -> \`${wslRepoRoot}/agy/hook-worker.ts\`
-- **Reactive Watcher**: \`${wslRepoRoot}/agy/wait-resume.ts\`
+- **Lifecycle Hooks**: \`SessionStart\`, \`PreInvocation\`, \`PreToolUse\`, \`Stop\` via \`hook-bridge.mjs\` -> \`${wslRepoRoot}/agy/hook-worker.ts\`
+- **Auto-Resume Sidecar**: \`sidecars/cowork_resume/\` (enable **Pi CoWork Auto-Resume** in Automations for zero-occupation idle wakeup via \`agentapi send-message\`)
 
 Re-run \`npm run install:agy\` in \`${wslRepoRoot}\` after updating \`pi-cowork\`.
 `;
@@ -154,18 +157,26 @@ const bridgeTemplate = readFileSync(join(agyDir, "hook-bridge.mjs"), "utf8")
   .replace('process.env.PI_COWORK_WSL_DISTRO || "Ubuntu"', `process.env.PI_COWORK_WSL_DISTRO || ${JSON.stringify(wslDistro)}`)
   .replace('process.env.PI_COWORK_WSL_ROOT || "/home/edy/projects/pi-cowork"', `process.env.PI_COWORK_WSL_ROOT || ${JSON.stringify(wslRepoRoot)}`);
 
+const sidecarScriptTemplate = readFileSync(join(agyDir, "resume-sidecar.mjs"), "utf8")
+  .replace('process.env.PI_COWORK_WSL_DISTRO || "Ubuntu"', `process.env.PI_COWORK_WSL_DISTRO || ${JSON.stringify(wslDistro)}`)
+  .replace('process.env.PI_COWORK_WSL_ROOT || "/home/edy/projects/pi-cowork"', `process.env.PI_COWORK_WSL_ROOT || ${JSON.stringify(wslRepoRoot)}`);
+
 mkdirSync(dirname(targetDir), { recursive: true });
-const stagingDir = `${targetDir}.staging-${Date.now()}`;
+// Stage in os.tmpdir() so Antigravity's plugins/ watcher never scans or locks a staging dir.
+const stagingDir = join(tmpdir(), `pi-cowork-plugin-staging-${Date.now()}`);
 rmSync(stagingDir, { recursive: true, force: true });
 
 try {
   mkdirSync(join(stagingDir, "assets"), { recursive: true });
   mkdirSync(join(stagingDir, "skills", "pi-cowork"), { recursive: true });
+  mkdirSync(join(stagingDir, "sidecars", "cowork_resume"), { recursive: true });
 
   writeFileSync(join(stagingDir, "plugin.json"), `${JSON.stringify(pluginManifest, null, 2)}\n`, "utf8");
   writeFileSync(join(stagingDir, "mcp_config.json"), `${JSON.stringify(mcpConfig, null, 2)}\n`, "utf8");
   writeFileSync(join(stagingDir, "hooks.json"), `${JSON.stringify(hooksConfig, null, 2)}\n`, "utf8");
   writeFileSync(join(stagingDir, "hook-bridge.mjs"), bridgeTemplate, "utf8");
+  writeFileSync(join(stagingDir, "sidecars", "cowork_resume", "sidecar.json"), `${JSON.stringify(sidecarManifest, null, 2)}\n`, "utf8");
+  writeFileSync(join(stagingDir, "sidecars", "cowork_resume", "resume-sidecar.mjs"), sidecarScriptTemplate, "utf8");
   writeFileSync(join(stagingDir, "assets", "logo.svg"), logoSvg, "utf8");
   writeFileSync(join(stagingDir, "skills", "pi-cowork", "SKILL.md"), skillMarkdown, "utf8");
   writeFileSync(join(stagingDir, "README.md"), pluginReadme, "utf8");
@@ -175,7 +186,7 @@ try {
   mkdirSync(targetDir, { recursive: true });
   cpSync(stagingDir, targetDir, { recursive: true, force: true });
 } finally {
-  rmSync(stagingDir, { recursive: true, force: true });
+  try { rmSync(stagingDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
 }
 
 console.log(JSON.stringify({

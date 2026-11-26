@@ -9,6 +9,7 @@ import { parseWslLocation, toWslPath } from "../agy/paths.ts";
 import { CoworkMcpServer } from "../agy/mcp-server.ts";
 import { handleAgyHook } from "../agy/hook-worker.ts";
 import { waitForCoworkResume } from "../agy/wait-resume.ts";
+import { ResumeDaemon, type DispatchPacket } from "../agy/resume-daemon.ts";
 
 const repoRoot = resolve(import.meta.dirname, "..");
 
@@ -360,7 +361,7 @@ test("SessionStart and Stop hooks inject rules, continue on peer events, dedupli
     });
     const sysMsg = sessionStart.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
     assert.match(sysMsg, /\[Pi CoWork · Antigravity 侧已就绪\]/);
-    assert.match(sysMsg, /Reactive Wakeup/);
+    assert.match(sysMsg, /agentapi send-message/);
 
     const agySide = JSON.parse((await server.callTool("cowork_identity", { __agySession: { conversationId: "agy-hook-conv", cwd: agyRoot } })).content[0].text).self;
     await server.callTool("cowork_create", {
@@ -521,6 +522,65 @@ test("Phase 2 MCP App serves board.html resource, keeps project-wide data app-on
     assert.deepEqual(unregisteredData.tasks, []);
     assert.deepEqual(unregisteredData.actions, []);
   } finally {
+    await server.shutdown();
+    if (previousState === undefined) delete process.env.PI_COWORK_STATE_DIR;
+    else process.env.PI_COWORK_STATE_DIR = previousState;
+    rmSync(temp, { recursive: true, force: true });
+    rmSync(state, { recursive: true, force: true });
+  }
+});
+
+test("ResumeDaemon discovers Antigravity sides, defers while busy, advances cursor only on ack, and drops archived conversations", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "pi-agy-daemon-"));
+  const state = mkdtempSync(join(tmpdir(), "pi-agy-daemon-state-"));
+  const previousState = process.env.PI_COWORK_STATE_DIR;
+  process.env.PI_COWORK_STATE_DIR = state;
+  const server = new CoworkMcpServer();
+  const packets: DispatchPacket[] = [];
+  const daemon = new ResumeDaemon((packet) => packets.push(packet));
+
+  try {
+    const { piRoot, agyRoot } = initGitPair(temp);
+    const agySide = JSON.parse((await server.callTool("cowork_identity", { name: "AGY Sidecar Target", __agySession: { conversationId: "conv-sidecar-1", cwd: agyRoot } })).content[0].text).self;
+    await server.callTool("cowork_create", {
+      to: agySide.id,
+      subject: "Push via sidecar",
+      body: "Verify zero-occupation push",
+      items: ["verify"],
+      requiresIntegration: false,
+      __agySession: { conversationId: "conv-peer-pi", cwd: piRoot },
+    });
+
+    // 1. First tick dispatches the event; busy ACK preserves cursor for retry.
+    daemon.tick();
+    assert.equal(packets.length, 1);
+    assert.equal(packets[0].conversationId, "conv-sidecar-1");
+    assert.match(packets[0].message, /#1 created：承接方读取任务/);
+    daemon.handleAck({ type: "ack", requestId: packets[0].requestId, ok: false, busy: true });
+
+    // 2. Second tick re-dispatches; ok ACK advances ack_seq so third tick is quiet.
+    daemon.tick();
+    assert.equal(packets.length, 2);
+    daemon.handleAck({ type: "ack", requestId: packets[1].requestId, ok: true });
+    daemon.tick();
+    assert.equal(packets.length, 2);
+
+    // 3. New event arrives, host reports conversation archived/deleted (drop: true) -> cleanly untracked.
+    await server.callTool("cowork_create", {
+      to: agySide.id,
+      subject: "Dropped conversation",
+      body: "Should drop cleanly",
+      items: ["drop"],
+      requiresIntegration: false,
+      __agySession: { conversationId: "conv-peer-pi", cwd: piRoot },
+    });
+    daemon.tick();
+    assert.equal(packets.length, 3);
+    daemon.handleAck({ type: "ack", requestId: packets[2].requestId, ok: false, drop: true });
+    daemon.tick();
+    assert.equal(packets.length, 3);
+  } finally {
+    daemon.stop();
     await server.shutdown();
     if (previousState === undefined) delete process.env.PI_COWORK_STATE_DIR;
     else process.env.PI_COWORK_STATE_DIR = previousState;
