@@ -272,11 +272,13 @@ export class HandoffStore {
         CREATE TRIGGER IF NOT EXISTS handoff_cancel_terminal_guard BEFORE INSERT ON handoff_task_events
           WHEN EXISTS(SELECT 1 FROM handoff_task_events WHERE task_id=NEW.task_id AND kind='cancel')
           BEGIN SELECT RAISE(ABORT, 'Cancelled tasks are terminal; create a new authorized task'); END;
-        CREATE TRIGGER IF NOT EXISTS handoff_cancel_guard BEFORE INSERT ON handoff_task_events
+        DROP TRIGGER IF EXISTS handoff_cancel_guard;
+        CREATE TRIGGER handoff_cancel_guard BEFORE INSERT ON handoff_task_events
           WHEN NEW.kind='cancel'
           BEGIN
-            SELECT CASE WHEN NEW.actor<>(SELECT creator FROM handoff_tasks WHERE id=NEW.task_id)
-              THEN RAISE(ABORT, 'Only the creator can cancel a task') END;
+            SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM handoff_tasks
+              WHERE id=NEW.task_id AND NEW.actor IN (creator,assignee))
+              THEN RAISE(ABORT, 'Only task participants can cancel a task') END;
             SELECT CASE WHEN EXISTS(SELECT 1 FROM handoff_task_events WHERE task_id=NEW.task_id AND kind='close')
               THEN RAISE(ABORT, 'Cannot cancel a closed task') END;
             SELECT CASE WHEN EXISTS(SELECT 1 FROM handoff_integrations WHERE task_id=NEW.task_id AND state IN ('queued','running','pushed'))
@@ -395,7 +397,7 @@ export class HandoffStore {
         CREATE TRIGGER handoff_resume_changed AFTER INSERT ON handoff_task_events
           WHEN NEW.kind IN ('complete','reopen','close','cancel')
           BEGIN INSERT INTO handoff_resume_events(recipient,task_id,kind,source)
-            SELECT CASE WHEN NEW.kind='complete' OR (NEW.kind='close' AND NEW.actor=assignee) THEN creator ELSE assignee END,
+            SELECT CASE WHEN NEW.kind='complete' OR (NEW.kind IN ('close','cancel') AND NEW.actor=assignee) THEN creator ELSE assignee END,
               NEW.task_id,NEW.kind,'event:'||NEW.seq FROM handoff_tasks WHERE id=NEW.task_id AND creator<>assignee; END;
         DROP TRIGGER IF EXISTS handoff_resume_priority;
         CREATE TRIGGER handoff_resume_priority AFTER INSERT ON handoff_task_events
@@ -452,7 +454,7 @@ export class HandoffStore {
         INSERT OR IGNORE INTO handoff_resume_events(recipient,task_id,kind,source)
           SELECT assignee,id,'created','task:'||id FROM handoff_tasks WHERE creator<>assignee;
         INSERT OR IGNORE INTO handoff_resume_events(recipient,task_id,kind,source)
-          SELECT CASE WHEN e.kind='complete' OR (e.kind='close' AND e.actor=t.assignee) THEN t.creator ELSE t.assignee END,
+          SELECT CASE WHEN e.kind='complete' OR (e.kind IN ('close','cancel') AND e.actor=t.assignee) THEN t.creator ELSE t.assignee END,
             t.id,e.kind,'event:'||e.seq FROM handoff_task_events e JOIN handoff_tasks t ON t.id=e.task_id
             WHERE t.creator<>t.assignee AND e.kind IN ('complete','reopen','close','cancel') ORDER BY e.seq;
       `);
@@ -1718,7 +1720,6 @@ export class HandoffStore {
   cancel(id: number, actor: string, reason: string): HandoffTask {
     text(reason, "Cancellation reason", 2000);
     return this.update(id, actor, "cancel", { reason }, (task) => {
-      if (task.creator.id !== actor) throw new Error("Only the creator can cancel a task");
       if (task.state === "cancelled") {
         if (task.cancellation?.reason !== reason) throw new Error("Task was already cancelled with a different reason");
         return false;

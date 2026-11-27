@@ -91,6 +91,8 @@ test("tool boundary binds identity to session, never accepts an actor from argum
     assert.ok(tools.get('cowork_integrate').description.includes('reuse existing project merge/push authorization'));
     assert.match(tools.get('cowork_close').description, /as soon as those requirements are met/);
     assert.match(tools.get('cowork_reopen').description, /minimum correction/);
+    assert.match(tools.get('cowork_cancel').description, /Either task participant/);
+    assert.equal(tools.get('cowork_cancel').description.includes('Creator/owner only'), false);
     assert.equal([...tools.keys()].some(name => name.startsWith('handoff_')), false);
     assert.doesNotMatch([...tools.values()].map(tool => tool.label).join('\n'), /handoff/i);
     const notifications: string[] = [];

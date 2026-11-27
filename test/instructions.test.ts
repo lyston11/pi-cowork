@@ -44,6 +44,8 @@ test("event scope keeps summary safeguards and never equates listed with read", 
   assert.match(COWORK_RULES, /同一状态且条件具备/);
   assert.match(COWORK_RULES, /高优先级不解除阻塞/);
   assert.match(COWORK_RULES, /不逐单索取“批准继续”/);
+  assert.match(COWORK_RULES, /任一参与方均可在已有用户授权内用 cowork_cancel/);
+  assert.match(COWORK_RULES, /不等待已归档的创建方/);
   assert.match(COWORK_RULES, /审批与实施决策由 Agent 在用户委托范围内自行解决/);
   assert.match(COWORK_RULES, /也不改成聊天或通知索批/);
   assert.match(COWORK_RULES, /旧审批请求交回 Agent 撤下等待并继续实施/);

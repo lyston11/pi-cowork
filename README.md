@@ -186,7 +186,7 @@ stateDiagram-v2
     open --> completed: 承接方勾完清单并提交 commit
     completed --> closed: 发起方审查相同 commit 后关闭
     completed --> open: 发起方退回修改
-    open --> cancelled: 发起方附原因取消
+    open --> cancelled: 任一参与方附原因取消
     completed --> cancelled: 未入队或集成受阻且未推送时取消
 ```
 
@@ -197,7 +197,7 @@ stateDiagram-v2
 | `closed` | 发起方已验收，显示为灰色删除线，历史保留 |
 | `cancelled` | 正式撤回，保留原因和历史，不作为活动任务、完成或验收 |
 
-用 `cowork_cancel({ id, reason })` 或 `/cowork cancel <id> <reason>` 正式撤回，不能只回复“撤回”。只有发起方可取消，本侧任务由自己取消；取消后不可修改、交付或重开。排队、执行中或已推送的交付不能取消。取消通知对侧停止，让相关依赖进入复核，但不自动解除阻塞。本侧取消不对自己发送重复通知。
+用 `cowork_cancel({ id, reason })` 或 `/cowork cancel <id> <reason>` 正式撤回，不能只回复“撤回”。任务双方均可在已有授权内附具体原因取消，不等待已归档的创建方；本侧任务由自己取消；取消后不可修改、交付或重开。排队、执行中或已推送的交付不能取消。取消通知对侧停止，让相关依赖进入复核，但不自动解除阻塞。本侧取消不对自己发送重复通知。
 
 取消不删除文件、提交、快照或未合入代码；工作区仍按实际代码和资料判断能否清理。升级不会自动撤回历史错派任务。
 
@@ -562,7 +562,7 @@ Agent 的 `cowork_list` 与面板排序不同：工具按编号倒序返回，�
 | `cowork_integrate` | 任务任一参与方审查并推进集成，填 `id`、`commit`、`reviewedBase`、`checks`、`note`；受阻后显式 `retry=true` 重试 |
 | `cowork_close` | 发起方或承接方附相同 `commit` 和核查 `note` 归档已完成任务。代码任务核对远端并复用覆盖原交付的已推送回执（可来自其他任务），自动记录来源和集成提交 |
 | `cowork_reopen` | 发起方附原因 `note` 退回修改 |
-| `cowork_cancel` | 发起方附 `reason` 撤回未合入任务，终止待办并保留历史及代码 |
+| `cowork_cancel` | 任一参与方在已有授权内附 `reason` 撤回未合入任务，不等待已归档的创建方；终止待办并保留历史及代码 |
 | `cowork_status` | 本侧身份、频道、可见任务数、完整性和接管审计 |
 
 接收侧至少加载过一次扩展才能被发现。侧名可以重复，名称不明确时必须核对准确 ID；侧目录保留离线记录，不承诺对方在线。

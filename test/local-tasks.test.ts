@@ -75,17 +75,20 @@ test('independent review can be delegated separately without moving implementati
   } finally { f.close(); }
 });
 
-test('cancellation is creator-only, idempotent, terminal and visible in retained history', () => {
+test('either participant can cancel, idempotently and terminally with retained history', () => {
   const f = fixture(); try {
     const t = f.create('b');
-    assert.throws(() => f.store.cancel(t.id, 'b', 'decline'), /Only the creator/);
     assert.throws(() => f.store.cancel(t.id, 'c', 'intrude'), /not found or not visible/);
     assert.throws(() => f.store.cancel(t.id, 'a', ''), /Cancellation reason/);
     const snapshot = f.store.listForHumanUi({ actor: 'a' }).snapshot;
-    const cancelled = f.store.cancel(t.id, 'a', 'mistaken delegation; owner will implement');
+    const cancelled = f.store.cancel(t.id, 'b', 'superseded within original user authorization');
     assert.equal(cancelled.state, 'cancelled'); assert.equal(cancelled.block, null);
+    assert.equal(cancelled.cancellation!.actor, 'b');
+    assert.deepEqual(f.drain('a').map(e => [e.taskId, e.kind]), [[t.id, 'cancel']]);
+    assert.deepEqual(f.drain('b'), [], 'do not notify the cancelling assignee of their own action');
     const revision = cancelled.events.length;
     assert.equal(f.store.cancel(t.id, 'a', cancelled.cancellation!.reason).events.length, revision);
+    assert.equal(f.store.cancel(t.id, 'b', cancelled.cancellation!.reason).events.length, revision);
     assert.throws(() => f.store.cancel(t.id, 'a', 'overwrite reason'), /different reason/);
     const operations = [
       () => f.store.check(t.id, 'b', 1, true), () => f.store.complete(t.id, 'b', commit, 'done'),
@@ -124,6 +127,34 @@ test('cancel supersedes stale created/reply events; assignee and blocked depende
     assert.deepEqual(f.drain('b'), []);
     assert.deepEqual(f.store.reconcileResume('b', 'consumer-b').queued, []);
     assert.deepEqual(f.drain('a'), []);
+  } finally { f.close(); }
+});
+
+test('archived creator does not block assignee cancellation, including upgraded SQL guards', () => {
+  const f = fixture(); try {
+    const t = f.create('b'), legacy = f.create('b');
+    const dependent = f.store.create({ subject: 'depends on original', body: 'original input required', items: ['done'], requiresIntegration: false }, 'b');
+    f.store.block(dependent.id, 'b', 'need source', 'a', [t.id]);
+    const raw = new DatabaseSync(f.store.dbPath);
+    try {
+      raw.exec(`DROP TRIGGER handoff_cancel_guard;
+        CREATE TRIGGER handoff_cancel_guard BEFORE INSERT ON handoff_task_events WHEN NEW.kind='cancel'
+        BEGIN SELECT CASE WHEN NEW.actor<>(SELECT creator FROM handoff_tasks WHERE id=NEW.task_id)
+          THEN RAISE(ABORT,'Only the creator can cancel a task') END; END;`);
+      const upgraded = new HandoffStore(f.root); upgraded.close();
+      f.store.removeSide(f.store.sideById('c')!, 'a', 'a', 'archive creator with unfinished tasks');
+      const cancelled = f.store.cancel(t.id, 'b', 'original task replaced; retain original files and history');
+      assert.equal(cancelled.state, 'cancelled');
+      assert.equal(cancelled.creator.removedAt !== undefined, true);
+      assert.equal(cancelled.cancellation!.actor, 'b');
+      assert.equal(f.store.read(dependent.id, 'b').block!.needsReview, true);
+      assert.equal(f.store.read(dependent.id, 'b').state, 'open');
+      assert.throws(() => raw.prepare("INSERT INTO handoff_task_events(task_id,actor,kind,data_json,at) VALUES(?,?,'cancel',?,?)").run(legacy.id, 'c', JSON.stringify({reason:'not a participant'}), new Date().toISOString()), /Only task participants/);
+      raw.prepare("INSERT INTO handoff_task_events(task_id,actor,kind,data_json,at) VALUES(?,?,'cancel',?,?)").run(legacy.id, 'b', JSON.stringify({reason:'participant through legacy connection'}), new Date().toISOString());
+      assert.equal(f.store.read(legacy.id, 'b').state, 'cancelled');
+      assert.deepEqual(f.drain('b').map(e => [e.taskId, e.kind]), [[dependent.id, 'dependency']]);
+      assert(!f.store.list('b', {activeOnly:true}).tasks.some(task => task.id === t.id || task.id === legacy.id));
+    } finally { raw.close(); }
   } finally { f.close(); }
 });
 

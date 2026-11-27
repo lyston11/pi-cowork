@@ -492,7 +492,7 @@ export function createCoworkTools(): CoworkToolSpec[] {
     },
     {
       name: "cowork_cancel", label: "Cancel a CoWork task", rendersTasks: true,
-      description: "Creator/owner only: cancel a mistaken, withdrawn or superseded task with a concrete reason. Terminal and append-only: removes it from active work, notifies the assignee and current dependents to recheck, never auto-unblocks them. Cannot cancel closed tasks or queued/running/pushed code. Preserves commits, files, snapshots and history; cancellation is not integration or permission to delete code.",
+      description: "Either task participant may cancel a mistaken, withdrawn or superseded task within existing user authorization with a concrete reason, including when the other participant is archived. Terminal and append-only: removes it from active work, notifies the other participant and current dependents to recheck, never auto-unblocks them. Cannot cancel closed tasks or queued/running/pushed code. Preserves commits, files, snapshots and history; cancellation is not integration or permission to delete code.",
       parameters: Type.Object({ id: idSchema, reason: Type.String({ minLength: 1, maxLength: 2000 }) }),
       async execute(input, rt) { return toolResult({ task: rt.board().cancel(input.id, rt.identity().id, input.reason) }); },
     },

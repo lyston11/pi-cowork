@@ -1,4 +1,4 @@
-export const HANDOFF_EXTENSION_VERSION = "5.4.12";
+export const HANDOFF_EXTENSION_VERSION = "5.4.13";
 
 export type SideAvailability = "available" | "paused" | "offline" | "archived";
 
