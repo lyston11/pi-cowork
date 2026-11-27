@@ -60,6 +60,34 @@ test("peer writes durably route lifecycle events; stale events, checks and unrel
   } finally { f.cleanup(); }
 });
 
+test("assignee closure routes to the creator, skips self and keeps history after creator archival", () => {
+  const f = fixture();
+  try {
+    const { store, peer, a, b, c } = f;
+    const active = f.create();
+    f.create(b.id, a.id); // Keep the creator eligible for a close event.
+    f.create(); // Keep the assignee eligible too, to detect any self-event.
+    assert(store.acquireResume(a.id, a.sessionId, "creator"));
+    assert(store.acquireResume(b.id, b.sessionId, "assignee"));
+    f.complete(active.id);
+    const closed = peer.closeTask(active.id, b.id, "a".repeat(40), "Verified delivery");
+    assert(store.pendingResume(a.id, "creator")!.events.some(e => e.taskId === active.id && e.kind === "close"));
+    assert(!store.pendingResume(b.id, "assignee")!.events.some(e => e.taskId === active.id && e.kind === "close"));
+    assert.equal(peer.closeTask(active.id, b.id, "a".repeat(40), "Retry").events.length, closed.events.length);
+
+    const orphaned = f.create();
+    f.complete(orphaned.id);
+    peer.removeSide(c, a.id, a.sessionId, "Archive the creator");
+    const archived = peer.closeTask(orphaned.id, b.id, "a".repeat(40), "Verified evidence after creator archival");
+    assert.equal(archived.state, "closed");
+    assert.equal(archived.creator.id, a.id);
+    assert.equal(archived.assignee.id, b.id);
+    assert.equal(archived.events.at(-1)!.data.reviewMode, "self");
+    assert(!peer.list(b.id, { activeOnly: true }).tasks.some(task => task.id === orphaned.id));
+    assert(peer.list(b.id).tasks.some(task => task.id === orphaned.id));
+  } finally { f.cleanup(); }
+});
+
 test("long historical backlogs skip superseded events even across delivery pages", () => {
   const f = fixture();
   try {

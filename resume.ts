@@ -16,7 +16,7 @@ export const RESUME_EVENT_ACTIONS: Record<ResumeEvent["kind"], string> = {
   'action-request': '用 cowork_action 读指定动作，按既有授权完成独立前置并交回证据；条件没到，登记具体障碍和恢复条件。无需 Git 或审批。',
   'action-result': '用 cowork_action 读指定动作结果，再读自己的原任务。有阻碍则处理本侧可解决部分；核实 ready 结果和其余依赖后，用 actionRevision 解除阻塞并继续。',
   complete: "任务负责人读取交付，核对精确提交及完整范围，再集成或验收。本侧任务由自己完成闭环，不为过流程转派实施；本侧核查不等于独立审查。",
-  integration: "发起方读取集成结果和检查；已推送则核对并关闭，受阻则处理原因，排队或运行中等待事件。",
+  integration: "提交集成的一方读取结果和检查；已推送则核对并关闭，受阻则处理原因，排队或运行中等待事件，不等待暂停或归档的发起方。",
   close: "读取验收结果，继续因此可推进的相关待办，不重做已关闭交付。",
   cancel: "任务已正式取消：停止该任务的后续实施，不重开、不继续交付；代码和历史保留。相关依赖重新核对，不能把取消当成产物已交付。",
   'peer-unavailable': '对侧已暂停或归档，不再继续承接或执行。先用 cowork_sides 核对各侧 availability（available/paused/offline/archived），并用 cowork_read 或 cowork_action 复核受影响项：不要继续等待已暂停或已归档的侧，应取消原转交改为本侧实施，或撤回/改派给仍为 available 的侧。',

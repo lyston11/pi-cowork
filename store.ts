@@ -395,7 +395,7 @@ export class HandoffStore {
         CREATE TRIGGER handoff_resume_changed AFTER INSERT ON handoff_task_events
           WHEN NEW.kind IN ('complete','reopen','close','cancel')
           BEGIN INSERT INTO handoff_resume_events(recipient,task_id,kind,source)
-            SELECT CASE NEW.kind WHEN 'complete' THEN creator ELSE assignee END,
+            SELECT CASE WHEN NEW.kind='complete' OR (NEW.kind='close' AND NEW.actor=assignee) THEN creator ELSE assignee END,
               NEW.task_id,NEW.kind,'event:'||NEW.seq FROM handoff_tasks WHERE id=NEW.task_id AND creator<>assignee; END;
         DROP TRIGGER IF EXISTS handoff_resume_priority;
         CREATE TRIGGER handoff_resume_priority AFTER INSERT ON handoff_task_events
@@ -452,7 +452,7 @@ export class HandoffStore {
         INSERT OR IGNORE INTO handoff_resume_events(recipient,task_id,kind,source)
           SELECT assignee,id,'created','task:'||id FROM handoff_tasks WHERE creator<>assignee;
         INSERT OR IGNORE INTO handoff_resume_events(recipient,task_id,kind,source)
-          SELECT CASE e.kind WHEN 'complete' THEN t.creator ELSE t.assignee END,
+          SELECT CASE WHEN e.kind='complete' OR (e.kind='close' AND e.actor=t.assignee) THEN t.creator ELSE t.assignee END,
             t.id,e.kind,'event:'||e.seq FROM handoff_task_events e JOIN handoff_tasks t ON t.id=e.task_id
             WHERE t.creator<>t.assignee AND e.kind IN ('complete','reopen','close','cancel') ORDER BY e.seq;
       `);
@@ -1702,7 +1702,6 @@ export class HandoffStore {
     text(note, "Review note", 4000);
     const data: Record<string, unknown> = { commit: reviewedCommit, note };
     return this.update(id, actor, "close", data, (task) => {
-      if (task.creator.id !== actor) throw new Error("Only the creator can close this task");
       if (task.commit !== reviewedCommit) throw new Error("Reviewed commit must match the completed commit");
       if (task.state === "closed") return false;
       if (task.state !== "completed") throw new Error("The assignee must complete the task before review closure");
@@ -1711,7 +1710,7 @@ export class HandoffStore {
         data.mainCommit = task.integration.mainCommit;
         data.jobId = task.integration.jobId;
       }
-      data.reviewMode = task.kind === "local" ? "self" : "peer";
+      data.reviewMode = task.assignee.id === actor ? "self" : "peer";
       return true;
     });
   }

@@ -371,7 +371,14 @@ test("tool boundary binds identity to session, never accepts an actor from argum
     const completed = completion.task;
     const theme = { fg: (_color: string, value: string) => value, strikethrough: (value: string) => `\x1b[9m${value}\x1b[29m` };
     assert.equal(taskLines(completed, false, theme as any, 80).some((line) => line.includes("PRIVATE-TEXT")), false);
-    const closed = (await execute("one", "cowork_close", { id, commit, note: "reviewed" })).details.task;
+    await assert.rejects(execute("three", "cowork_close", { id, commit, note: "unrelated side" }), /not found or not visible/);
+    const archivedTask = await execute("two", "cowork_close", { id, commit, note: "Verified my delivered material" });
+    const closed = archivedTask.details.task;
+    assert.equal(closed.state, "closed");
+    assert.equal(archivedTask.details.material.ref, completion.material.ref);
+    const receipt = (await execute("one", "cowork_read", { id })).details.task.events.at(-1);
+    assert.equal(receipt.actor, b.id);
+    assert.equal(receipt.data.reviewMode, "self");
     assert.match(taskLines(closed, false, theme as any, 80).join("\n"), /\x1b\[9m/);
     const component = tools.get("cowork_list").renderResult({ details: { tasks: [closed] } }, { expanded: false }, theme);
     assert.equal(component.render(30).length > 0, true);

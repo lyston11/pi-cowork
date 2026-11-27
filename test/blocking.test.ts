@@ -179,6 +179,6 @@ test("blocked sorting and dependency recheck use a stable snapshot across pages"
     const recheckText = taskLines(refreshed.tasks[1], false, theme, 100).join("\n");
     assert.match(recheckText, /依赖更新待复核/);
     assert.match(recheckText, /下一步：工具侧复核依赖/);
-    assert.match(taskLines(refreshed.tasks[2], false, theme, 100).join("\n"), /下一步：发起侧验收/);
+    assert.match(taskLines(refreshed.tasks[2], false, theme, 100).join("\n"), /下一步：发起侧或工具侧核查并归档/);
   } finally { f.close(); }
 });

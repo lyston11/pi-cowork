@@ -1,4 +1,4 @@
-export const HANDOFF_EXTENSION_VERSION = "5.4.10";
+export const HANDOFF_EXTENSION_VERSION = "5.4.12";
 
 export type SideAvailability = "available" | "paused" | "offline" | "archived";
 
@@ -114,6 +114,7 @@ export interface IntegrationCheck {
 }
 
 export interface TaskIntegration {
+  sourceJobId?: string;
   reviewMode?: "self" | "peer";
   deliveryId?: string;
   targetKey?: string;

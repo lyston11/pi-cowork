@@ -21,6 +21,36 @@ export function verifyPushedIntegration(cwd: string, job: IntegrationJob): void 
   } catch { throw new Error("Remote main no longer contains the reviewed integration; do not close this task"); }
 }
 
+export function reconcilePushedIntegration(cwd: string, store: HandoffStore, taskId: number, actor: string, commit: string, note: string): IntegrationJob {
+  const task = store.read(taskId, actor);
+  if (task.commit !== commit || task.state !== 'completed' && task.state !== 'closed') throw new Error('Review the exact completed commit before closure');
+  const queue = new IntegrationQueue(store);
+  try {
+    if (task.integration) {
+      if (task.integration.state !== 'pushed') throw new Error(`Integration is ${task.integration.state}; resolve it before closing`);
+      const job = queue.read(task.integration.jobId);
+      verifyPushedIntegration(cwd, job);
+      return job;
+    }
+    const current = integrationRepository(cwd);
+    const candidates = queue.pushedForTarget(current.targetKey, current.repo, current.fingerprint);
+    const ref = `refs/pi-cowork/integrations/${randomUUID()}/reconcile`;
+    try {
+      gitSync(cwd, ['fetch', '--no-tags', '--no-write-fetch-head', '--', current.url, `+refs/heads/main:${ref}`]);
+      for (const source of candidates) {
+        try {
+          gitSync(cwd, ['merge-base', '--is-ancestor', commit, source.commit]);
+          gitSync(cwd, ['merge-base', '--is-ancestor', source.commit, ref]);
+          gitSync(cwd, ['merge-base', '--is-ancestor', source.mainCommit!, ref]);
+        } catch { continue; }
+        return queue.reusePushed(taskId, actor, commit, source,
+          `Reused verified pushed integration ${source.jobId} from task #${source.taskId}; its delivered commit contains this exact delivery. ${note}`.slice(0, 4000));
+      }
+    } finally { gitSync(cwd, ['update-ref', '-d', ref]); }
+    throw new Error('No verified pushed integration covers this delivery. Either participant may review and queue cowork_integrate with the frozen delivery range and project checks; no new user approval is required.');
+  } finally { queue.close(); }
+}
+
 export class IntegrationWorker {
   private stopped = false;
   private timer?: ReturnType<typeof setInterval>;

@@ -321,8 +321,15 @@ test("end-to-end collaboration between a Pi side and an Antigravity MCP stdio si
       await new Promise((r) => setTimeout(r, 150));
     }
     assert.equal(pushedTask?.integration?.state, "pushed");
-    const closed = (await piExec("cowork_close", { id: created.id, commit, note: `Integrated as ${pushedTask.integration.mainCommit}` })).task;
-    assert.equal(closed.state, "closed");
+    const result = await agyCall("agy-conv-main", agyRoot, "cowork_close", {
+      id: created.id, commit, note: `Verified integrated delivery ${pushedTask.integration.mainCommit}`,
+    });
+    assert.equal(result.isError, false);
+    assert.equal(result.body.task.state, "closed");
+    const closed = (await piExec("cowork_read", { id: created.id })).task;
+    assert.equal(closed.events.at(-1).actor, created.assignee.id);
+    assert.equal(closed.events.at(-1).data.reviewMode, "self");
+    assert.equal(closed.events.at(-1).data.mainCommit, pushedTask.integration.mainCommit);
   } finally {
     mcpChild.stdin.end();
     await new Promise((r) => mcpChild.once("exit", r));

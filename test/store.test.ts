@@ -76,7 +76,7 @@ test("only creator and assignee can list/read/update; checklist, commit and revi
     for (const item of [1, 2]) f.store.check(task.id, B.id, item, true);
     assert.equal(f.store.complete(task.id, B.id, commit, "done").state, "completed");
     assert.throws(() => f.store.check(task.id, B.id, 1, false), /open task/);
-    assert.throws(() => f.store.closeTask(task.id, B.id, commit, "reviewed"), /Only the creator/);
+    assert.throws(() => f.store.closeTask(task.id, B.id, "b".repeat(40), "wrong commit"), /Reviewed commit/);
     assert.throws(() => f.store.closeTask(task.id, A.id, "b".repeat(40), "wrong commit"), /Reviewed commit/);
     const closed = f.store.closeTask(task.id, A.id, commit, "diff reviewed");
     assert.equal(closed.state, "closed");

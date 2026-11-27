@@ -9,7 +9,8 @@ import test from "node:test";
 import { WorkspaceLedger } from "../workspaces.ts";
 import { HandoffStore } from "../store.ts";
 import { IntegrationQueue } from "../integration-store.ts";
-import { IntegrationWorker, integrationRepository, verifyPushedIntegration } from "../integration.ts";
+import { IntegrationWorker, integrationRepository, verifyPushedIntegration, reconcilePushedIntegration } from "../integration.ts";
+import { createCoworkTools } from "../tools.ts";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "pi-main-integration-"));
@@ -45,7 +46,7 @@ async function consume(f: ReturnType<typeof fixture>) {
   try { await worker.tick(); } finally { await worker.stop(); }
 }
 
-test("only reviewed creator can queue; code closure is guarded even for legacy SQL; retry is explicit", async () => {
+test("reviewed integration guards closure even for legacy SQL; retry is explicit", async () => {
   const f = fixture();
   try {
     const commit = f.code("feature", "a.txt", "A\n"), id = f.task(commit);
@@ -71,8 +72,10 @@ test("only reviewed creator can queue; code closure is guarded even for legacy S
     assert.throws(() => f.store.reopen(id, 'a', 'already merged'), /Already integrated/);
     const old = new DatabaseSync(f.store.dbPath);
     try { assert.throws(() => old.prepare("INSERT INTO handoff_task_events(task_id,actor,kind,data_json,at) VALUES(?,?,'close',?,?)").run(id, 'a', JSON.stringify({ commit, note: 'missing integration receipt' }), new Date().toISOString()), /Integrate and push/); } finally { old.close(); }
-    const closed = f.store.closeTask(id, "a", commit, "reviewed and integrated");
+    const closed = f.store.closeTask(id, "b", commit, "Verified the pushed delivery");
     assert.equal(closed.state, "closed");
+    assert.equal(closed.events.at(-1)!.actor, "b");
+    assert.equal(closed.events.at(-1)!.data.reviewMode, "self");
     assert.equal(closed.events.at(-1)!.data.mainCommit, pushed.mainCommit);
     assert.equal(closed.events.at(-1)!.data.jobId, job.jobId);
     assert.equal(f.git(f.repo, "rev-parse", "main"), pushed.mainCommit, "safe fast-forward is independent of the Pi process cwd");
@@ -230,18 +233,22 @@ test('reload stops an unresponsive check, preserves its job, and the next worker
   } finally { f.cleanup(); }
 });
 
-test('only the creator can approve integration and legacy review tasks opt in explicitly', async () => {
+test('either participant can integrate and legacy review tasks opt in explicitly', async () => {
   const f = fixture();
   try {
     const commit = f.code('legacy', 'legacy.txt', 'legacy\n');
     const t = f.store.create({to:'b',subject:'old review task',body:'existing record',items:['done'],requiresIntegration:false},'a');
     f.store.check(t.id,'b',1,true);f.store.complete(t.id,'b',commit,'ready');
-    assert.throws(() => f.queue.enqueue({taskId:t.id,actor:'b',commit,repo:f.target.repo,remoteFingerprint:f.target.fingerprint,reviewedBase:f.base,checks:[{command:process.execPath,args:['-e','process.exit(0)']}],note:'cannot approve own delivery'}), /Only the creator/);
-    const job=f.enqueue(t.id,commit);
+    const input = {taskId:t.id,actor:'b',commit,repo:f.target.repo,remoteFingerprint:f.target.fingerprint,reviewedBase:f.base,checks:[{command:process.execPath,args:['-e','process.exit(0)']}],note:'Reviewed complete delivery within existing authorization'};
+    assert.throws(() => f.queue.enqueue({...input,actor:'c'}), /not found or not visible/);
+    const job=f.queue.enqueue(input);
+    assert.equal(job.reviewMode, 'self');
+    assert(f.store.acquireResume('b', 'b', 'self-integration'));
     assert.equal(f.store.read(t.id,'a').requiresIntegration,true);
     assert.throws(() => f.store.closeTask(t.id,'a',commit,'premature'), /Integrate and push/);
     await consume(f);
-    assert.equal(f.store.closeTask(t.id,'a',commit,'integrated').events.at(-1)!.data.mainCommit,f.queue.read(job.jobId).mainCommit);
+    assert(f.store.pendingResume('b', 'self-integration')!.events.some(event => event.taskId === t.id && event.kind === 'integration'), 'wake the actual integrator, not an unavailable creator');
+    assert.equal(f.store.closeTask(t.id,'b',commit,'integrated').events.at(-1)!.data.mainCommit,f.queue.read(job.jobId).mainCommit);
   } finally { f.cleanup(); }
 });
 
@@ -257,5 +264,67 @@ test("changed origin and rewritten remote main cannot pass closure verification"
     const integrated = f.queue.read(job.jobId); assert.equal(integrated.state, "pushed");
     f.git(f.remote, "update-ref", "refs/heads/main", f.base);
     assert.throws(() => verifyPushedIntegration(f.repo, integrated), /no longer contains/);
+  } finally { f.cleanup(); }
+});
+
+test('close reuses a pushed superset delivery after creator archival without merging or rerunning checks', async () => {
+  const f = fixture(), ledger = new WorkspaceLedger(f.store);
+  try {
+    const commit = f.code('original-delivery', 'original.txt', 'original\n');
+    const original = f.store.create({to:'b',subject:'original delivery',body:'code',items:['done'],requiresIntegration:true},'a');
+    f.store.check(original.id, 'b', 1, true);
+    const path = join(f.root, 'original-delivery');
+    const snapshot = await ledger.snapshot(path, 'b', original.id, commit);
+    f.store.complete(original.id, 'b', commit, 'delivered', snapshot.id);
+    writeFileSync(join(path, 'extra.txt'), 'superset\n');
+    f.git(path, 'add', 'extra.txt'); f.git(path, 'commit', '-m', 'integrated together');
+    const bundled = f.git(path, 'rev-parse', 'HEAD'), source = f.enqueue(f.task(bundled), bundled);
+    await consume(f);
+    const pushed = f.queue.read(source.jobId), main = f.git(f.repo, 'ls-remote', 'origin', 'refs/heads/main');
+    assert.equal(pushed.state, 'pushed');
+    f.store.removeSide(f.store.sideById('c')!, 'a', 'a', 'Archive original creator');
+    const close = createCoworkTools().find(tool => tool.name === 'cowork_close')!;
+    const runtime = {cwd:f.repo,board:()=>f.store,identity:()=>f.store.sideById('b')!,channel:{} as any};
+    await assert.rejects(close.execute({id:original.id,commit:bundled,note:'wrong commit'}, runtime), /must match/);
+    assert.equal(f.store.read(original.id,'b').integration, null, 'bad input cannot write a receipt');
+    const result = await close.execute({id:original.id,commit,note:'Verified original requirements and existing evidence'}, runtime);
+    const closed = f.store.read(original.id, 'b');
+    assert.equal((result.details.task as any).state, 'closed');
+    const reused = f.queue.read(closed.integration!.jobId);
+    assert.equal(reused.sourceJobId, pushed.jobId);
+    assert.equal(reused.mainCommit, pushed.mainCommit);
+    assert.equal(reused.commit, commit);
+    assert.equal(reused.deliveryId, snapshot.id);
+    assert.deepEqual(reused.approvedCommits, snapshot.commits);
+    assert.deepEqual(reused.checks, pushed.checks);
+    assert.equal(reused.attempts, 0, 'checks and merge were reused, not run again');
+    assert.equal(closed.events.at(-1)!.data.reviewMode, 'self');
+    assert.equal(f.git(f.repo, 'ls-remote', 'origin', 'refs/heads/main'), main);
+    assert.equal(f.git(f.repo, 'rev-parse', snapshot.ref), commit);
+    assert(!f.store.list('b', {activeOnly:true}).tasks.some(task => task.id === original.id));
+    const eventCount = closed.events.length;
+    await close.execute({id:original.id,commit,note:'Retry'}, runtime);
+    assert.equal(f.store.read(original.id,'b').events.length, eventCount);
+  } finally { ledger.close(); f.cleanup(); }
+});
+
+test('receipt reuse refuses unrelated, pending or withdrawn pushes and never fakes code closure', async () => {
+  const f = fixture();
+  try {
+    const unrelated = f.code('unrelated-pushed', 'other.txt', 'other\n');
+    f.enqueue(f.task(unrelated), unrelated); await consume(f);
+    const commit = f.code('not-pushed', 'unmerged.txt', 'unmerged\n'), id = f.task(commit);
+    assert.throws(() => reconcilePushedIntegration(f.repo, f.store, id, 'b', commit, 'verify'), /No verified pushed integration/);
+    assert.equal(f.store.read(id,'b').integration, null);
+    assert.throws(() => f.store.closeTask(id,'b',commit,'must not fake success'), /Integrate and push/);
+    const job = f.queue.enqueue({taskId:id,actor:'b',commit,repo:f.target.repo,remoteFingerprint:f.target.fingerprint,
+      reviewedBase:f.base,checks:[{command:process.execPath,args:['-e','process.exit(0)']}],note:'Finish authorized integration without creator'});
+    assert.throws(() => reconcilePushedIntegration(f.repo, f.store, id, 'b', commit, 'verify'), /Integration is queued/);
+    await consume(f);
+    const duplicate = f.task(commit);
+    f.git(f.remote, 'update-ref', 'refs/heads/main', f.base);
+    assert.throws(() => reconcilePushedIntegration(f.repo, f.store, duplicate, 'b', commit, 'verify'), /No verified pushed integration/);
+    assert.equal(f.store.read(duplicate,'b').integration, null);
+    assert.equal(f.queue.read(job.jobId).state, 'pushed', 'preserve historical receipt, but do not accept it against changed remote');
   } finally { f.cleanup(); }
 });

@@ -26,17 +26,20 @@ export async function loadWithStatus<T>(ctx: ExtensionContext, label: string, lo
 export function taskLines(task: HandoffTask | TaskSummary, expanded: boolean, theme: Theme, width: number): string[] {
   const checked = task.items.filter((item) => item.checked).length;
   const userLabel = '需要你配合';
+  const handoffReadyToClose = task.kind === "handoff" && (!task.requiresIntegration || task.integration?.state === "pushed");
   const status = task.state === "open"
     ? task.block?.userRequestNeedsReview ? "[!] 用户请求待 Agent 复核" : task.block?.userRequest ? `[! ${userLabel}]` : task.block ? task.block.needsReview ? "[!] 依赖更新待复核" : "[⏸] 被阻塞" : "[ ] 待核对/处理"
-    : task.state === "completed" ? task.integration ? `[✓] 集成${({ queued: "排队中", running: "执行中", blocked: "受阻", pushed: "已推送待关闭" })[task.integration.state]}` : task.kind === "local" ? "[✓] 待本侧核查/收口" : "[✓] 待发起方验收" : task.state === "cancelled" ? "[×] 已取消" : "[✓] 已验收关闭";
+    : task.state === "completed" ? task.integration ? `[✓] 集成${({ queued: "排队中", running: "执行中", blocked: "受阻", pushed: "已推送待关闭" })[task.integration.state]}` : task.kind === "local" ? "[✓] 待本侧核查/收口" : handoffReadyToClose ? "[✓] 待核查/归档" : "[✓] 待核查/集成" : task.state === "cancelled" ? "[×] 已取消" : "[✓] 已关闭";
   const fold = expanded ? "▾" : "▸";
   const priorityLabel = priorityLabels[task.priority];
   const creator = plain(task.creator.name) + (task.creator.removedAt ? '（已归档）' : '');
   const assignee = plain(task.assignee.name) + (task.assignee.removedAt ? '（已归档）' : '');
   const responsible = task.state === 'open' && task.assignee.removedAt ? `承接侧 ${assignee}`
-    : task.state === 'completed' && task.creator.removedAt && task.integration?.state !== 'queued' && task.integration?.state !== 'running' ? `发起侧 ${creator}`
+    : task.state === 'completed' && handoffReadyToClose && !task.assignee.removedAt && task.creator.removedAt ? `${assignee}核查并归档`
+    : task.state === 'completed' && handoffReadyToClose && !task.assignee.removedAt ? `${creator}或${assignee}核查并归档`
+    : task.state === 'completed' && task.requiresIntegration && !task.integration && !task.assignee.removedAt ? `${assignee}核对已有主线回执或推进集成`
     : task.block?.userRequestNeedsReview ? `${plain(task.assignee.name)}复核原授权与实际缺口` : task.block?.userRequest ? '等待用户操作或输入' : task.state === "completed" ? task.integration?.state === "queued" || task.integration?.state === "running" ? "集成队列执行"
-    : `${plain(task.creator.name)}${task.integration?.state === "blocked" ? "处理集成阻塞" : task.integration?.state === "pushed" ? "核对集成并关闭" : task.kind === "local" ? "核查并收口" : "验收"}`
+    : `${task.integration?.reviewMode === "self" ? assignee : creator}${task.integration?.state === "blocked" ? "处理集成阻塞" : task.integration?.state === "pushed" ? "核对集成并关闭" : task.kind === "local" ? "核查并收口" : "验收"}`
     : task.block?.action ? task.block.action.status === 'ready' ? `${plain(task.assignee.name)}复核动作 A${task.block.action.id}`
       : `${plain(task.block.action.owner.name)}处理动作 A${task.block.action.id}${availability[task.block.action.ownerAvailability]}`
     : task.block && !task.block.needsReview ? `${plain(task.block.waitingFor)}提供条件`
@@ -82,7 +85,11 @@ export function taskLines(task: HandoffTask | TaskSummary, expanded: boolean, th
       if (task.integration.mainCommit) lines.push(`  main commit: ${task.integration.mainCommit}`);
     }
     if (task.summary) lines.push(`  完成说明: ${plain(task.summary)}`);
-    if (task.reviewNote) lines.push(`  验收说明: ${plain(task.reviewNote)}`);
+    if (task.reviewNote) {
+      const close = "events" in task ? task.events.findLast(event => event.kind === "close") : undefined;
+      const label = task.kind === "handoff" && close?.actor === task.assignee.id ? "承接侧自核归档说明" : "验收说明";
+      lines.push(`  ${label}: ${plain(task.reviewNote)}`);
+    }
     lines.push(...task.refs.map((ref) => `  ref: ${plain(ref)}`));
   } else if (task.commit && task.state === "completed") {
     lines.push(`  commit: ${task.commit}`);

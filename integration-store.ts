@@ -33,13 +33,14 @@ export function initializeIntegration(db: DatabaseSync): void {
         AND j.state IN ('queued','running','pushed') AND j.commit_hash=(SELECT json_extract(data_json,'$.commit')
           FROM handoff_task_events WHERE task_id=NEW.task_id AND kind='complete' ORDER BY seq DESC LIMIT 1))
       BEGIN SELECT RAISE(ABORT, 'Cannot return queued/running or pushed code; wait for integration, or create a corrective task for merged code'); END;
-    CREATE TRIGGER IF NOT EXISTS handoff_resume_integration AFTER INSERT ON handoff_task_events
+    DROP TRIGGER IF EXISTS handoff_resume_integration;
+    CREATE TRIGGER handoff_resume_integration AFTER INSERT ON handoff_task_events
       WHEN NEW.kind='integration' AND json_extract(NEW.data_json,'$.state') IN ('pushed','blocked')
       BEGIN INSERT INTO handoff_resume_events(recipient,task_id,kind,source)
-        SELECT creator,NEW.task_id,'integration','integration:'||NEW.seq FROM handoff_tasks WHERE id=NEW.task_id; END;
+        SELECT NEW.actor,NEW.task_id,'integration','integration:'||NEW.seq FROM handoff_tasks WHERE id=NEW.task_id; END;
   `);
   const jobColumns = db.prepare('PRAGMA table_info(handoff_integrations)').all();
-  for (const name of ['target_key','delivery_id','policy_revision','approved_json']) if (!jobColumns.some(c => c.name === name)) db.exec(`ALTER TABLE handoff_integrations ADD COLUMN ${name} TEXT`);
+  for (const name of ['target_key','delivery_id','policy_revision','approved_json','source_job_id']) if (!jobColumns.some(c => c.name === name)) db.exec(`ALTER TABLE handoff_integrations ADD COLUMN ${name} TEXT`);
 }
 
 function startKey(pid: number): string {
@@ -67,7 +68,8 @@ export class IntegrationQueue {
     catch (error) { this.db.exec("ROLLBACK"); throw error; }
   }
   private job(row: Record<string, unknown>): IntegrationJob {
-    return { reviewMode: this.db.prepare("SELECT creator=assignee AS local FROM handoff_tasks WHERE id=?").get(Number(row.task_id))?.local ? "self" : "peer",
+    return { reviewMode: this.db.prepare("SELECT assignee=? AS self FROM handoff_tasks WHERE id=?").get(row.creator, Number(row.task_id))?.self ? "self" : "peer",
+      ...(row.source_job_id ? { sourceJobId: String(row.source_job_id) } : {}),
       jobId: String(row.id), taskId: Number(row.task_id), creator: String(row.creator),
       state: row.state as TaskIntegration["state"], commit: String(row.commit_hash), repo: String(row.repo),
       remoteFingerprint: String(row.remote_fingerprint), reviewedBase: String(row.reviewed_base),
@@ -79,9 +81,9 @@ export class IntegrationQueue {
       note: String(row.note), ...(row.main_commit ? { mainCommit: String(row.main_commit) } : {}) };
   }
   private event(job: IntegrationJob): void {
-    const { jobId, state, commit, mainCommit, note, deliveryId, reviewMode } = job;
+    const { jobId, state, commit, mainCommit, note, deliveryId, reviewMode, sourceJobId } = job;
     this.db.prepare("INSERT INTO handoff_task_events(task_id,actor,kind,data_json,at) VALUES(?,?,'integration',?,?)")
-      .run(job.taskId, job.creator, JSON.stringify({ jobId, state, commit, mainCommit, note, deliveryId, reviewMode, ...(state === "pushed" ? { checks: job.checks } : {}) }), new Date().toISOString());
+      .run(job.taskId, job.creator, JSON.stringify({ jobId, state, commit, mainCommit, note, deliveryId, reviewMode, ...(sourceJobId ? { sourceJobId } : {}), ...(state === "pushed" ? { checks: job.checks } : {}) }), new Date().toISOString());
   }
   read(id: string): IntegrationJob {
     const row = this.db.prepare("SELECT * FROM handoff_integrations WHERE id=?").get(id);
@@ -100,7 +102,7 @@ export class IntegrationQueue {
     return this.transaction(() => {
       if (this.store.isSideArchived(input.actor)) throw new Error('Archived sides cannot queue new integrations');
       const task = this.store.read(input.taskId, input.actor);
-      if (task.creator.id !== input.actor || task.state !== "completed" || task.commit !== input.commit) throw new Error("Only the creator can queue the reviewed, completed commit");
+      if (task.state !== "completed" || task.commit !== input.commit) throw new Error("Queue only the exact reviewed, completed commit");
       if (input.deliveryId || task.deliveryId) {
         if (input.deliveryId !== task.deliveryId) throw new Error('Approval must reference the exact completed delivery snapshot');
         const d = this.db.prepare('SELECT d.*,w.repo,w.target_key FROM handoff_deliveries d JOIN handoff_workspaces w ON w.id=d.workspace_id WHERE d.id=?').get(input.deliveryId!);
@@ -120,6 +122,31 @@ export class IntegrationQueue {
         .run(id, task.id, input.actor, input.commit, input.repo, input.remoteFingerprint, input.reviewedBase, JSON.stringify(input.checks), input.note);
       this.db.prepare('UPDATE handoff_integrations SET target_key=?,delivery_id=?,policy_revision=?,approved_json=? WHERE id=?')
         .run(input.targetKey ?? null, input.deliveryId ?? null, input.policyRevision ?? null, input.approvedCommits ? JSON.stringify(input.approvedCommits) : null, id);
+      const job = this.read(id); this.event(job); return job;
+    });
+  }
+  pushedForTarget(targetKey: string, repo: string, fingerprint: string): IntegrationJob[] {
+    return this.db.prepare(`SELECT * FROM handoff_integrations WHERE state='pushed' AND main_commit IS NOT NULL
+      AND (target_key=? OR (target_key IS NULL AND repo=? AND remote_fingerprint=?)) ORDER BY rowid DESC`)
+      .all(targetKey, repo, fingerprint).map(row => this.job(row));
+  }
+  reusePushed(taskId: number, actor: string, commit: string, source: IntegrationJob, note: string): IntegrationJob {
+    return this.transaction(() => {
+      if (this.store.isSideArchived(actor)) throw new Error('Archived sides cannot record integrations');
+      const task = this.store.read(taskId, actor);
+      if (task.state !== 'completed' || task.commit !== commit) throw new Error('Receipt must match the exact completed commit');
+      if (task.integration) throw new Error('Resolve the existing integration before linking another receipt');
+      const current = this.read(source.jobId);
+      if (current.state !== 'pushed' || current.commit !== source.commit || current.mainCommit !== source.mainCommit) throw new Error('Source integration changed; verify it again');
+      const delivery = task.deliveryId ? this.db.prepare('SELECT * FROM handoff_deliveries WHERE id=?').get(task.deliveryId) : null;
+      if (task.deliveryId && (!delivery || delivery.tip !== commit)) throw new Error('Delivery snapshot must match the completed commit');
+      const id = randomUUID();
+      this.db.prepare(`INSERT INTO handoff_integrations(id,task_id,creator,commit_hash,repo,remote_fingerprint,
+        reviewed_base,checks_json,state,note,main_commit,target_key,delivery_id,policy_revision,approved_json,source_job_id)
+        VALUES(?,?,?,?,?,?,?,?,'pushed',?,?,?,?,?,?,?)`)
+        .run(id, taskId, actor, commit, current.repo, current.remoteFingerprint, String(delivery?.base ?? current.reviewedBase),
+          JSON.stringify(current.checks), note, current.mainCommit!, current.targetKey ?? null, task.deliveryId ?? null,
+          current.policyRevision ?? null, delivery?.commits_json ?? null, current.jobId);
       const job = this.read(id); this.event(job); return job;
     });
   }
