@@ -21,6 +21,9 @@ interface BoardState {
   cwd: string;
   channelId: string;
   sideId: string;
+  pinnedSide: boolean;
+  renamingSideId: string | null;
+  renameDraft: string;
   loading: boolean;
   error: string | null;
   toast: { text: string; kind: "info" | "danger" } | null;
@@ -49,6 +52,9 @@ const state: BoardState = {
   cwd: "",
   channelId: "",
   sideId: "",
+  pinnedSide: false,
+  renamingSideId: null,
+  renameDraft: "",
   loading: true,
   error: null,
   toast: null,
@@ -65,9 +71,25 @@ const state: BoardState = {
   canSendMessage: false,
 };
 
-const app = new App({ name: "Pi CoWork Board", version: "5.4.10" }, {});
+const app = new App({ name: "Pi CoWork Board", version: "5.4.13" }, {});
 let pollTimer: number | undefined;
 let polling = false;
+
+function getSidecarBridge(): any {
+  const s = (window as any).sidecar;
+  return s && typeof s === "object" ? s : null;
+}
+
+function getHostConversationId(): string {
+  const s = getSidecarBridge();
+  if (typeof s?.conversationId === "string" && s.conversationId.trim()) {
+    return s.conversationId.trim();
+  }
+  const rawSearch = typeof (window as any).__ANTIGRAVITY_SIDECAR_SEARCH__ === "string"
+    ? (window as any).__ANTIGRAVITY_SIDECAR_SEARCH__
+    : window.location.search;
+  return new URLSearchParams(rawSearch).get("conversationId")?.trim() || "";
+}
 
 function esc(value: unknown): string {
   return String(value ?? "")
@@ -111,7 +133,22 @@ function parseToolPayload(result: any): any {
 }
 
 async function callAppTool(name: string, args: Record<string, unknown> = {}): Promise<any> {
-  const res = await app.callServerTool({ name, arguments: args });
+  const sidecar = getSidecarBridge();
+  let res: any;
+  if (sidecar && typeof sidecar.fetch === "function") {
+    const httpRes = await sidecar.fetch("/api/cowork/tool", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, arguments: args }),
+    });
+    if (!httpRes.ok) {
+      const txt = await httpRes.text().catch(() => "");
+      throw new Error(txt || `HTTP ${httpRes.status}`);
+    }
+    res = await httpRes.json();
+  } else {
+    res = await app.callServerTool({ name, arguments: args });
+  }
   const data = parseToolPayload(res);
   if (res?.isError) {
     throw new Error(data?.error || res?.content?.[0]?.text || `Tool ${name} failed`);
@@ -119,16 +156,19 @@ async function callAppTool(name: string, args: Record<string, unknown> = {}): Pr
   return data;
 }
 
-async function refreshSnapshot(rememberChannel = false): Promise<void> {
+async function refreshSnapshot(rememberChannel = false, forceFreshSide = false): Promise<void> {
   state.loading = true;
   state.error = null;
   render();
+  const hostConvId = getHostConversationId();
+  const effectiveSideId = forceFreshSide ? "" : (hostConvId && !state.pinnedSide ? "" : state.sideId);
   try {
     const data = await callAppTool("cowork_app_snapshot", {
       ...(state.cwd ? { cwd: state.cwd } : {}),
       ...(state.channelId ? { channelId: state.channelId } : {}),
-      ...(state.sideId ? { sideId: state.sideId } : {}),
-      ...(rememberChannel ? { rememberChannel: true } : {}),
+      ...(effectiveSideId ? { sideId: effectiveSideId } : {}),
+      ...(hostConvId ? { conversationId: hostConvId } : {}),
+      ...(rememberChannel && !hostConvId ? { rememberChannel: true } : {}),
       scope: state.scope,
       sort: state.sort,
       sideScope: state.sideScope,
@@ -152,10 +192,13 @@ async function refreshBranches(): Promise<void> {
   state.loading = true;
   state.error = null;
   render();
+  const hostConvId = getHostConversationId();
   try {
     const data = await callAppTool("cowork_app_branches", {
       ...(state.cwd ? { cwd: state.cwd } : {}),
+      ...(state.channelId ? { channelId: state.channelId } : {}),
       ...(state.sideId ? { sideId: state.sideId } : {}),
+      ...(hostConvId ? { conversationId: hostConvId } : {}),
     });
     state.branchData = data;
     state.selectedBranches.clear();
@@ -184,9 +227,20 @@ function toggleAutoPush(next: boolean): void {
       if (polling || !state.cwd) return;
       polling = true;
       try {
-        const res = await callAppTool("cowork_app_poll_resume", { cwd: state.cwd, ...(state.sideId ? { sideId: state.sideId } : {}) });
+        const hostConvId = getHostConversationId();
+        const res = await callAppTool("cowork_app_poll_resume", {
+          cwd: state.cwd,
+          ...(state.channelId ? { channelId: state.channelId } : {}),
+          ...(state.sideId ? { sideId: state.sideId } : {}),
+          ...(hostConvId ? { conversationId: hostConvId } : {}),
+        });
         if (res?.hasEvents && res.message) {
-          await app.sendMessage({ role: "user", content: [{ type: "text", text: res.message }] });
+          const sidecar = getSidecarBridge();
+          if (sidecar?.agent?.sendMessage && hostConvId) {
+            await sidecar.agent.sendMessage(hostConvId, res.message, "CoWork 事件定向续跑");
+          } else {
+            await app.sendMessage({ role: "user", content: [{ type: "text", text: res.message }] });
+          }
           setToast(`已向当前对话推送续跑事件（seq ${res.throughSeq ?? ""}）`);
           await refreshSnapshot();
         }
@@ -361,7 +415,7 @@ function renderSidesTab(): string {
   const rosterHtml = boundSides.length
     ? `<div class="badges" style="margin-top:6px;">
         ${boundSides.map((b) => {
-          const clientTag = b.clientKind === "antigravity" ? "AGY" : "Pi";
+          const clientTag = b.clientShortTag || (b.clientKind === "antigravity" ? "AGY" : b.clientKind === "desktop" ? "Desktop" : "Pi");
           const tag = b.routingPaused
             ? "已暂停·停单"
             : b.alive && b.autoResumeEnabled
@@ -376,7 +430,14 @@ function renderSidesTab(): string {
               : b.alive
                 ? "pill-p2"
                 : "pill-err";
-          return `<span class="pill ${cls}">[${clientTag}] ${esc(b.name)}${b.isSelf ? " · 本侧" : ""} (${tag})</span>`;
+          const shortConv = b.conversationTitle
+            ? (b.conversationTitle.length > 26 ? `${b.conversationTitle.slice(0, 26)}…` : b.conversationTitle)
+            : "";
+          const label = b.clientKind === "antigravity" && shortConv && b.name === "Antigravity"
+            ? `${b.name} · ${shortConv}`
+            : b.name;
+          const titleAttr = b.conversationTitle ? ` title="Antigravity 会话：${esc(b.conversationTitle)}"` : "";
+          return `<span class="pill ${cls}"${titleAttr}>[${clientTag}] ${esc(label)}${b.isSelf ? " · 本侧" : ""} (${tag})</span>`;
         }).join("")}
       </div>`
     : '<div class="muted" style="margin-top:4px;">当前没有已绑定的活动侧</div>';
@@ -391,15 +452,30 @@ function renderSidesTab(): string {
     const routingPaused = !archived && Boolean(entry.routingPaused || entry.autoResume?.routingPaused);
     const autoEnabled = !archived && Boolean(entry.autoResume?.enabled);
     const confirming = state.confirmArchiveSideId === s.id;
+    const renaming = state.renamingSideId === s.id;
     const checked = !archived && state.selectedSideIds.has(s.id);
-    const clientKind = entry.clientKind === "antigravity" ? "antigravity" : "pi";
+    const clientKind = entry.clientKind === "antigravity" ? "antigravity" : entry.clientKind === "desktop" ? "desktop" : "pi";
+    const clientLabel = entry.clientLabel || (clientKind === "antigravity" ? "Antigravity" : clientKind === "desktop" ? "PI-Desktop" : "Pi CLI");
     const clientPill = clientKind === "antigravity"
-      ? '<span class="pill pill-p2">Antigravity</span>'
-      : '<span class="pill">Pi</span>';
+      ? `<span class="pill pill-p2">${esc(clientLabel)}</span>`
+      : clientKind === "desktop"
+        ? `<span class="pill pill-desk">${esc(clientLabel)}</span>`
+        : `<span class="pill">${esc(clientLabel)}</span>`;
+    const sessionLabel = entry.sessionLabel || (clientKind === "antigravity" ? "AGY 会话" : clientKind === "desktop" ? "Desktop 会话" : "Pi 会话");
+    const sessionTag = entry.sessionTag || (clientKind === "antigravity" ? `agy:${s.sessionId}` : clientKind === "desktop" ? s.sessionId : `pi:${s.sessionId}`);
     const isDefaultPidName = /^Pi \d+$/.test(String(s.name ?? ""));
+    const hostConvId = getHostConversationId();
+    const canJumpConv = Boolean(getSidecarBridge()?.ui?.toggleConversation && clientKind === "antigravity" && s.sessionId && s.sessionId !== hostConvId);
     let controlBtns = "";
     if (!archived) {
       if (entry.current) {
+        if (canJumpConv) {
+          controlBtns += `<button class="btn" data-action="jump-conv" data-conv-id="${esc(s.sessionId)}" title="切换到该 Antigravity 对话">跳转会话</button>`;
+        }
+        if (!isSelf) {
+          controlBtns += `<button class="btn" data-action="select-side" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" title="将看板的「本侧」视角切换到该侧">设为本侧</button>`;
+        }
+        controlBtns += `<button class="btn" data-action="ask-rename" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}">重命名</button>`;
         if (routingPaused) {
           controlBtns += `<button class="btn btn-primary" data-action="toggle-auto" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}" data-enabled="1">继续执行</button>`;
         } else if (entry.alive && !autoEnabled) {
@@ -417,6 +493,16 @@ function renderSidesTab(): string {
     } else {
       controlBtns += `<button class="btn btn-primary" data-action="restore-side" data-side-id="${esc(s.id)}" data-side-name="${esc(s.name)}">取消归档</button>`;
     }
+    const convTitleHtml = entry.conversationTitle
+      ? `<div class="conv-title">会话标题：${esc(entry.conversationTitle)}</div>`
+      : "";
+    const renameRowHtml = renaming
+      ? `<div class="rename-row">
+          <input class="input" id="rename-side-input" value="${esc(state.renameDraft)}" placeholder="输入新的角色/侧名…" maxlength="80" />
+          <button class="btn btn-primary" data-action="confirm-rename" data-side-id="${esc(s.id)}">保存</button>
+          <button class="btn" data-action="cancel-rename">取消</button>
+        </div>`
+      : "";
     return `
       <div class="card">
         <div class="row">
@@ -425,12 +511,14 @@ function renderSidesTab(): string {
             <strong>${esc(s.name)}</strong>
             ${isDefaultPidName ? '<span class="muted">(未设置角色名·默认PID)</span>' : ""}
             ${clientPill}
-            ${isSelf ? '<span class="pill pill-p2">当前会话</span>' : ""}
+            ${isSelf ? '<span class="pill pill-p2" title="当前看板「本侧」视角（切换左侧对话后可点另一侧的「设为本侧」或在目标对话发消息/调 cowork_board 自动对齐）">当前本侧</span>' : ""}
             ${renderSideStatusPills(entry)}
           </div>
           <div class="badges">${controlBtns}</div>
         </div>
-        <div class="mono muted">侧 ID：${esc(s.id)} · Session ID：${esc(s.sessionId)}</div>
+        ${convTitleHtml}
+        ${renameRowHtml}
+        <div class="mono muted">侧 ID：${esc(s.id)} · ${esc(sessionLabel)}：${esc(sessionTag)}</div>
         <div class="mono muted">PID ${s.pid}${entry.current ? (entry.alive ? " (进程存活)" : " (进程未运行)") : " (已解绑历史)"} · 分支 ${esc(s.branch)}${archived && s.removedAt ? ` · 归档于 ${esc(String(s.removedAt).slice(0, 19).replace("T", " "))}` : ""}</div>
         <div class="muted">工作区：${esc(s.worktree)} · 未关任务 ${entry.openTasks} · 历史参与任务 ${entry.totalTasks ?? entry.openTasks} · 活动工作树 ${entry.workspaces} · 待消费事件 ${entry.autoResume?.pendingEvents ?? 0}</div>
         ${entry.autoResume?.reason && !entry.autoResume?.enabled ? `<div class="muted">续跑/暂停说明：${esc(entry.autoResume.reason)}</div>` : ""}
@@ -492,7 +580,7 @@ function renderSidesTab(): string {
         <button class="btn ${state.sideScope === "current" ? "btn-active" : ""}" data-side-scope="current">当前绑定 (${counts.currentTotal})</button>
         <button class="btn ${state.sideScope === "history" ? "btn-active" : ""}" data-side-scope="history">历史登记 (${counts.historyTotal})</button>
       </div>
-      <input class="input" id="side-search-input" placeholder="搜索侧名 / 侧 ID / Session ID…" value="${esc(state.sideQuery)}" />
+      <input class="input" id="side-search-input" placeholder="搜索侧名 / 客户端 / 会话标题 / 侧 ID / Session…" value="${esc(state.sideQuery)}" />
     </div>
     ${historyToolbar}
     ${cards || `<div class="empty">${emptyMsg}</div>`}
@@ -575,7 +663,10 @@ function render(resetScroll = false): void {
   const savedScrollTop = resetScroll ? 0 : (prevContent?.scrollTop ?? 0);
   const snap = state.snapshot;
   const channelName = snap?.channel?.name || "Pi CoWork";
-  const selfName = snap?.self?.name ? `本侧: ${snap.self.name}` : "未注册本侧 · 只读总览";
+  const selfTitleHint = snap?.selfConversationTitle
+    ? ` (${snap.selfConversationTitle.length > 28 ? `${snap.selfConversationTitle.slice(0, 28)}…` : snap.selfConversationTitle})`
+    : "";
+  const selfName = snap?.self?.name ? `本侧: ${snap.self.name}${selfTitleHint}` : "未注册本侧 · 只读总览";
   const channels: any[] = snap?.channels ?? [];
 
   const subbar = state.tab === "tasks" && state.selectedTaskId === null ? `
@@ -701,6 +792,9 @@ function bindEvents(root: HTMLElement): void {
     state.channelId = channelSelect.value;
     state.cwd = "";
     state.sideId = "";
+    state.pinnedSide = false;
+    state.renamingSideId = null;
+    state.renameDraft = "";
     state.scope = "project";
     state.sideScope = "current";
     state.sideQuery = "";
@@ -743,12 +837,67 @@ function bindEvents(root: HTMLElement): void {
     };
   }
 
+  const renameInput = root.querySelector<HTMLInputElement>("#rename-side-input");
+  if (renameInput) {
+    renameInput.oninput = () => { state.renameDraft = renameInput.value; };
+    renameInput.onkeydown = (ev) => {
+      if (ev.key === "Enter") {
+        const saveBtn = root.querySelector<HTMLElement>('[data-action="confirm-rename"]');
+        saveBtn?.click();
+      } else if (ev.key === "Escape") {
+        state.renamingSideId = null;
+        state.renameDraft = "";
+        render();
+      }
+    };
+  }
+
   root.querySelectorAll<HTMLElement>("[data-action]").forEach((el) => {
     el.onclick = async () => {
       const action = el.dataset.action;
       if (action === "refresh") {
         if (state.tab === "branches") await refreshBranches();
-        else await refreshSnapshot();
+        else await refreshSnapshot(false, !state.pinnedSide);
+      } else if (action === "jump-conv") {
+        const convId = el.dataset.convId || "";
+        if (convId) getSidecarBridge()?.ui?.toggleConversation?.(convId);
+      } else if (action === "select-side") {
+        const targetId = el.dataset.sideId || "";
+        const targetName = el.dataset.sideName || targetId;
+        if (targetId) {
+          state.sideId = targetId;
+          state.pinnedSide = true;
+          setToast(`已切换本侧视角为「${targetName}」`);
+          await refreshSnapshot(false);
+        }
+      } else if (action === "ask-rename") {
+        state.renamingSideId = el.dataset.sideId ?? null;
+        state.renameDraft = el.dataset.sideName ?? "";
+        render();
+        const input = document.getElementById("rename-side-input") as HTMLInputElement | null;
+        if (input) { input.focus(); input.select(); }
+      } else if (action === "cancel-rename") {
+        state.renamingSideId = null;
+        state.renameDraft = "";
+        render();
+      } else if (action === "confirm-rename") {
+        try {
+          const targetId = el.dataset.sideId || state.renamingSideId || "";
+          const nextName = state.renameDraft.trim();
+          if (!nextName) { setToast("请输入有效的侧名", "danger"); return; }
+          await callAppTool("cowork_app_action", {
+            cwd: state.cwd,
+            ...(state.channelId ? { channelId: state.channelId } : {}),
+            ...(state.sideId ? { sideId: state.sideId } : {}),
+            action: "rename_side",
+            targetId,
+            name: nextName,
+          });
+          state.renamingSideId = null;
+          state.renameDraft = "";
+          setToast(`已重命名为「${nextName}」`);
+          await refreshSnapshot();
+        } catch (err) { setToast(String(err), "danger"); }
       } else if (action === "back-list") {
         state.selectedTaskId = null;
         render();
@@ -902,7 +1051,10 @@ app.ontoolresult = (result) => {
   const payload = parseToolPayload(result);
   if (payload?.cwd) state.cwd = payload.cwd;
   if (payload?.channelId) state.channelId = payload.channelId;
-  if (payload?.sideId) state.sideId = payload.sideId;
+  if (payload?.sideId) {
+    state.sideId = payload.sideId;
+    state.pinnedSide = false;
+  }
   if (payload?.view && ["tasks", "sides", "branches"].includes(payload.view)) state.tab = payload.view;
   void refreshSnapshot();
 };
@@ -914,6 +1066,24 @@ app.onhostcontextchanged = (ctx) => {
 
 async function boot(): Promise<void> {
   try {
+    const sidecar = getSidecarBridge();
+    if (sidecar) {
+      const hostConvId = getHostConversationId();
+      state.canSendMessage = Boolean(hostConvId && sidecar.agent?.sendMessage);
+      try {
+        const uris = typeof sidecar.getWorkspaceUris === "function"
+          ? await Promise.race([
+              sidecar.getWorkspaceUris(),
+              new Promise((r) => window.setTimeout(() => r([]), 250)),
+            ])
+          : [];
+        if (Array.isArray(uris) && typeof uris[0] === "string" && uris[0].trim()) {
+          state.cwd = uris[0].trim();
+        }
+      } catch {}
+      await refreshSnapshot();
+      return;
+    }
     await app.connect();
     const ctx = app.getHostContext();
     if (ctx?.theme) applyDocumentTheme(ctx.theme);

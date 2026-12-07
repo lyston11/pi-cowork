@@ -1,7 +1,9 @@
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const DEFAULT_WSL_DISTRO = process.env.PI_COWORK_WSL_DISTRO || "Ubuntu";
 const DEFAULT_WSL_ROOT = process.env.PI_COWORK_WSL_ROOT || "/home/edy/projects/pi-cowork";
@@ -55,6 +57,11 @@ async function checkConversationState(conversationId) {
     const data = await resp.json();
     const conv = data?.conversation ?? data;
     if (conv?.annotations?.archived === true) return { status: "drop" };
+    const parentId = typeof conv?.metadata?.parentConversationId === "string" ? conv.metadata.parentConversationId.trim() : "";
+    const rootId = typeof conv?.metadata?.rootConversationId === "string" ? conv.metadata.rootConversationId.trim() : "";
+    if ((parentId && parentId !== conversationId) || (rootId && rootId !== conversationId)) {
+      return { status: "drop" };
+    }
     const runState = String(conv?.state?.runState ?? "");
     if (runState && runState !== "RUN_STATE_IDLE") {
       return { status: "busy", runState };
@@ -88,12 +95,138 @@ function sendAgentApiMessage(conversationId, message) {
 
 let child = null;
 let stopped = false;
+let metaSyncTimer = null;
+let webApp = null;
+const pendingToolCalls = new Map();
+
+function writeToDaemon(payload) {
+  if (!child || !child.stdin || child.stdin.destroyed) return false;
+  try {
+    child.stdin.write(`${JSON.stringify(payload)}\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function writeAck(ack) {
-  if (!child || !child.stdin || child.stdin.destroyed) return;
+  writeToDaemon(ack);
+}
+
+function callDaemonTool(name, args) {
+  return new Promise((resolve, reject) => {
+    if (!child || !child.stdin || child.stdin.destroyed) {
+      reject(new Error("CoWork daemon is restarting; please retry in a moment."));
+      return;
+    }
+    const requestId = randomUUID();
+    const timer = setTimeout(() => {
+      pendingToolCalls.delete(requestId);
+      reject(new Error(`CoWork tool ${name} timed out`));
+    }, 20_000);
+    timer.unref();
+    pendingToolCalls.set(requestId, { resolve, reject, timer });
+    const ok = writeToDaemon({ type: "tool_call", requestId, name, arguments: args ?? {} });
+    if (!ok) {
+      clearTimeout(timer);
+      pendingToolCalls.delete(requestId);
+      reject(new Error("Failed to send tool call to CoWork daemon"));
+    }
+  });
+}
+
+async function loadSidecarSdk() {
   try {
-    child.stdin.write(`${JSON.stringify(ack)}\n`);
-  } catch {}
+    return await import("sidecar_sdk");
+  } catch {
+    const appDataDir = (process.env.ANTIGRAVITY_APP_DATA_DIR || "").trim() || join(homedir(), ".gemini", "antigravity");
+    const fallbackPath = join(appDataDir, "lib", "node_modules", "sidecar_sdk", "index.mjs");
+    if (!existsSync(fallbackPath)) {
+      throw new Error(`sidecar_sdk not found at ${fallbackPath}`);
+    }
+    return await import(pathToFileURL(fallbackPath).href);
+  }
+}
+
+function readBoardHtml() {
+  const candidates = [
+    join(import.meta.dirname, "board-sidecar.html"),
+    join(DEFAULT_WSL_ROOT, "agy", "board-sidecar.html"),
+  ];
+  for (const path of candidates) {
+    if (existsSync(path)) return readFileSync(path, "utf8");
+  }
+  return '<!doctype html><html><body><p>board-sidecar.html missing. Re-run npm run build:agy-board && npm run install:agy.</p></body></html>';
+}
+
+async function startWebUiIfConfigured() {
+  if (!process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) return;
+  try {
+    const { SidecarApp } = await loadSidecarSdk();
+    const app = new SidecarApp();
+    app.page("/", () => readBoardHtml());
+    app.api("/api/cowork/tool", async (data) => {
+      const name = String(data?.name ?? "");
+      const args = data?.arguments && typeof data.arguments === "object" ? data.arguments : {};
+      return await callDaemonTool(name, args);
+    }, "POST");
+    await app.run();
+    webApp = app;
+    console.log(`[cowork-resume] sidecar web UI listening on port=${process.env.ANTIGRAVITY_SIDECAR_WEB_PORT}`);
+  } catch (error) {
+    console.error(`[cowork-resume] failed to start sidecar web UI: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+async function syncConversationMetadata() {
+  if (stopped || !LS_ADDRESS || !CSRF_TOKEN || !child) return;
+  try {
+    const entries = {};
+    let pageToken = "";
+    for (let page = 0; page < 3; page++) {
+      const resp = await fetch(`http://${LS_ADDRESS}/product.v1.ConversationService/ListConversations`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Connect-Protocol-Version": "1",
+          "x-antigravity-csrf-token": CSRF_TOKEN,
+        },
+        body: JSON.stringify({
+          pageSize: 100,
+          includeArchived: true,
+          ...(pageToken ? { pageToken } : {}),
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!resp.ok) break;
+      const data = await resp.json();
+      for (const conv of data?.conversations ?? []) {
+        const id = typeof conv?.id === "string" ? conv.id.trim() : "";
+        if (!id) continue;
+        const parentId = typeof conv?.metadata?.parentConversationId === "string" ? conv.metadata.parentConversationId.trim() : "";
+        const rootId = typeof conv?.metadata?.rootConversationId === "string" ? conv.metadata.rootConversationId.trim() : "";
+        if ((parentId && parentId !== id) || (rootId && rootId !== id)) continue;
+        const title = typeof conv?.annotations?.title === "string" ? conv.annotations.title.trim() : "";
+        const summary = typeof conv?.state?.summary === "string" ? conv.state.summary.trim() : "";
+        const runState = typeof conv?.state?.runState === "string" ? conv.state.runState.trim() : "";
+        const updatedAt = typeof conv?.state?.updateTime === "string" ? conv.state.updateTime.trim() : new Date().toISOString();
+        entries[id] = {
+          ...(title ? { title } : {}),
+          ...(summary ? { summary } : {}),
+          ...(runState ? { runState } : {}),
+          archived: conv?.annotations?.archived === true,
+          updatedAt,
+        };
+      }
+      pageToken = typeof data?.nextPageToken === "string" ? data.nextPageToken.trim() : "";
+      if (!pageToken) break;
+    }
+    if (Object.keys(entries).length > 0) {
+      writeToDaemon({ type: "sync_meta", entries });
+    }
+  } catch {
+    /* Best-effort title sync for human board UI. */
+  }
 }
 
 async function handleDispatch(packet) {
@@ -139,6 +272,10 @@ function launchDaemon() {
       });
 
   console.log(`[cowork-resume] started WSL resume daemon pid=${child.pid} agentapi=${agentApi.command}`);
+  void syncConversationMetadata();
+  if (metaSyncTimer) clearInterval(metaSyncTimer);
+  metaSyncTimer = setInterval(() => void syncConversationMetadata(), 15_000);
+  metaSyncTimer.unref();
 
   let stdoutBuf = "";
   child.stdout.setEncoding("utf8");
@@ -153,6 +290,13 @@ function launchDaemon() {
         const packet = JSON.parse(line);
         if (packet?.type === "dispatch") {
           void handleDispatch(packet);
+        } else if (packet?.type === "tool_result" && typeof packet.requestId === "string") {
+          const pending = pendingToolCalls.get(packet.requestId);
+          if (pending) {
+            pendingToolCalls.delete(packet.requestId);
+            clearTimeout(pending.timer);
+            pending.resolve(packet.result);
+          }
         }
       } catch (error) {
         console.error(`[cowork-resume] malformed daemon line: ${line.slice(0, 200)}`);
@@ -166,6 +310,11 @@ function launchDaemon() {
 
   child.on("exit", (code, signal) => {
     child = null;
+    for (const [reqId, pending] of pendingToolCalls.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error(`CoWork daemon exited (code=${code}, signal=${signal})`));
+      pendingToolCalls.delete(reqId);
+    }
     if (stopped) return;
     console.error(`[cowork-resume] daemon exited (code=${code}, signal=${signal}); restarting in 2s`);
     setTimeout(launchDaemon, 2000);
@@ -174,6 +323,14 @@ function launchDaemon() {
 
 function shutdown() {
   stopped = true;
+  if (metaSyncTimer) {
+    clearInterval(metaSyncTimer);
+    metaSyncTimer = null;
+  }
+  if (webApp) {
+    try { void webApp.close(); } catch {}
+    webApp = null;
+  }
   if (child) {
     try { child.stdin?.end(); } catch {}
     try { child.kill("SIGTERM"); } catch {}
@@ -185,3 +342,4 @@ process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
 
 launchDaemon();
+void startWebUiIfConfigured();

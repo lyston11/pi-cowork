@@ -70,6 +70,15 @@ try {
 
 const eventName = payload.hookEventName;
 const conversationId = typeof payload.conversationId === "string" ? payload.conversationId.trim() : "";
+const parentConversationId = typeof payload.parentConversationId === "string" ? payload.parentConversationId.trim() : "";
+const rootConversationId = typeof payload.rootConversationId === "string" ? payload.rootConversationId.trim() : "";
+const isSubagent = Boolean(
+  (parentConversationId && parentConversationId !== conversationId)
+  || (rootConversationId && rootConversationId !== conversationId),
+);
+const effectiveConversationId = isSubagent
+  ? (rootConversationId || parentConversationId || conversationId)
+  : conversationId;
 const rawWorkspace = (typeof payload.cwd === "string" && payload.cwd.trim())
   ? payload.cwd.trim()
   : (Array.isArray(payload.workspacePaths) && typeof payload.workspacePaths[0] === "string" ? payload.workspacePaths[0].trim() : "");
@@ -95,7 +104,7 @@ if (eventName === "PreToolUse") {
   }
 
   const sessionBinding = {
-    conversationId,
+    conversationId: effectiveConversationId,
     cwd: location.wslPath,
   };
 
@@ -120,6 +129,13 @@ if (eventName === "PreToolUse") {
       __agySession: sessionBinding,
     },
   })}\n`);
+  process.exit(0);
+}
+
+// Subagents must never register as independent CoWork sides, inject startup
+// rules, overwrite board context, or hijack Stop-hook continuation.
+if (isSubagent) {
+  process.stdout.write(`${JSON.stringify(fallbackResponse(eventName))}\n`);
   process.exit(0);
 }
 

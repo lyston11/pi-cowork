@@ -32,6 +32,77 @@ function sidecarHeartbeatPath(): string {
   return join(stateBaseDir(), "agy-sidecar-heartbeat.json");
 }
 
+function conversationMetaPath(): string {
+  return join(stateBaseDir(), "agy-conversation-meta.json");
+}
+
+export interface AgyConversationMeta {
+  title?: string;
+  summary?: string;
+  runState?: string;
+  archived?: boolean;
+  lastPrompt?: string;
+  updatedAt: string;
+}
+
+export function loadAgyConversationMeta(): Record<string, AgyConversationMeta> {
+  try {
+    const path = conversationMetaPath();
+    if (!existsSync(path)) return {};
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Record<string, AgyConversationMeta>;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveAgyConversationMeta(entries: Record<string, Partial<AgyConversationMeta>>): void {
+  try {
+    const ids = Object.keys(entries);
+    if (!ids.length) return;
+    const dir = stateBaseDir();
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const path = conversationMetaPath();
+    const map = loadAgyConversationMeta();
+    const now = new Date().toISOString();
+    for (const [id, patch] of Object.entries(entries)) {
+      if (!id || !patch || typeof patch !== "object") continue;
+      const prev = map[id] ?? { updatedAt: now };
+      const title = typeof patch.title === "string" && patch.title.trim() ? patch.title.trim() : prev.title;
+      const summary = typeof patch.summary === "string" && patch.summary.trim() ? patch.summary.trim() : prev.summary;
+      const lastPrompt = typeof patch.lastPrompt === "string" && patch.lastPrompt.trim() ? patch.lastPrompt.trim() : prev.lastPrompt;
+      const runState = typeof patch.runState === "string" && patch.runState.trim() ? patch.runState.trim() : prev.runState;
+      const archived = typeof patch.archived === "boolean" ? patch.archived : prev.archived;
+      const updatedAt = typeof patch.updatedAt === "string" && patch.updatedAt.trim() ? patch.updatedAt.trim() : now;
+      map[id] = {
+        ...(title ? { title } : {}),
+        ...(summary ? { summary } : {}),
+        ...(lastPrompt ? { lastPrompt } : {}),
+        ...(runState ? { runState } : {}),
+        ...(typeof archived === "boolean" ? { archived } : {}),
+        updatedAt,
+      };
+    }
+    const sorted = Object.entries(map).sort((a, b) => (b[1].updatedAt || "").localeCompare(a[1].updatedAt || ""));
+    const trimmed = sorted.length > 500 ? Object.fromEntries(sorted.slice(0, 400)) : map;
+    writeFileSync(path, `${JSON.stringify(trimmed, null, 2)}\n`, { mode: 0o600 });
+  } catch {
+    /* Advisory UI metadata cache; never fail core hook or sidecar work. */
+  }
+}
+
+export function recordAgyConversationHint(conversationId: string, rawPrompt?: string): void {
+  const id = (conversationId ?? "").trim();
+  const prompt = typeof rawPrompt === "string" ? rawPrompt.replace(/\s+/g, " ").trim().slice(0, 80) : "";
+  if (!id || !prompt) return;
+  saveAgyConversationMeta({
+    [id]: {
+      lastPrompt: prompt,
+      updatedAt: new Date().toISOString(),
+    },
+  });
+}
+
 export function touchSidecarHeartbeat(pid = process.pid): void {
   try {
     const dir = stateBaseDir();
@@ -142,35 +213,83 @@ export function loadAgyLastContext(): AgyLastContext | null {
   }
 }
 
-const INJECTION_SCHEMA_VERSION = "v2";
+const INJECTION_SCHEMA_VERSION = "v3";
+const ANCHOR_TURN_INTERVAL = 12;
+const ANCHOR_PENDING_TURN_INTERVAL = 6;
+const ANCHOR_TIME_INTERVAL_MS = 45 * 60_000;
 
-export function hasInjectedSession(conversationId: string, channelId: string): boolean {
+interface InjectedSessionEntry {
+  at: string;
+  lastAnchorAt?: string;
+  turnsSinceAnchor?: number;
+}
+
+function readInjectedSessions(): Record<string, string | InjectedSessionEntry> {
   try {
     const path = injectedSessionsPath();
-    if (!existsSync(path)) return false;
-    const data = JSON.parse(readFileSync(path, "utf8")) as Record<string, string>;
-    return data[`${conversationId}:${channelId}:${INJECTION_SCHEMA_VERSION}`] !== undefined;
+    if (!existsSync(path)) return {};
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Record<string, string | InjectedSessionEntry>;
+    return parsed && typeof parsed === "object" ? parsed : {};
   } catch {
-    return false;
+    return {};
   }
 }
 
-export function markInjectedSession(conversationId: string, channelId: string): void {
+function writeInjectedSessions(data: Record<string, string | InjectedSessionEntry>): void {
   try {
     const dir = stateBaseDir();
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const path = injectedSessionsPath();
-    let data: Record<string, string> = {};
-    try {
-      if (existsSync(path)) data = JSON.parse(readFileSync(path, "utf8")) as Record<string, string>;
-    } catch {}
-    data[`${conversationId}:${channelId}:${INJECTION_SCHEMA_VERSION}`] = new Date().toISOString();
     const entries = Object.entries(data);
-    if (entries.length > 500) {
-      data = Object.fromEntries(entries.slice(-400));
-    }
-    writeFileSync(path, `${JSON.stringify(data)}\n`, { mode: 0o600 });
+    const trimmed = entries.length > 500 ? Object.fromEntries(entries.slice(-400)) : data;
+    writeFileSync(injectedSessionsPath(), `${JSON.stringify(trimmed)}\n`, { mode: 0o600 });
   } catch {}
+}
+
+export function hasInjectedSession(conversationId: string, channelId: string): boolean {
+  const data = readInjectedSessions();
+  return data[`${conversationId}:${channelId}:${INJECTION_SCHEMA_VERSION}`] !== undefined;
+}
+
+export function markInjectedSession(conversationId: string, channelId: string): void {
+  const data = readInjectedSessions();
+  const now = new Date().toISOString();
+  data[`${conversationId}:${channelId}:${INJECTION_SCHEMA_VERSION}`] = {
+    at: now,
+    lastAnchorAt: now,
+    turnsSinceAnchor: 0,
+  };
+  writeInjectedSessions(data);
+}
+
+export function checkPreInvocationInjection(
+  conversationId: string,
+  channelId: string,
+  options?: { hasPendingWork?: boolean; now?: number },
+): "full" | "anchor" | "skip" {
+  const key = `${conversationId}:${channelId}:${INJECTION_SCHEMA_VERSION}`;
+  const data = readInjectedSessions();
+  const raw = data[key];
+  const nowMs = options?.now ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  if (!raw) {
+    data[key] = { at: nowIso, lastAnchorAt: nowIso, turnsSinceAnchor: 0 };
+    writeInjectedSessions(data);
+    return "full";
+  }
+  const entry: InjectedSessionEntry = typeof raw === "string"
+    ? { at: raw, lastAnchorAt: raw, turnsSinceAnchor: 0 }
+    : raw;
+  const turns = Number(entry.turnsSinceAnchor ?? 0) + 1;
+  const lastMs = Date.parse(entry.lastAnchorAt || entry.at) || 0;
+  const threshold = options?.hasPendingWork ? ANCHOR_PENDING_TURN_INTERVAL : ANCHOR_TURN_INTERVAL;
+  if (turns >= threshold || (lastMs > 0 && nowMs - lastMs >= ANCHOR_TIME_INTERVAL_MS)) {
+    data[key] = { at: entry.at, lastAnchorAt: nowIso, turnsSinceAnchor: 0 };
+    writeInjectedSessions(data);
+    return "anchor";
+  }
+  data[key] = { at: entry.at, lastAnchorAt: entry.lastAnchorAt || entry.at, turnsSinceAnchor: turns };
+  writeInjectedSessions(data);
+  return "skip";
 }
 
 export interface KnownChannelEntry {

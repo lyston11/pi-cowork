@@ -1,10 +1,20 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { HandoffStore } from "../store.ts";
 import { formatResumeMessage } from "../resume.ts";
-import { isCoworkEnabled } from "../tools.ts";
-import { listActiveAgySides, listKnownChannels, touchSidecarHeartbeat, trackActiveAgySide, untrackActiveAgySide, type TrackedAgySide } from "./board-state.ts";
+import { inferSideClientKind, isCoworkEnabled } from "../tools.ts";
+import { CoworkMcpServer } from "./mcp-server.ts";
+import {
+  listActiveAgySides,
+  listKnownChannels,
+  saveAgyConversationMeta,
+  touchSidecarHeartbeat,
+  trackActiveAgySide,
+  untrackActiveAgySide,
+  type AgyConversationMeta,
+  type TrackedAgySide,
+} from "./board-state.ts";
 
 export interface DispatchPacket {
   type: "dispatch";
@@ -30,6 +40,7 @@ interface PendingDelivery {
   requestId: string;
   side: TrackedAgySide;
   throughSeq: number;
+  userAlerts: Array<{ taskId: number; blockSeq: number }>;
   sentAt: number;
 }
 
@@ -37,6 +48,7 @@ export class ResumeDaemon {
   private readonly consumer = `agy-sidecar-${randomUUID()}`;
   private readonly stores = new Map<string, HandoffStore>();
   private readonly inflight = new Map<string, PendingDelivery>();
+  private readonly recentAcked = new Map<string, { throughSeq: number; at: number }>();
   private readonly emit: (packet: DispatchPacket) => void;
   private timer?: ReturnType<typeof setInterval>;
   private stopped = false;
@@ -91,12 +103,26 @@ export class ResumeDaemon {
       return;
     }
 
-    if (ack.ok && pending.throughSeq > 0) {
-      try {
-        store.acknowledgeResume(pending.side.sideId, this.consumer, pending.throughSeq);
-      } catch {
-        /* Lease may have lapsed if delivery took >15s; next tick will re-acquire safely. */
+    try {
+      if (ack.ok) {
+        if (pending.throughSeq > 0) {
+          // Ensure lease is still held even if send-message took >15s.
+          store.acquireResume(pending.side.sideId, pending.side.conversationId, this.consumer);
+          store.acknowledgeResume(pending.side.sideId, this.consumer, pending.throughSeq);
+          this.recentAcked.set(pending.side.sideId, { throughSeq: pending.throughSeq, at: Date.now() });
+        }
+        // Only claim user-request notifications AFTER delivery succeeded so busy/error
+        // ticks never permanently drop user alerts.
+        for (const alert of pending.userAlerts) {
+          try { store.claimUserRequestNotification(pending.side.sideId, alert.taskId, alert.blockSeq); } catch {}
+        }
       }
+    } catch {
+      /* Lease may have moved; cursor remains durable for the next poll. */
+    } finally {
+      // Release the lease immediately after dispatch completes so Stop hook
+      // reconcileResume/checkpoint checks are never starved by idle polling.
+      try { store.releaseResume(pending.side.sideId, this.consumer); } catch {}
     }
   }
 
@@ -114,8 +140,7 @@ export class ResumeDaemon {
         const current = store.sidePage({ scope: "current", limit: 100 }).sides;
         for (const s of current) {
           if (tracked.has(s.id)) continue;
-          const expectedAgyId = `pi_${createHash("sha256").update(`agy:${s.sessionId}`).digest("hex").slice(0, 24)}`;
-          if (s.id !== expectedAgyId) continue;
+          if (inferSideClientKind(s) !== "antigravity") continue;
           const cwd = s.worktree && existsSync(s.worktree) ? s.worktree : (ch.repoPath ?? "");
           if (!cwd || !isCoworkEnabled(cwd)) continue;
           trackActiveAgySide({
@@ -140,7 +165,17 @@ export class ResumeDaemon {
     }
     this.discoverPreexistingAgySides(now);
     for (const [reqId, item] of this.inflight.entries()) {
-      if (now - item.sentAt > 30_000) this.inflight.delete(reqId);
+      const store = this.getStore(item.side.channelRootDir);
+      if (now - item.sentAt > 30_000) {
+        this.inflight.delete(reqId);
+        try { store?.releaseResume(item.side.sideId, this.consumer); } catch {}
+      } else {
+        // Renew lease while a dispatch is actively in flight (send-message may take up to 20s).
+        try { store?.acquireResume(item.side.sideId, item.side.conversationId, this.consumer, now); } catch {}
+      }
+    }
+    for (const [sideId, rec] of this.recentAcked.entries()) {
+      if (now - rec.at > 60_000) this.recentAcked.delete(sideId);
     }
 
     const sides = listActiveAgySides();
@@ -148,9 +183,11 @@ export class ResumeDaemon {
       if (this.stopped) return;
       if ([...this.inflight.values()].some((item) => item.side.sideId === side.sideId)) continue;
 
+      let store: HandoffStore | null = null;
+      let acquired = false;
       try {
         if (!existsSync(side.cwd) || !isCoworkEnabled(side.cwd)) continue;
-        const store = this.getStore(side.channelRootDir);
+        store = this.getStore(side.channelRootDir);
         if (!store) continue;
 
         if (store.isSideArchived(side.sideId)) {
@@ -175,17 +212,18 @@ export class ResumeDaemon {
           try { store.register({ ...bound, pid: process.pid }); } catch {}
         }
 
+        // Auto-recover transient model error cooldowns once retry_after elapses.
+        store.maybeRecoverTransientPause(side.sideId, now);
         if (!store.resumeStatus(side.sideId).enabled) continue;
 
-        if (!store.acquireResume(side.sideId, side.conversationId, this.consumer)) continue;
+        if (!store.acquireResume(side.sideId, side.conversationId, this.consumer, now)) continue;
+        acquired = true;
 
-        const alerts: string[] = [];
-        for (const pending of store.pendingUserRequestNotifications(side.sideId)) {
-          const task = store.claimUserRequestNotification(side.sideId, pending.taskId, pending.blockSeq);
-          if (task?.block?.userRequest) {
-            alerts.push(`CoWork 需要你配合 · #${task.id} ${task.subject}：${task.block.userRequest.replace(/\s+/g, " ").slice(0, 360)}`);
-          }
-        }
+        // Peek user-request notifications without consuming them until ack.ok!
+        const peekedAlerts = store.peekUserRequestNotifications(side.sideId);
+        const alerts = peekedAlerts.map(
+          (item) => `CoWork 需要你配合 · #${item.taskId} ${item.subject}：${item.userRequest.replace(/\s+/g, " ").slice(0, 360)}`,
+        );
 
         store.discoverBackgroundResults(side.sideId, this.consumer);
         let batch = store.pendingResume(side.sideId, this.consumer);
@@ -195,14 +233,34 @@ export class ResumeDaemon {
         }
 
         const hasEvents = !!batch && batch.events.length > 0;
-        if (!hasEvents && !alerts.length) continue;
+        if (!hasEvents && !alerts.length) {
+          // Release lease immediately when idle so Stop hook reconcileResume is never starved.
+          store.releaseResume(side.sideId, this.consumer);
+          acquired = false;
+          continue;
+        }
 
-        const body = hasEvents ? formatResumeMessage(batch!.events) : "";
-        const message = [alerts.join("\n"), body].filter(Boolean).join("\n\n");
-        const requestId = randomUUID();
         const throughSeq = hasEvents ? batch!.throughSeq : 0;
+        const recent = this.recentAcked.get(side.sideId);
+        if (hasEvents && !alerts.length && recent && throughSeq <= recent.throughSeq) {
+          store.acknowledgeResume(side.sideId, this.consumer, throughSeq);
+          store.releaseResume(side.sideId, this.consumer);
+          acquired = false;
+          continue;
+        }
 
-        this.inflight.set(requestId, { requestId, side, throughSeq, sentAt: now });
+        const requestId = randomUUID();
+        const body = hasEvents ? formatResumeMessage(batch!.events, store, side.sideId) : "";
+        const dedupTag = throughSeq > 0 ? `[cowork-resume seq=${throughSeq} req=${requestId.slice(0, 8)}]` : "";
+        const message = [dedupTag, alerts.join("\n"), body].filter(Boolean).join("\n\n");
+
+        this.inflight.set(requestId, {
+          requestId,
+          side,
+          throughSeq,
+          userAlerts: peekedAlerts.map(({ taskId, blockSeq }) => ({ taskId, blockSeq })),
+          sentAt: now,
+        });
         this.emit({
           type: "dispatch",
           requestId,
@@ -214,6 +272,9 @@ export class ResumeDaemon {
           message,
         });
       } catch {
+        if (acquired && store) {
+          try { store.releaseResume(side.sideId, this.consumer); } catch {}
+        }
         /* Isolate per-side failures so one broken repo never blocks other sides. */
       }
     }
@@ -222,9 +283,24 @@ export class ResumeDaemon {
 
 if (import.meta.main) {
   const intervalArg = Number(process.env.PI_COWORK_RESUME_POLL_MS || "1000");
+  const writeStdout = (payload: unknown) => {
+    process.stdout.write(`${JSON.stringify(payload)}\n`);
+  };
   const daemon = new ResumeDaemon((packet) => {
-    process.stdout.write(`${JSON.stringify(packet)}\n`);
+    writeStdout(packet);
   });
+
+  const ALLOWED_UI_TOOLS = new Set([
+    "cowork_app_snapshot",
+    "cowork_app_branches",
+    "cowork_app_action",
+    "cowork_app_poll_resume",
+  ]);
+  let boardServer: CoworkMcpServer | null = null;
+  const getBoardServer = (): CoworkMcpServer => {
+    if (!boardServer) boardServer = new CoworkMcpServer();
+    return boardServer;
+  };
 
   let buffer = "";
   process.stdin.setEncoding("utf8");
@@ -238,12 +314,41 @@ if (import.meta.main) {
       try {
         const msg = JSON.parse(line);
         if (msg?.type === "ack") daemon.handleAck(msg as AckPacket);
+        else if (msg?.type === "sync_meta" && msg.entries && typeof msg.entries === "object") {
+          saveAgyConversationMeta(msg.entries as Record<string, Partial<AgyConversationMeta>>);
+        } else if (msg?.type === "tool_call" && typeof msg.requestId === "string") {
+          const requestId = msg.requestId;
+          const toolName = String(msg.name ?? "");
+          const toolArgs = msg.arguments && typeof msg.arguments === "object"
+            ? msg.arguments as Record<string, unknown>
+            : {};
+          if (!ALLOWED_UI_TOOLS.has(toolName)) {
+            writeStdout({
+              type: "tool_result",
+              requestId,
+              result: { isError: true, content: [{ type: "text", text: `Unsupported UI tool: ${toolName}` }] },
+            });
+          } else {
+            void getBoardServer()
+              .callTool(toolName, toolArgs)
+              .then((result) => writeStdout({ type: "tool_result", requestId, result }))
+              .catch((err) => writeStdout({
+                type: "tool_result",
+                requestId,
+                result: { isError: true, content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }] },
+              }));
+          }
+        }
       } catch {}
     }
   });
 
   const shutdown = () => {
     daemon.stop();
+    if (boardServer) {
+      void boardServer.shutdown().finally(() => process.exit(0));
+      return;
+    }
     process.exit(0);
   };
   process.stdin.on("end", shutdown);

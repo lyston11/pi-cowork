@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { HandoffStore } from "./store.ts";
-import type { IntegrationCheck, IntegrationJob, TaskIntegration } from "./types.ts";
+import type { DirectRelease, IntegrationCheck, IntegrationJob, TaskIntegration } from "./types.ts";
 
 export function initializeIntegration(db: DatabaseSync): void {
   const columns = db.prepare("PRAGMA table_info(handoff_tasks)").all();
@@ -40,7 +40,16 @@ export function initializeIntegration(db: DatabaseSync): void {
         SELECT NEW.actor,NEW.task_id,'integration','integration:'||NEW.seq FROM handoff_tasks WHERE id=NEW.task_id; END;
   `);
   const jobColumns = db.prepare('PRAGMA table_info(handoff_integrations)').all();
-  for (const name of ['target_key','delivery_id','policy_revision','approved_json','source_job_id']) if (!jobColumns.some(c => c.name === name)) db.exec(`ALTER TABLE handoff_integrations ADD COLUMN ${name} TEXT`);
+  for (const name of ['target_key','delivery_id','policy_revision','approved_json','source_job_id','direct_release_json']) if (!jobColumns.some(c => c.name === name)) db.exec(`ALTER TABLE handoff_integrations ADD COLUMN ${name} TEXT`);
+}
+
+export function executionChecks(policy: IntegrationCheck[], release?: DirectRelease): IntegrationCheck[] {
+  if (release === undefined) return policy;
+  if (typeof release?.userRequest !== 'string' || !release.userRequest.trim() || release.userRequest.length > 1000) throw new Error('Quote the user instruction for this direct release');
+  const indexes = release.skipTests;
+  if (!Array.isArray(indexes) || !indexes.length || new Set(indexes).size !== indexes.length || indexes.some(i => !Number.isInteger(i) || i < 1 || i > policy.length)) throw new Error('Identify test positions in the current project policy');
+  if (indexes.some(i => policy[i - 1].testOnly !== true)) throw new Error('Only approved testOnly commands may be skipped for a direct release');
+  return policy.filter((_, i) => !indexes.includes(i + 1));
 }
 
 function startKey(pid: number): string {
@@ -77,13 +86,14 @@ export class IntegrationQueue {
       ...(row.target_key ? { targetKey: String(row.target_key) } : {}),
       ...(row.delivery_id ? { deliveryId: String(row.delivery_id) } : {}),
       ...(row.policy_revision ? { policyRevision: String(row.policy_revision) } : {}),
+      ...(row.direct_release_json ? { directRelease: JSON.parse(String(row.direct_release_json)) } : {}),
       ...(row.approved_json ? { approvedCommits: JSON.parse(String(row.approved_json)) } : {}),
       note: String(row.note), ...(row.main_commit ? { mainCommit: String(row.main_commit) } : {}) };
   }
   private event(job: IntegrationJob): void {
     const { jobId, state, commit, mainCommit, note, deliveryId, reviewMode, sourceJobId } = job;
     this.db.prepare("INSERT INTO handoff_task_events(task_id,actor,kind,data_json,at) VALUES(?,?,'integration',?,?)")
-      .run(job.taskId, job.creator, JSON.stringify({ jobId, state, commit, mainCommit, note, deliveryId, reviewMode, ...(sourceJobId ? { sourceJobId } : {}), ...(state === "pushed" ? { checks: job.checks } : {}) }), new Date().toISOString());
+      .run(job.taskId, job.creator, JSON.stringify({ jobId, state, commit, mainCommit, note, deliveryId, reviewMode, ...(job.directRelease ? { directRelease: job.directRelease, policyRevision: job.policyRevision } : {}), ...(sourceJobId ? { sourceJobId } : {}), ...(state === "pushed" ? { checks: job.checks } : {}) }), new Date().toISOString());
   }
   read(id: string): IntegrationJob {
     const row = this.db.prepare("SELECT * FROM handoff_integrations WHERE id=?").get(id);
@@ -91,7 +101,7 @@ export class IntegrationQueue {
     return this.job(row);
   }
   enqueue(input: { taskId: number; actor: string; commit: string; repo: string; remoteFingerprint: string;
-    reviewedBase: string; checks: IntegrationCheck[]; note: string; retry?: boolean; targetKey?: string; deliveryId?: string; approvedCommits?: string[]; policyRevision?: string }): IntegrationJob {
+    reviewedBase: string; checks: IntegrationCheck[]; directRelease?: DirectRelease; note: string; retry?: boolean; targetKey?: string; deliveryId?: string; approvedCommits?: string[]; policyRevision?: string }): IntegrationJob {
     if (!/^[a-f0-9]{40}([a-f0-9]{24})?$/.test(input.commit) || !/^[a-f0-9]{40}([a-f0-9]{24})?$/.test(input.reviewedBase)) throw new Error("Full commit hashes required");
     if (!input.note.trim() || input.note.length > 4000) throw new Error("Record the actual review result (1-4000 characters)");
     if (!Array.isArray(input.checks) || !input.checks.length || input.checks.length > 10) throw new Error("Provide 1-10 integration check commands");
@@ -111,22 +121,24 @@ export class IntegrationQueue {
       const policy = input.targetKey ? this.db.prepare('SELECT * FROM handoff_integration_targets WHERE target_key=?').get(input.targetKey) : null;
       if (policy && (input.policyRevision !== policy.revision || JSON.stringify(input.checks) !== policy.checks_json)) throw new Error('Integration must use current project checks without weakening them');
       if (input.deliveryId && !policy) throw new Error('Configure and review project integration policy first');
+      if (input.directRelease && (!policy || !input.deliveryId)) throw new Error('Direct release requires a frozen delivery and current approved project policy');
+      const checks = executionChecks(input.checks, input.directRelease);
       const previous = this.db.prepare("SELECT * FROM handoff_integrations WHERE task_id=? AND commit_hash=?").get(task.id, input.commit);
       if (previous && (previous.state === "queued" || previous.state === "running" || previous.state === "pushed" && !input.retry)) return this.job(previous);
       if (previous && !input.retry) throw new Error("Integration is blocked; read the reason, resolve it, and explicitly retry");
       const id = previous ? String(previous.id) : randomUUID();
       this.db.prepare(`INSERT INTO handoff_integrations(id,task_id,creator,commit_hash,repo,remote_fingerprint,reviewed_base,checks_json,state,note)
         VALUES(?,?,?,?,?,?,?,?,'queued',?) ON CONFLICT(task_id,commit_hash) DO UPDATE SET
-        repo=excluded.repo,remote_fingerprint=excluded.remote_fingerprint,reviewed_base=excluded.reviewed_base,
+        creator=excluded.creator,repo=excluded.repo,remote_fingerprint=excluded.remote_fingerprint,reviewed_base=excluded.reviewed_base,
         checks_json=excluded.checks_json,state='queued',note=excluded.note,main_commit=NULL,attempts=0,owner=NULL`)
-        .run(id, task.id, input.actor, input.commit, input.repo, input.remoteFingerprint, input.reviewedBase, JSON.stringify(input.checks), input.note);
-      this.db.prepare('UPDATE handoff_integrations SET target_key=?,delivery_id=?,policy_revision=?,approved_json=? WHERE id=?')
-        .run(input.targetKey ?? null, input.deliveryId ?? null, input.policyRevision ?? null, input.approvedCommits ? JSON.stringify(input.approvedCommits) : null, id);
+        .run(id, task.id, input.actor, input.commit, input.repo, input.remoteFingerprint, input.reviewedBase, JSON.stringify(checks), input.note);
+      this.db.prepare('UPDATE handoff_integrations SET target_key=?,delivery_id=?,policy_revision=?,approved_json=?,direct_release_json=? WHERE id=?')
+        .run(input.targetKey ?? null, input.deliveryId ?? null, input.policyRevision ?? null, input.approvedCommits ? JSON.stringify(input.approvedCommits) : null, input.directRelease ? JSON.stringify(input.directRelease) : null, id);
       const job = this.read(id); this.event(job); return job;
     });
   }
   pushedForTarget(targetKey: string, repo: string, fingerprint: string): IntegrationJob[] {
-    return this.db.prepare(`SELECT * FROM handoff_integrations WHERE state='pushed' AND main_commit IS NOT NULL
+    return this.db.prepare(`SELECT * FROM handoff_integrations WHERE state='pushed' AND main_commit IS NOT NULL AND direct_release_json IS NULL
       AND (target_key=? OR (target_key IS NULL AND repo=? AND remote_fingerprint=?)) ORDER BY rowid DESC`)
       .all(targetKey, repo, fingerprint).map(row => this.job(row));
   }
@@ -137,6 +149,7 @@ export class IntegrationQueue {
       if (task.state !== 'completed' || task.commit !== commit) throw new Error('Receipt must match the exact completed commit');
       if (task.integration) throw new Error('Resolve the existing integration before linking another receipt');
       const current = this.read(source.jobId);
+      if (current.directRelease) throw new Error('A direct-release test waiver applies only to its original delivery');
       if (current.state !== 'pushed' || current.commit !== source.commit || current.mainCommit !== source.mainCommit) throw new Error('Source integration changed; verify it again');
       const delivery = task.deliveryId ? this.db.prepare('SELECT * FROM handoff_deliveries WHERE id=?').get(task.deliveryId) : null;
       if (task.deliveryId && (!delivery || delivery.tip !== commit)) throw new Error('Delivery snapshot must match the completed commit');

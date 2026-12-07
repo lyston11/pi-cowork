@@ -102,7 +102,7 @@ export async function waitForCoworkResume(options: WaitResumeOptions, signal?: A
           if (batch.events.length === 0) {
             store.acknowledgeResume(side.id, consumer, batch.throughSeq);
           } else {
-            const message = formatResumeMessage(batch.events);
+            const message = formatResumeMessage(batch.events, store, side.id);
             store.acknowledgeResume(side.id, consumer, batch.throughSeq);
             release();
             return {

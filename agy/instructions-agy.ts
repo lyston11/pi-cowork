@@ -1,17 +1,26 @@
-import { COWORK_RUNTIME_RULES } from "../instructions.ts";
+import { buildCoworkRuntimeRules, COWORK_HOST_ADAPTERS } from "../instructions.ts";
 import type { Side } from "../types.ts";
 import type { ChannelInfo } from "../channel.ts";
 
-export const COWORK_AGY_SUPPLEMENT = `
-## Antigravity 宿主适配补充约定
+export const COWORK_AGY_SUPPLEMENT = COWORK_HOST_ADAPTERS.antigravity;
 
-- **工具调用与身份绑定：** 当前会话已通过 \`pi-cowork\` MCP Server 接入与其他 Pi 相同的 SQLite 项目频道。本会话的侧身份由宿主 \`PreToolUse\` 钩子通过隐藏字段 \`__agySession\` 强制注入，调用 \`cowork_*\` 工具时省略 \`__agySession\`，不得伪造他侧身份。需要初始化或更新仓库 \`AGENTS.md\` 协作标记块时调用 \`cowork_init_rules\`；需要向用户打开可视化任务/侧/分支看板时调用 \`cowork_board\`（自动在右侧辅助面板渲染）。
-- **用户配合通知：** 当 \`cowork_block\` 返回 \`agyUserAttention\`（仅限真实本人操作或缺失输入，严禁用于索取实施/合并审批）时，必须在面向用户的回复顶部醒目列出任务编号、具体操作步骤与回报条件。
-- **事件驱动异步续跑（不占用当前会话）：** 当本轮授权内所有可执行任务、待核查交付与前置动作均已处理完毕，需要等待其他侧 Pi 交付、前置动作结果、\`cowork_wait_result\` 后台文件或 \`cowork_integrate\` 异步集成完成时，**直接结束当前回合回到空闲态即可——严禁通过 \`run_command\` 挂载 \`wait-resume.ts\`、\`sleep\` 或循环轮询占用会话进程**。独立后台 Sidecar（\`pi-cowork/cowork_resume\`）会持续监听 SQLite 事件，并在本会话空闲时通过官方 \`agentapi send-message\` 自动唤醒续跑；如果用户尚未在 Automations 面板启用该 Sidecar，可提示用户开启一次即可永久生效。`;
+export const COWORK_AGY_RUNTIME_RULES = buildCoworkRuntimeRules("antigravity");
 
-export const COWORK_AGY_RUNTIME_RULES = `${COWORK_RUNTIME_RULES}\n${COWORK_AGY_SUPPLEMENT}`;
-
-export function buildAgySessionStartupMessage(side: Side, channel: ChannelInfo, pendingNotice?: string): string {
+export function buildAgySessionStartupMessage(
+  side: Side,
+  channel: ChannelInfo,
+  pendingNotice?: string,
+  options?: { hasAgentsRules?: boolean },
+): string {
   const header = `[Pi CoWork · Antigravity 侧已就绪] sideId=${side.id} | name=${side.name} | channel=${channel.id} | worktree=${side.worktree}`;
-  return [header, pendingNotice, COWORK_AGY_RUNTIME_RULES].filter(Boolean).join("\n\n");
+  const rules = buildCoworkRuntimeRules("antigravity", { hasAgentsRules: options?.hasAgentsRules });
+  return [header, pendingNotice, rules].filter(Boolean).join("\n\n");
+}
+
+export function buildAgyAnchorMessage(
+  side: Side,
+  channel: ChannelInfo,
+  counts: { activeTasks: number; actions: number; pendingEvents: number },
+): string {
+  return `[Pi CoWork · 规则锚点] sideId=${side.id} | name=${side.name} | channel=${channel.id} | 未关闭任务 ${counts.activeTasks}、前置动作 ${counts.actions}、未消费事件 ${counts.pendingEvents}。开工与结束前查 cowork_list(activeOnly=true)；等待对侧时直接结束回合由后台 Sidecar 唤醒，勿轮询。`;
 }

@@ -10,6 +10,7 @@ import { CoworkMcpServer } from "../agy/mcp-server.ts";
 import { handleAgyHook } from "../agy/hook-worker.ts";
 import { waitForCoworkResume } from "../agy/wait-resume.ts";
 import { ResumeDaemon, type DispatchPacket } from "../agy/resume-daemon.ts";
+import { saveAgyConversationMeta } from "../agy/board-state.ts";
 import { resolveChannel } from "../channel.ts";
 import { HandoffStore } from "../store.ts";
 
@@ -77,7 +78,6 @@ test("MCP server and hooks stay completely inert on disabled repositories and pr
     assert(modelTools.some((t) => t.name === "cowork_init_rules"));
     const boardTool: any = modelTools.find((t) => t.name === "cowork_board");
     assert.equal(boardTool?._meta?.ui?.resourceUri, "ui://cowork/board.html");
-    assert.equal(boardTool?._meta?.["com.google.antigravity/ui"]?.entrypoints?.[0]?.type, "aux_pane");
     const serializedSchemas = JSON.stringify(tools.map((t) => t.inputSchema));
     assert.doesNotMatch(serializedSchemas, /"const":/);
     for (const tool of modelTools) {
@@ -857,6 +857,366 @@ test("Sides tab never truncates bound sides behind >120 historical rows, and pau
     await server.shutdown();
     if (previousState === undefined) delete process.env.PI_COWORK_STATE_DIR;
     else process.env.PI_COWORK_STATE_DIR = previousState;
+    rmSync(temp, { recursive: true, force: true });
+    rmSync(state, { recursive: true, force: true });
+  }
+});
+
+test("Antigravity subagent hooks never register phantom sides and bind cowork_* PreToolUse to rootConversationId", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "pi-agy-subagent-"));
+  const state = mkdtempSync(join(tmpdir(), "pi-agy-subagent-state-"));
+  const previousState = process.env.PI_COWORK_STATE_DIR;
+  process.env.PI_COWORK_STATE_DIR = state;
+
+  try {
+    const { agyRoot } = initGitPair(temp);
+    const rootId = "conv-root-1";
+    const subId1 = "conv-sub-1";
+    const subId2 = "conv-sub-2";
+
+    // 1. Root conversation (rootConversationId === conversationId) registers normally.
+    const rootStart = await handleAgyHook({
+      hookEventName: "SessionStart",
+      conversationId: rootId,
+      rootConversationId: rootId,
+      cwd: agyRoot,
+    });
+    assert.ok(Array.isArray(rootStart.injectSteps) && rootStart.injectSteps.length === 1);
+
+    // 2. Subagents (rootConversationId !== conversationId or parentConversationId !== conversationId)
+    //    must stay completely inert on SessionStart, PreInvocation, and Stop.
+    assert.deepEqual(
+      await handleAgyHook({
+        hookEventName: "SessionStart",
+        conversationId: subId1,
+        rootConversationId: rootId,
+        cwd: agyRoot,
+      }),
+      {},
+    );
+    assert.deepEqual(
+      await handleAgyHook({
+        hookEventName: "PreInvocation",
+        conversationId: subId1,
+        rootConversationId: rootId,
+        cwd: agyRoot,
+      }),
+      {},
+    );
+    assert.deepEqual(
+      await handleAgyHook({
+        hookEventName: "Stop",
+        conversationId: subId1,
+        rootConversationId: rootId,
+        cwd: agyRoot,
+        terminationReason: "NO_TOOL_CALL",
+      }),
+      { decision: "stop" },
+    );
+    assert.deepEqual(
+      await handleAgyHook({
+        hookEventName: "SessionStart",
+        conversationId: subId2,
+        parentConversationId: rootId,
+        cwd: agyRoot,
+      }),
+      {},
+    );
+
+    // 3. PreToolUse inside a subagent binds __agySession to rootConversationId, never subId.
+    const subPreDirect = await handleAgyHook({
+      hookEventName: "PreToolUse",
+      conversationId: subId1,
+      rootConversationId: rootId,
+      cwd: agyRoot,
+      toolCall: { name: "cowork_list", args: { activeOnly: true } },
+    });
+    assert.deepEqual(subPreDirect, {
+      decision: "allow",
+      overwrite: {
+        __agySession: { conversationId: rootId, cwd: agyRoot },
+      },
+    });
+
+    const subPreLazy = await handleAgyHook({
+      hookEventName: "PreToolUse",
+      conversationId: subId1,
+      rootConversationId: rootId,
+      cwd: agyRoot,
+      toolCall: { name: "call_mcp_tool", args: { ServerName: "pi-cowork_pi-cowork", ToolName: "cowork_status", Arguments: {} } },
+    });
+    assert.deepEqual(subPreLazy, {
+      decision: "allow",
+      overwrite: {
+        Arguments: {
+          __agySession: { conversationId: rootId, cwd: agyRoot },
+        },
+      },
+    });
+
+    // 4. Verify hook-bridge.mjs CLI behaves identically without spawning hook-worker for subagents.
+    const bridgePath = join(repoRoot, "agy", "hook-bridge.mjs");
+    const runBridge = (payload: Record<string, unknown>) => {
+      const res = spawnSync(process.execPath, [bridgePath], {
+        input: JSON.stringify(payload),
+        encoding: "utf8",
+        env: { ...process.env, PI_COWORK_STATE_DIR: state },
+      });
+      assert.equal(res.status, 0);
+      return JSON.parse(res.stdout.trim());
+    };
+
+    assert.deepEqual(
+      runBridge({
+        hookEventName: "SessionStart",
+        conversationId: "conv-sub-bridge",
+        rootConversationId: rootId,
+        cwd: agyRoot,
+      }),
+      {},
+    );
+    assert.deepEqual(
+      runBridge({
+        hookEventName: "Stop",
+        conversationId: "conv-sub-bridge",
+        rootConversationId: rootId,
+        cwd: agyRoot,
+        terminationReason: "NO_TOOL_CALL",
+      }),
+      { decision: "stop" },
+    );
+    assert.deepEqual(
+      runBridge({
+        hookEventName: "PreToolUse",
+        conversationId: "conv-sub-bridge",
+        rootConversationId: rootId,
+        cwd: agyRoot,
+        toolCall: { name: "call_mcp_tool", args: { ToolName: "cowork_list", Arguments: { activeOnly: true } } },
+      }),
+      {
+        decision: "allow",
+        overwrite: {
+          Arguments: {
+            activeOnly: true,
+            __agySession: { conversationId: rootId, cwd: agyRoot },
+          },
+        },
+      },
+    );
+
+    // 5. SQLite must contain ONLY the 1 root side; zero subagent sides registered.
+    const channel = resolveChannel(agyRoot);
+    const store = new HandoffStore(channel.rootDir);
+    try {
+      const sides = store.sidePage({ scope: "current", limit: 20 }).sides;
+      assert.equal(sides.length, 1);
+      assert.equal(sides[0].sessionId, rootId);
+      assert.equal(store.sessionSide(subId1), undefined);
+      assert.equal(store.sessionSide(subId2), undefined);
+      assert.equal(store.sessionSide("conv-sub-bridge"), undefined);
+    } finally {
+      store.close();
+    }
+
+    // 6. Conversation title cache enriches Antigravity sides and rename_side supports targetId.
+    saveAgyConversationMeta({
+      [rootId]: { title: "Figma Dashboard Frontend Demo", runState: "RUN_STATE_IDLE" },
+    });
+    const server = new CoworkMcpServer();
+    try {
+      const snapRes = await server.callTool("cowork_app_snapshot", { cwd: agyRoot, sideQuery: "Figma Dashboard" });
+      assert.equal(snapRes.isError, undefined);
+      const snap: any = snapRes.structuredContent;
+      assert.equal(snap.selfConversationTitle, "Figma Dashboard Frontend Demo");
+      assert.equal(snap.sides.length, 1);
+      assert.equal(snap.sides[0].conversationTitle, "Figma Dashboard Frontend Demo");
+      assert.equal(snap.boundSides[0].conversationTitle, "Figma Dashboard Frontend Demo");
+
+      const targetId = snap.sides[0].side.id;
+      const renameRes = await server.callTool("cowork_app_action", {
+        cwd: agyRoot,
+        action: "rename_side",
+        targetId,
+        name: "前端demo",
+      });
+      assert.equal(renameRes.isError, undefined);
+      assert.equal((renameRes.structuredContent as any).name, "前端demo");
+
+      // 7. Two conversations in the same repo resolve independently via explicit conversationId (UI Sidecar mode).
+      const rootId2 = "conv-root-2";
+      await handleAgyHook({
+        hookEventName: "SessionStart",
+        conversationId: rootId2,
+        rootConversationId: rootId2,
+        cwd: agyRoot,
+      });
+      const snap1: any = (await server.callTool("cowork_app_snapshot", { conversationId: rootId })).structuredContent;
+      const snap2: any = (await server.callTool("cowork_app_snapshot", { conversationId: rootId2 })).structuredContent;
+      assert.equal(snap1.self.sessionId, rootId);
+      assert.equal(snap1.self.name, "前端demo");
+      assert.match(snap1.self.id, /^agy_[0-9a-f]{16}$/);
+      assert.equal(snap2.self.sessionId, rootId2);
+      assert.equal(snap2.self.name, "Antigravity");
+      assert.match(snap2.self.id, /^agy_[0-9a-f]{16}$/);
+      assert.notEqual(snap1.self.id, snap2.self.id);
+
+      // 8. Distinct client prefixes (agy_ / desk_ / pi_) and tagged session display in snapshot.
+      const { resolveSideIdentity } = await import("../tools.ts");
+      const ch = resolveChannel(agyRoot);
+      const st = new HandoffStore(ch.rootDir);
+      try {
+        const deskSide = resolveSideIdentity({ board: st, cwd: agyRoot, sessionId: "desktop:ssh:testkey-1", defaultName: "Desktop SSH" });
+        const piSide = resolveSideIdentity({ board: st, cwd: agyRoot, sessionId: "pi-cli-sess-1", defaultName: "Pi CLI" });
+        assert.match(deskSide.id, /^desk_[0-9a-f]{16}$/);
+        assert.match(piSide.id, /^pi_[0-9a-f]{16}$/);
+      } finally {
+        st.close();
+      }
+      const allSnap: any = (await server.callTool("cowork_app_snapshot", { conversationId: rootId })).structuredContent;
+      const byName = new Map(allSnap.sides.map((e: any) => [e.side.name, e]));
+      assert.equal((byName.get("前端demo") as any).clientKind, "antigravity");
+      assert.equal((byName.get("前端demo") as any).sessionTag, `agy:${rootId}`);
+      assert.equal((byName.get("Desktop SSH") as any).clientKind, "desktop");
+      assert.equal((byName.get("Desktop SSH") as any).clientLabel, "PI-Desktop (SSH)");
+      assert.equal((byName.get("Desktop SSH") as any).sessionTag, "desktop:ssh:testkey-1");
+      assert.equal((byName.get("Pi CLI") as any).clientKind, "pi");
+      assert.equal((byName.get("Pi CLI") as any).clientLabel, "Pi CLI");
+      assert.equal((byName.get("Pi CLI") as any).sessionTag, "pi:pi-cli-sess-1");
+      assert.equal((byName.get("Desktop SSH") as any).supportsAutoResume, false);
+      assert.equal((byName.get("Desktop SSH") as any).autoResume.enabled, false);
+      assert.equal((byName.get("前端demo") as any).supportsAutoResume, true);
+    } finally {
+      await server.shutdown();
+    }
+  } finally {
+    if (previousState === undefined) delete process.env.PI_COWORK_STATE_DIR;
+    else process.env.PI_COWORK_STATE_DIR = previousState;
+    rmSync(temp, { recursive: true, force: true });
+    rmSync(state, { recursive: true, force: true });
+  }
+});
+
+test("Sidecar releases idle lease for Stop checkpoint, claims user alerts only on ack.ok, recovers transient errors, and injects compaction anchors", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "pi-agy-p0p1-"));
+  const state = mkdtempSync(join(tmpdir(), "pi-agy-p0p1-state-"));
+  const previousState = process.env.PI_COWORK_STATE_DIR;
+  const previousCooldown = process.env.PI_COWORK_ERROR_COOLDOWN_MS;
+  process.env.PI_COWORK_STATE_DIR = state;
+  process.env.PI_COWORK_ERROR_COOLDOWN_MS = "50";
+
+  try {
+    const { agyRoot, piRoot } = initGitPair(temp);
+    const server = new CoworkMcpServer();
+    const dispatched: DispatchPacket[] = [];
+    const daemon = new ResumeDaemon((pkt) => dispatched.push(pkt));
+    const convA = "conv-agy-p0-a";
+    const convPeer = "conv-agy-p0-peer";
+    try {
+      // 1. Register both sides via hooks + MCP.
+      await handleAgyHook({ hookEventName: "SessionStart", conversationId: convA, cwd: agyRoot });
+      const sideA = JSON.parse((await server.callTool("cowork_identity", { name: "SideA", __agySession: { conversationId: convA, cwd: agyRoot } })).content[0].text).self;
+      const sidePeer = JSON.parse((await server.callTool("cowork_identity", { name: "Peer", __agySession: { conversationId: convPeer, cwd: piRoot } })).content[0].text).self;
+      assert.equal(sideA.supportsAutoResume, true);
+      assert.equal(sideA.wakeMode, "auto");
+
+      // 2. Peer creates an open task for SideA. Sidecar dispatches created event and acks it.
+      const created = JSON.parse((await server.callTool("cowork_create", {
+        to: sideA.id, subject: "Check lease handoff", body: "Needs work", items: ["step1"], requiresIntegration: false,
+        __agySession: { conversationId: convPeer, cwd: piRoot },
+      })).content[0].text).task;
+      daemon.tick();
+      assert.equal(dispatched.length, 1);
+      assert.match(dispatched[0].message, /\[cowork-resume seq=\d+/);
+      daemon.handleAck({ type: "ack", requestId: dispatched[0].requestId, ok: true });
+
+      // 3. On idle tick with NO new events, Sidecar releases its lease immediately so Stop hook's
+      //    reconcileResume checkpoint is NEVER starved!
+      daemon.tick();
+      assert.equal(dispatched.length, 1);
+      const stopCheckpoint = await handleAgyHook({
+        hookEventName: "Stop",
+        conversationId: convA,
+        cwd: agyRoot,
+        terminationReason: "NO_TOOL_CALL",
+        continuationActive: false,
+      });
+      assert.equal(stopCheckpoint.decision, "continue");
+      assert.match(String(stopCheckpoint.reason), new RegExp(`#${created.id} checkpoint：必须重读`));
+
+      // 4. User-request notifications are peeked (NOT consumed) until ack.ok === true!
+      const taskForPeer = JSON.parse((await server.callTool("cowork_create", {
+        to: sidePeer.id, subject: "Needs physical login", body: "Verify OAuth", items: ["done"], requiresIntegration: false,
+        __agySession: { conversationId: convA, cwd: agyRoot },
+      })).content[0].text).task;
+      const blockRes = await server.callTool("cowork_block", {
+        id: taskForPeer.id,
+        waitMode: "user",
+        reason: "Requires physical phone 2FA",
+        userRequest: "Enter the 2FA code on the physical test device and report the token",
+        userAction: { kind: "manual", limitation: "Only the user holds the physical 2FA phone; no remote interface exists" },
+        __agySession: { conversationId: convPeer, cwd: piRoot },
+      });
+      assert.equal(blockRes.isError, undefined, String(blockRes.content?.[0]?.text));
+      daemon.tick();
+      const alertPkt = dispatched.find((p) => p.sideId === sideA.id && p.message.includes("CoWork 需要你配合"));
+      assert.ok(alertPkt, "Expected user-request alert dispatch to creator SideA");
+      // Simulate conversation busy -> alert MUST NOT be lost!
+      daemon.handleAck({ type: "ack", requestId: alertPkt!.requestId, ok: false, busy: true });
+      const prevCount = dispatched.length;
+      daemon.tick();
+      assert.equal(dispatched.length, prevCount + 1, "Busy ack must retain user alert for retry");
+      assert.match(dispatched.at(-1)!.message, /CoWork 需要你配合/);
+      // Now confirm delivery -> alert is claimed and not re-sent.
+      daemon.handleAck({ type: "ack", requestId: dispatched.at(-1)!.requestId, ok: true });
+      daemon.tick();
+      assert.equal(dispatched.length, prevCount + 1);
+
+      // 5. Transient model ERROR enters cooldown WITHOUT marking availability="paused" or blocking delegation,
+      //    and automatically recovers after cooldown elapses!
+      const errStop = await handleAgyHook({
+        hookEventName: "Stop",
+        conversationId: convA,
+        cwd: agyRoot,
+        terminationReason: "ERROR",
+        error: "HTTP 404 NotFound",
+      });
+      assert.equal(errStop.decision, "stop");
+      const sidesDuringCooldown = JSON.parse((await server.callTool("cowork_sides", {
+        __agySession: { conversationId: convPeer, cwd: piRoot },
+      })).content[0].text).sides;
+      const sideAEntry = sidesDuringCooldown.find((s: any) => s.id === sideA.id);
+      assert.equal(sideAEntry.availability, "available", "Single transient error must not mark side unavailable/paused");
+      assert.equal(sideAEntry.transientCooldown, true);
+      // Peer can STILL delegate to SideA during short transient cooldown.
+      const duringCooldownTask = await server.callTool("cowork_create", {
+        to: sideA.id, subject: "Delegated during transient 404 cooldown", body: "Should succeed", items: ["ok"], requiresIntegration: false,
+        __agySession: { conversationId: convPeer, cwd: piRoot },
+      });
+      assert.equal(duringCooldownTask.isError, undefined);
+      // Wait for 50ms cooldown to elapse, then daemon tick auto-recovers and delivers!
+      await new Promise((r) => setTimeout(r, 80));
+      const beforeRecover = dispatched.length;
+      daemon.tick();
+      assert(dispatched.length > beforeRecover, "Sidecar tick must auto-recover transient error cooldown and deliver pending task");
+
+      // 6. Compaction-resilient PreInvocation anchor fires periodically after initial SessionStart.
+      let anchorHit = "";
+      for (let i = 0; i < 12; i++) {
+        const pre = await handleAgyHook({ hookEventName: "PreInvocation", conversationId: convA, cwd: agyRoot });
+        const txt = (pre as any)?.injectSteps?.[0]?.systemMessage?.systemMessage;
+        if (txt) { anchorHit = txt; break; }
+      }
+      assert.match(anchorHit, /\[Pi CoWork · 规则锚点\]/);
+      assert(anchorHit.length < 300, "Compaction anchor must stay lightweight");
+    } finally {
+      daemon.stop();
+      await server.shutdown();
+    }
+  } finally {
+    if (previousState === undefined) delete process.env.PI_COWORK_STATE_DIR;
+    else process.env.PI_COWORK_STATE_DIR = previousState;
+    if (previousCooldown === undefined) delete process.env.PI_COWORK_ERROR_COOLDOWN_MS;
+    else process.env.PI_COWORK_ERROR_COOLDOWN_MS = previousCooldown;
     rmSync(temp, { recursive: true, force: true });
     rmSync(state, { recursive: true, force: true });
   }

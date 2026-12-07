@@ -32,6 +32,55 @@ function fixture() {
     close(){queue.close();ledger.close();store.close();rmSync(root,{recursive:true,force:true});}};
 }
 
+test('select reserves one owned worktree across tasks without mixing delivery ranges or accepting stale cleanup', async () => {
+  const f = fixture(); try {
+    await f.ledger.configure(f.repo, 'a', f.base, f.checks, 'baseline');
+    const p = f.branch('side-b'), old = f.task(), next = f.task();
+    const previous = await f.deliver(p, old.id, f.commit(p, 'first'));
+    const pending = await f.ledger.select(f.repo, 'b', next.id);
+    assert.equal(pending.decision, 'new'); assert.match(pending.retained![0].reason, new RegExp(`#${old.id}`));
+    const job = f.enqueue(old.id, previous); await f.consume(); f.store.closeTask(old.id, 'a', previous.tip, 'accepted');
+    const before = await f.ledger.cleanupPlan(f.repo, 'b');
+    if (!workspaceOccupancy(p)) assert.match(before.branches.find(b => b.worktree === p)!.reasons.join(), /预留一棵/);
+    assert.equal((await f.ledger.automaticCleanup(f.repo, 'b')).retired, 0);
+    writeFileSync(join(p, 'notes'), 'keep');
+    const dirty = await f.ledger.select(f.repo, 'b', next.id); assert.match(dirty.retained![0].reason, /notes/); rmSync(join(p, 'notes'));
+    await f.ledger.register(f.branch('other-side'), 'c');
+    const reuse = await f.ledger.select(f.repo, 'b', next.id); assert.equal(reuse.decision, 'reuse');
+    assert.equal(reuse.workspace.path, p); assert.equal(reuse.workspace.branch, 'refs/heads/side-b');
+    assert.equal(reuse.workspace.base, f.queue.read(job.jobId).mainCommit); assert.deepEqual(f.ledger.delivery(previous.id), previous);
+    assert.equal((await f.ledger.select(f.repo, 'b', next.id)).decision, 'continue');
+    const stale = await f.ledger.cleanup(f.repo, 'b', [{ branch: reuse.workspace.branch, expectedTip: previous.tip }], 'stale preview', before);
+    assert.equal(stale.retired, 0); assert.ok(existsSync(p));
+    const tip = f.commit(p, 'second'), d = await f.deliver(p, next.id, tip); assert.deepEqual(d.commits, [tip]);
+  } finally { f.close(); }
+});
+
+test('direct release skips only designated tests for one frozen delivery', async () => {
+  const f = fixture();
+  try {
+    const marker = join(f.root, 'build-ran');
+    const checks = [{ command: process.execPath, args: ['-e', 'process.exit(17)'], testOnly: true },
+      { command: process.execPath, args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'built')`] }];
+    const target = integrationRepository(f.repo);
+    const policy = await f.ledger.configure(f.repo, 'a', f.base, checks, 'Test and required build');
+    const delivery = async (name: string) => {
+      const task = f.task(), path = f.branch(name), d = await f.deliver(path, task.id, f.commit(path, name));
+      return { taskId: task.id, actor: 'a', commit: d.tip, reviewedBase: d.base, deliveryId: d.id, approvedCommits: d.commits,
+        repo: target.repo, remoteFingerprint: target.fingerprint, targetKey: target.targetKey, policyRevision: policy!.revision, checks, note: 'Reviewed delivery' };
+    };
+    const input = await delivery('hotfix'), directRelease = { userRequest: '直接发版', skipTests: [1] };
+    assert.throws(() => f.queue.enqueue({ ...input, directRelease: { ...directRelease, skipTests: [2] } }), /testOnly/);
+    const job = f.queue.enqueue({ ...input, directRelease }); await f.consume();
+    const receipt = f.queue.read(job.jobId);
+    assert.equal(receipt.state, 'pushed'); assert.equal(f.git(f.remote, 'rev-parse', 'main'), receipt.mainCommit);
+    assert.match(receipt.note, /跳过 1 项测试（未运行）/); assert.deepEqual(receipt.checks, checks.slice(1));
+    assert.equal(readFileSync(marker, 'utf8'), 'built'); assert.equal(f.queue.pushedForTarget(target.targetKey, target.repo, target.fingerprint).length, 0);
+    const regular = f.queue.enqueue(await delivery('regular')); await f.consume();
+    assert.equal(f.queue.read(regular.jobId).state, 'blocked'); assert.match(f.queue.read(regular.jobId).note, /failed \(17\)/);
+  } finally { f.close(); }
+});
+
 async function replacedDelivery(f: ReturnType<typeof fixture>) {
   await f.ledger.configure(f.repo, 'a', f.base, f.checks, 'Review test baseline');
   const old = f.branch('old'), task = f.task();

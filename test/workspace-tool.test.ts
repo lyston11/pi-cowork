@@ -31,7 +31,11 @@ test('a Pi started on main freezes the explicitly registered implementation work
     });
     const owner = (await execute('owner', 'cowork_identity', { name: 'implementation' })).details.self;
     const task = (await execute('creator', 'cowork_create', { to: owner.id, subject: 'Implement', body: 'Use the task worktree', items: ['implementation'], requiresIntegration: true })).details.task;
+    const first = (await execute('owner', 'cowork_workspace', { action: 'select', tasks: [task.id] })).details;
+    assert.equal(first.decision, 'new'); assert.equal(first.startCommit, git(main, 'rev-parse', 'HEAD'));
     const workspace = (await execute('owner', 'cowork_workspace', { action: 'register', path: implementation, tasks: [task.id] })).details.workspace;
+    const continuing = (await execute('owner', 'cowork_workspace', { action: 'select', tasks: [task.id] })).details;
+    assert.equal(continuing.decision, 'continue'); assert.equal(continuing.workspace.id, workspace.id);
     await execute('owner', 'cowork_check', { id: task.id, item: 1, checked: true });
     const done = (await execute('owner', 'cowork_complete', { id: task.id, commit: tip, summary: 'implemented', workspaceId: workspace.id })).details;
     assert.equal(done.delivery.tip, tip);

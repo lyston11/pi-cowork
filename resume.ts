@@ -1,31 +1,58 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { HandoffStore, type ResumeEvent } from "./store.ts";
-import type { Side } from "./types.ts";
+import type { PauseKind, Side } from "./types.ts";
 
 export const RESUME_MESSAGE_TYPE = "pi-cowork-resume";
 const messageType = RESUME_MESSAGE_TYPE;
 export const RESUME_EVENT_ACTIONS: Record<ResumeEvent["kind"], string> = {
-  created: "承接方读取任务，继续已授权工作，缺条件登记阻塞。",
-  reopen: "承接方重读退回意见，按原授权修正。",
-  blocked: "发起方复核阻塞回报、责任和独立可做部分；补内部输入或报告外部条件，不能代他侧解除阻塞。",
-  dependency: "重读待复核任务；依赖变化先验证材料和授权（包括新增回应），再解除或更新阻塞，不能自动放行。",
-  reply: "读取对侧新增材料或澄清及必要依赖，核对下一步责任；需要实质回应时用 cowork_reply 并引用 inReplyTo，不复述等待，不用回复代替交付或批准。",
-  priority: "读取优先级变更并按原授权重新安排任务顺序。",
-  background: "承接方读取任务的 backgroundResult。结果文件出现不代表通过；检查实际结果或处理超时/不可读原因，按原授权继续，不盲目重跑。",
-  'action-request': '用 cowork_action 读指定动作，按既有授权完成独立前置并交回证据；条件没到，登记具体障碍和恢复条件。无需 Git 或审批。',
-  'action-result': '用 cowork_action 读指定动作结果，再读自己的原任务。有阻碍则处理本侧可解决部分；核实 ready 结果和其余依赖后，用 actionRevision 解除阻塞并继续。',
-  complete: "任务负责人读取交付，核对精确提交及完整范围，再集成或验收。本侧任务由自己完成闭环，不为过流程转派实施；本侧核查不等于独立审查。",
-  integration: "提交集成的一方读取结果和检查；已推送则核对并关闭，受阻则处理原因，排队或运行中等待事件，不等待暂停或归档的发起方。",
-  close: "读取验收结果，继续因此可推进的相关待办，不重做已关闭交付。",
-  cancel: "任务已正式取消：停止该任务的后续实施，不重开、不继续交付；代码和历史保留。相关依赖重新核对，不能把取消当成产物已交付。",
-  'peer-unavailable': '对侧已暂停或归档，不再继续承接或执行。先用 cowork_sides 核对各侧 availability（available/paused/offline/archived），并用 cowork_read 或 cowork_action 复核受影响项：不要继续等待已暂停或已归档的侧，应取消原转交改为本侧实施，或撤回/改派给仍为 available 的侧。',
-  checkpoint: "必须重读指定未收口任务，即使摘要未变；核对相关依赖、授权和实际阻塞。userRequestNeedsReview 表示旧用户请求须由 Agent 复核：已有授权内自行继续，内部依赖由责任侧处理；仅本人操作或缺失输入才保留用户请求；旧审批等待由 Agent 撤下并自行处理，不再转交用户批准。",
+  created: "承接方读取任务，继续已授权工作，缺条件用 cowork_block 留痕。",
+  reopen: "承接方重读退回意见，按原授权修正具体缺口，仅补查受影响部分。",
+  blocked: "发起方复核阻塞回报与责任；补内部缺口或报告本人待办，不能代他侧解除阻塞。",
+  dependency: "依赖变化先验证材料和授权（含新增回应），再解除或更新阻塞，不能自动放行。",
+  reply: "读取对侧新增材料或澄清及必要依赖，实质回应附 inReplyTo，不复述等待。",
+  priority: "按新优先级调整执行顺序，无需单独回执。",
+  background: "检查 backgroundResult 实际产物或超时原因（文件出现不代表通过），不盲目重跑。",
+  'action-request': '用 cowork_action(read) 读指定动作，完成后报 ready 并附证据，无需 Git 或审批。',
+  'action-result': '用 cowork_action(read) 核对结果，核实后带 actionRevision 解除阻塞并继续。',
+  complete: "核对交付摘要与精确提交及完整范围（或非代码产物），满足要求即集成或 cowork_close。",
+  integration: "核对队列结果：pushed 则关单；排队或运行中等待事件；受阻则处理后显式 retry。",
+  close: "已验收归档，继续相关待办，不重做已关闭交付。",
+  cancel: "已取消：停止实施并复核相关依赖（不视为已交付）。",
+  'peer-unavailable': '对侧已暂停或归档，查 cowork_sides 后改为本侧实施或改派 available 侧。',
+  checkpoint: "必须重读指定未收口任务，即使摘要未变；核对阻塞、needsReview 与 userRequestNeedsReview。",
 };
 
-export const RESUME_GUIDANCE = '前后用 cowork_list(activeOnly=true) 查完分页；动作先用 cowork_action 读取，任务事件先用 cowork_read 核对原任务及必要依赖。按优先级处理已具备条件的动作和任务；其余只读新增、变化或仍可执行项。未变等待项不重读全文；未知基线补查。不扩权、不轮询、不自行制造续跑。';
+export const RESUME_GUIDANCE = '操作前用 cowork_read / cowork_action 核对正文及必要依赖，前后查 cowork_list(activeOnly=true)；其余只读新增、变化或仍可执行项，未变等待项不重读全文。不扩权、不轮询。';
 
-export function formatResumeMessage(events: ResumeEvent[]): string {
+// Strictly structured, trusted metadata only (NEVER peer-authored body/subject/reason/message)
+// so user-role wakeup prompts stay bounded and immune to cross-side prompt injection.
+function summarizeTrustedMetadata(event: ResumeEvent, store: HandoffStore, actor: string): string | null {
+  try {
+    if ((event.kind === "action-request" || event.kind === "action-result") && event.actionId !== undefined) {
+      const action = store.blockerAction(event.actionId, actor);
+      return `- A${action.id}(#${action.taskId}) [${action.priority} ${action.status} rev=${action.revision}]`;
+    }
+    const task = store.read(event.taskId, actor);
+    const done = task.items.filter((i) => i.checked).length;
+    const parts = [`${task.priority}/${task.state}`, `清单${done}/${task.items.length}`];
+    if (event.kind === "reply" && task.lastReply) parts.push(`reply#${task.lastReply.seq}`);
+    else if (event.kind === "complete" && task.commit) parts.push(`commit=${task.commit.slice(0, 8)}`);
+    else if (event.kind === "complete" && !task.commit) parts.push("无commit材料交付");
+    else if (event.kind === "integration" && task.integration) parts.push(`集成=${task.integration.state}`);
+    else if (event.kind === "background" && task.backgroundResult) parts.push(`bg=${task.backgroundResult.state}`);
+    else if (event.kind === "blocked" && task.block?.userRequest) parts.push("含用户待办");
+    else if (event.kind === "peer-unavailable") {
+      const peer = task.assignee.id === actor ? task.creator : task.assignee;
+      parts.push(`peer=${peer.availability ?? "paused"}`);
+    }
+    return `- #${task.id} [${parts.join(" · ")}]`;
+  } catch {
+    return null;
+  }
+}
+
+export function formatResumeMessage(events: ResumeEvent[], store?: HandoffStore, actor?: string): string {
   const groups = new Map<ResumeEvent['kind'], string[]>();
   for (const event of events) {
     const ids = groups.get(event.kind) ?? [];
@@ -33,7 +60,19 @@ export function formatResumeMessage(events: ResumeEvent[]): string {
     groups.set(event.kind, ids);
   }
   const plan = [...groups].map(([kind, ids]) => `${ids.join('、')} ${kind}：${RESUME_EVENT_ACTIONS[kind]}`).join('\n');
-  return `CoWork 事件定向续跑：\n${plan}\n${RESUME_GUIDANCE}`;
+  const summaries: string[] = [];
+  if (store && actor && events.length <= 6) {
+    const seen = new Set<string>();
+    for (const event of events) {
+      const key = `${event.kind}:${event.taskId}:${event.actionId ?? ""}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const line = summarizeTrustedMetadata(event, store, actor);
+      if (line) summaries.push(line);
+    }
+  }
+  const summaryBlock = summaries.length ? `\n结构化元信息：\n${summaries.join("\n")}` : "";
+  return `CoWork 事件定向续跑：\n${plan}${summaryBlock}\n${RESUME_GUIDANCE}`;
 }
 
 // One consumer per side. Peer events and bounded task checkpoints are durable;
@@ -101,19 +140,20 @@ export class EventResume {
 
   settled(aborted: boolean): void {
     if (aborted || this.failure) {
-      this.pause(aborted ? "用户中止了运行" : `模型运行失败：${this.failure}`);
+      this.pause(aborted ? "用户中止了运行" : `模型运行失败：${this.failure}`, aborted ? "abort" : "error");
       return;
     }
+    this.store.recordTurnSuccess(this.self.id);
     this.reconcile = true;
     this.tick();
   }
 
-  private pause(reason: string): void {
+  private pause(reason: string, pauseKind: PauseKind = "abort"): void {
     this.pending = undefined;
-    let recovery = "用 /cowork auto on 恢复。";
+    let recovery = pauseKind === "error" ? "冷却后将自动恢复，或用 /cowork auto on 立即恢复。" : "用 /cowork auto on 恢复。";
     try {
       if (this.store.isSideArchived(this.self.id)) { this.stop(); return; }
-      this.store.setResumeEnabled(this.self.id, false, reason);
+      this.store.setResumeEnabled(this.self.id, false, reason, false, { pauseKind });
     } catch {
       // If storage is unavailable, stop locally as well. A failing interval
       // must not keep rescheduling messages or throw out of the event loop.
@@ -179,7 +219,7 @@ export class EventResume {
       this.pending = { throughSeq: batch.throughSeq, at: Date.now() };
       this.pi.sendMessage({
         customType: messageType,
-        content: formatResumeMessage(batch.events),
+        content: formatResumeMessage(batch.events, this.store, this.self.id),
         display: true,
         details: { sideId: this.self.id, dbPath: this.store.dbPath, consumer: this.consumer, throughSeq: batch.throughSeq,
           scope: 'targeted', events: batch.events.map(({ taskId, kind, actionId }) => ({ taskId, kind, ...(actionId === undefined ? {} : { actionId }) })) },

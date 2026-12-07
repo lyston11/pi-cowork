@@ -1,6 +1,7 @@
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Input, Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from '@earendil-works/pi-tui';
 import type { HandoffStore } from './store.ts';
+import { describeSideClient } from './tools.ts';
 import type { Side } from './types.ts';
 
 const plain = (value: unknown) => String(value).replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
@@ -70,22 +71,25 @@ export async function showSides(ctx: ExtensionContext, store: HandoffStore, self
           const start = Math.floor(listOffset / 2);
           const entries = sides.slice(start, start + Math.ceil((visibleCount + 1) / 2)).flatMap((side, n) => {
             const i = start + n;
+            const client = describeSideClient(side);
             return [
-            `${i === selected ? '> ' : '  '}${plain(side.name)}${side.id === self.id ? ' [本侧]' : ''} · ${side.removedAt ? '已归档' : side.availability === 'paused' ? '已暂停' : processStatus(side)}`,
-            `  ${plain(side.id)} · ${plain(side.branch)}`,
+            `${i === selected ? '> ' : '  '}[${client.clientShortTag}] ${plain(side.name)}${side.id === self.id ? ' [本侧]' : ''} · ${side.removedAt ? '已归档' : side.availability === 'paused' ? '已暂停' : processStatus(side)}`,
+            `  ${plain(side.id)} · ${plain(client.sessionTag)} · ${plain(side.branch)}`,
           ]; });
           lines = [...prefix, ...(entries.length ? entries.slice(listOffset % 2, listOffset % 2 + visibleCount) : ['没有匹配的侧'])];
         } else {
           const side = detail?.side;
+          const client = side ? describeSideClient(side) : undefined;
           title = view === 'confirm' ? '确认归档侧' : view === 'error' ? '无法完成操作' : `侧详情 · ${plain(side?.name ?? '')}`;
           const body = view === 'error' ? [error, '归档未执行。Esc返回后可刷新。']
             : view === 'confirm' ? [
-              `归档 ${side!.name}？`, `侧 ID: ${side!.id}`, `预期会话: ${side!.sessionId}`,
+              `归档 ${side!.name}？`, `客户端: ${client!.clientLabel}`, `侧 ID: ${side!.id}`, `预期会话 (${client!.sessionLabel}): ${client!.sessionTag}`,
               '立即停用续跑和新交接。原任务、交付、工作区和 Pi 会话全部保留。',
               '按 y 确认，Esc 或 n 取消。',
             ] : [
               `名称: ${side!.name}${side!.id === self.id ? ' [本侧]' : ''}`,
-              `侧 ID: ${side!.id}`, `会话 ID: ${side!.sessionId}`,
+              `客户端: ${client!.clientLabel}`,
+              `侧 ID: ${side!.id}`, `${client!.sessionLabel}: ${client!.sessionTag}`,
               side!.removedAt ? `已归档 · ${side!.removedAt}` : `PID: ${side!.pid} · ${processStatus(side!)}`,
               `工作区: ${side!.worktree}`, `分支: ${side!.branch}`,
               `未关闭交接: ${detail!.openTasks}`, `活动工作区: ${detail!.workspaces}`,

@@ -5,15 +5,19 @@ import { resolveChannel } from "../channel.ts";
 import { HandoffStore } from "../store.ts";
 import { formatResumeMessage } from "../resume.ts";
 import { isCoworkEnabled, resolveSideIdentity, runWorkspaceAudit } from "../tools.ts";
-import { buildAgySessionStartupMessage } from "./instructions-agy.ts";
+import { buildAgyAnchorMessage, buildAgySessionStartupMessage } from "./instructions-agy.ts";
+import { hasInstalledCoworkRules } from "../instructions.ts";
 import { toWslPath } from "./paths.ts";
-import { hasInjectedSession, markInjectedSession, saveAgyLastContext } from "./board-state.ts";
+import { checkPreInvocationInjection, markInjectedSession, recordAgyConversationHint, saveAgyLastContext } from "./board-state.ts";
 
 export interface AgyHookPayload {
   hookEventName?: string;
   conversationId?: string;
+  parentConversationId?: string;
+  rootConversationId?: string;
   cwd?: string;
   workspacePaths?: string[];
+  lastUserInput?: string;
   terminationReason?: string;
   error?: string;
   continuationActive?: boolean;
@@ -33,6 +37,15 @@ function defaultResponse(eventName?: string): Record<string, unknown> {
 export async function handleAgyHook(payload: AgyHookPayload): Promise<Record<string, unknown>> {
   const event = payload.hookEventName;
   const conversationId = (payload.conversationId ?? "").trim();
+  const parentConversationId = (payload.parentConversationId ?? "").trim();
+  const rootConversationId = (payload.rootConversationId ?? "").trim();
+  const isSubagent = Boolean(
+    (parentConversationId && parentConversationId !== conversationId)
+    || (rootConversationId && rootConversationId !== conversationId),
+  );
+  const effectiveConversationId = isSubagent
+    ? (rootConversationId || parentConversationId || conversationId)
+    : conversationId;
   const rawCwd = (payload.cwd || payload.workspacePaths?.[0] || "").trim();
 
   if (!conversationId || !rawCwd) {
@@ -58,7 +71,7 @@ export async function handleAgyHook(payload: AgyHookPayload): Promise<Record<str
       return { decision: "allow" };
     }
 
-    const sessionBinding = { conversationId, cwd };
+    const sessionBinding = { conversationId: effectiveConversationId, cwd };
     if (isLazyWrapper) {
       const argKey = "Arguments" in argsObj ? "Arguments" : "arguments" in argsObj ? "arguments" : "Arguments";
       const innerArgs = (argsObj as any)[argKey] && typeof (argsObj as any)[argKey] === "object" ? (argsObj as any)[argKey] : {};
@@ -81,6 +94,10 @@ export async function handleAgyHook(payload: AgyHookPayload): Promise<Record<str
     };
   }
 
+  if (isSubagent) {
+    return defaultResponse(event);
+  }
+
   if (!isCoworkEnabled(cwd)) {
     return defaultResponse(event);
   }
@@ -96,13 +113,16 @@ export async function handleAgyHook(payload: AgyHookPayload): Promise<Record<str
       seedPrefix: "agy:",
     });
     saveAgyLastContext({ conversationId, sideId: side.id, cwd, channelId: channel.id, channelRootDir: channel.rootDir });
+    if (payload.lastUserInput) {
+      recordAgyConversationHint(conversationId, payload.lastUserInput);
+    }
 
     if (event === "SessionStart" || event === "PreInvocation") {
-      if (event === "PreInvocation" && hasInjectedSession(conversationId, channel.id)) {
-        return {};
-      }
-      markInjectedSession(conversationId, channel.id);
       if (side.removedAt || store.isSideArchived(side.id)) {
+        if (event === "PreInvocation" && checkPreInvocationInjection(conversationId, channel.id) === "skip") {
+          return {};
+        }
+        if (event === "SessionStart") markInjectedSession(conversationId, channel.id);
         return {
           injectSteps: [
             {
@@ -116,14 +136,41 @@ export async function handleAgyHook(payload: AgyHookPayload): Promise<Record<str
       const resumeState = store.resumeStatus(side.id);
       const activeCount = store.list(side.id, { activeOnly: true, limit: 100 }).tasks.length;
       const actionCount = store.blockerActions(side.id).length;
-      const pendingNotice = (Number(resumeState.pendingEvents) > 0 || activeCount > 0 || actionCount > 0)
-        ? `当前待关注状态：可见未关闭任务 ${activeCount} 项，本侧前置动作 ${actionCount} 项，未消费续跑事件 ${resumeState.pendingEvents} 条。开工请先调用 cowork_list(activeOnly=true)。`
+      const pendingEvents = Number(resumeState.pendingEvents);
+      const hasPendingWork = pendingEvents > 0 || activeCount > 0 || actionCount > 0;
+
+      if (event === "PreInvocation") {
+        const mode = checkPreInvocationInjection(conversationId, channel.id, { hasPendingWork });
+        if (mode === "skip") return {};
+        if (mode === "anchor") {
+          return {
+            injectSteps: [
+              {
+                systemMessage: {
+                  systemMessage: buildAgyAnchorMessage(side, channel, {
+                    activeTasks: activeCount,
+                    actions: actionCount,
+                    pendingEvents,
+                  }),
+                },
+              },
+            ],
+          };
+        }
+      } else {
+        markInjectedSession(conversationId, channel.id);
+      }
+
+      const pendingNotice = hasPendingWork
+        ? `当前待关注状态：可见未关闭任务 ${activeCount} 项，本侧前置动作 ${actionCount} 项，未消费续跑事件 ${pendingEvents} 条。开工请先调用 cowork_list(activeOnly=true)。`
         : undefined;
       return {
         injectSteps: [
           {
             systemMessage: {
-              systemMessage: buildAgySessionStartupMessage(side, channel, pendingNotice),
+              systemMessage: buildAgySessionStartupMessage(side, channel, pendingNotice, {
+                hasAgentsRules: hasInstalledCoworkRules(cwd),
+              }),
             },
           },
         ],
@@ -137,10 +184,15 @@ export async function handleAgyHook(payload: AgyHookPayload): Promise<Record<str
 
       const reason = payload.terminationReason ?? "";
       if (reason === "USER_CANCELED" || reason === "ERROR") {
-        const pauseNote = reason === "USER_CANCELED"
+        const isCancel = reason === "USER_CANCELED";
+        const pauseNote = isCancel
           ? "用户中止了运行"
           : `模型运行失败：${String(payload.error || reason).slice(0, 500)}`;
-        try { store.setResumeEnabled(side.id, false, pauseNote); } catch {}
+        try {
+          store.setResumeEnabled(side.id, false, pauseNote, false, {
+            pauseKind: isCancel ? "abort" : "error",
+          });
+        } catch {}
         return { decision: "stop" };
       }
 
@@ -148,16 +200,23 @@ export async function handleAgyHook(payload: AgyHookPayload): Promise<Record<str
         return { decision: "stop" };
       }
 
+      store.recordTurnSuccess(side.id);
       await runWorkspaceAudit({ cwd, self: side, board: () => store });
 
+      store.maybeRecoverTransientPause(side.id);
       if (!store.resumeStatus(side.id).enabled) {
         return { decision: "stop" };
       }
 
       const consumer = randomUUID();
-      // If a background wait-resume.ts process already holds the live consumer
-      // lease for this side, allow the turn to stop and let Reactive Wakeup handle it.
-      if (!store.acquireResume(side.id, side.sessionId, consumer)) {
+      // Retry briefly in case the Sidecar's 2ms poll tick momentarily holds the lease,
+      // while still yielding immediately to a long-lived wait-resume.ts consumer.
+      let acquired = store.acquireResume(side.id, side.sessionId, consumer);
+      for (let attempt = 0; !acquired && attempt < 2; attempt++) {
+        await new Promise((r) => setTimeout(r, 25));
+        acquired = store.acquireResume(side.id, side.sessionId, consumer);
+      }
+      if (!acquired) {
         return { decision: "stop" };
       }
 
@@ -188,7 +247,7 @@ export async function handleAgyHook(payload: AgyHookPayload): Promise<Record<str
 
         if (batch && batch.events.length > 0) {
           store.acknowledgeResume(side.id, consumer, batch.throughSeq);
-          const resumeText = formatResumeMessage(batch.events);
+          const resumeText = formatResumeMessage(batch.events, store, side.id);
           return {
             decision: "continue",
             reason: alerts.length ? `${alerts.join("\n")}\n\n${resumeText}` : resumeText,

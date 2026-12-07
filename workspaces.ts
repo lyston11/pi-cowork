@@ -104,7 +104,11 @@ type BranchStatus = {
 export class WorkspaceLedger {
   private db: DatabaseSync;
   private store: HandoffStore;
-  constructor(store: HandoffStore) {
+  private readonly beforeRetirement?: () => void;
+  private readonly beforeBranchWrite?: () => Promise<void>;
+  constructor(store: HandoffStore, beforeRetirement?: () => void, beforeBranchWrite?: () => Promise<void>) {
+    this.beforeRetirement = beforeRetirement;
+    this.beforeBranchWrite = beforeBranchWrite;
     this.store = store;
     this.db = new DatabaseSync(store.dbPath);
     this.db.exec('PRAGMA busy_timeout=30000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;');
@@ -151,6 +155,62 @@ export class WorkspaceLedger {
     const ref = 'refs/pi-cowork/reconciliation/main';
     await git(cwd, ['fetch', '--no-tags', '--no-write-fetch-head', '--', target.url, `+refs/heads/main:${ref}`]);
     return git(cwd, ['rev-parse', ref]);
+  }
+  async select(cwd: string, actor: string, taskId: number) {
+    const target = integrationRepository(cwd);
+    const owned = () => this.all(target.repo, actor).filter(w => w.state === 'active' && w.targetKey === target.targetKey);
+    const checkTask = () => {
+      const task = this.store.read(taskId, actor);
+      if (task.assignee.id !== actor || task.state !== 'open') throw new Error('Select a worktree for an open task assigned to this side');
+    };
+    const bindingOK = (w: Workspace) => realpathSync(gitSync(w.path, ['rev-parse', '--show-toplevel'])) === w.path
+      && integrationRepository(w.path).repo === target.repo && gitSync(w.path, ['symbolic-ref', '-q', 'HEAD']) === w.branch;
+    const existing = (workspaces: Workspace[]) => {
+      const bound = workspaces.filter(w => w.tasks.includes(taskId));
+      if (!bound.length) return undefined;
+      if (bound.length === 1 && bindingOK(bound[0])) return { decision: 'continue' as const, workspace: bound[0] };
+      throw new Error(`Inspect existing worktree bindings for #${taskId}: ${bound.map(w => w.path).join(', ')}`);
+    };
+    checkTask();
+    const already = existing(owned());
+    if (already) return already;
+    const remote = await this.remoteHead(cwd);
+    // Reserve the chosen path before returning it. Retirement uses the same
+    // write lock for its final check so an old preview cannot delete new work.
+    return this.transaction(() => {
+      checkTask();
+      const retained: { path: string; reason: string }[] = [];
+      const candidates = owned(), reserved = existing(candidates);
+      if (reserved) return reserved;
+      for (const w of candidates) {
+        try {
+          if (w.path === dirname(target.repo) || !bindingOK(w)) throw new Error('不是本侧已登记的独立任务检出');
+          const pending = w.tasks.filter(id => !['closed', 'cancelled'].includes(this.store.read(id, actor).state));
+          if (pending.length) throw new Error(`仍关联未关单任务 ${pending.map(id => `#${id}`).join('、')}`);
+          if (this.db.prepare("SELECT 1 FROM handoff_integrations j JOIN handoff_deliveries d ON d.id=j.delivery_id WHERE d.workspace_id=? AND j.state IN ('queued','running','blocked')").get(w.id)) throw new Error('仍有待集成交付');
+          const dirty = gitSync(w.path, ['status', '--porcelain=v1', '-uall']);
+          if (dirty) throw new Error(`工作树有未提交文件：${dirty.split('\n').slice(0, 3).join('；')}`);
+          const operation = mainGitOperation(w.path);
+          if (operation) throw new Error(operation);
+          const tip = gitSync(w.path, ['rev-parse', 'HEAD']);
+          if (!this.contains(w.path, tip, remote)) throw new Error(`分支顶端 ${tip.slice(0, 12)} 尚未合入远端 main`);
+          if (this.store.sides().some(s => s.id !== actor && alive(s.pid) && (s.worktree === w.path || s.worktree.startsWith(w.path + sep)))) throw new Error('其他存活侧正在使用此工作树');
+          if (tip !== remote) gitSync(w.path, ['merge', '--ff-only', '--no-overwrite-ignore', remote]);
+          if (!bindingOK(w) || gitSync(w.path, ['rev-parse', 'HEAD']) !== remote) throw new Error('工作树在选择期间发生变化');
+        } catch (error) {
+          retained.push({ path: w.path, reason: error instanceof Error ? error.message : String(error) }); continue;
+        }
+        // A new registration period keeps earlier bases and delivery refs immutable.
+        const id = randomUUID();
+        this.db.prepare("UPDATE handoff_workspaces SET state='retired' WHERE id=?").run(w.id);
+        this.db.prepare('INSERT INTO handoff_workspaces(id,repo,target_key,owner,path,branch,base,tasks_json,at) VALUES(?,?,?,?,?,?,?,?,?)')
+          .run(id, target.repo, target.targetKey, actor, w.path, w.branch, remote, JSON.stringify([taskId]), new Date().toISOString());
+        this.event(w.id, actor, 'reuse', { successor: id, path: w.path });
+        this.event(id, actor, 'register', { predecessor: w.id, base: remote, branch: w.branch, path: w.path });
+        return { decision: 'reuse' as const, workspace: this.read(id, actor) };
+      }
+      return { decision: 'new' as const, startCommit: remote, retained, reason: retained.length ? '现有工作树需要保留，独立任务可另开' : '本侧尚无已登记的任务工作树' };
+    });
   }
   async register(cwd: string, actor: string, taskIds: number[] = []): Promise<Workspace> {
     if (taskIds.length > 50 || new Set(taskIds).size !== taskIds.length) throw new Error('At most 50 unique task IDs are allowed');
@@ -370,8 +430,12 @@ export class WorkspaceLedger {
         if (await git(path, ['rev-parse', 'HEAD']) !== main || await git(path, ['symbolic-ref', '-q', 'HEAD']) !== 'refs/heads/main') throw new Error('Main worktree changed during synchronization');
         // Never stash/reset/clean. Git refuses overlapping local modifications,
         // untracked files AND ignored files, while preserving unrelated data.
+        if (this.beforeBranchWrite) await this.beforeBranchWrite();
         await git(path, ['-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false', 'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', '--no-edit', remote]);
-      } else await git(cwd, ['update-ref', 'refs/heads/main', remote, main]);
+      } else {
+        if (this.beforeBranchWrite) await this.beforeBranchWrite();
+        await git(cwd, ['update-ref', 'refs/heads/main', remote, main]);
+      }
     } catch (error) {
       return { state: 'blocked', main, remote, reason: `Git refused safe main synchronization: ${error instanceof Error ? error.message : String(error)}` };
     }
@@ -464,7 +528,9 @@ export class WorkspaceLedger {
     const status = await this.branchStatus(cwd, expectedTip, remote, await this.materialCommits(cwd, actor));
     const delivery = !workspaces.length ? this.deliveryCloseout(cwd, actor, branch, expectedTip, remote, target) : null;
     if (!delivery && (status.state === 'unknown' || status.remaining?.length)) throw new Error('Branch has unaccounted commits; integrate them or preserve accepted material deliveries first');
+    if (this.beforeBranchWrite) await this.beforeBranchWrite();
     return this.transaction(() => {
+      this.beforeRetirement?.();
       if (delivery && JSON.stringify(this.deliveryCloseout(cwd, actor, branch, expectedTip, remote, target)) !== JSON.stringify(delivery)) throw new Error('Delivery evidence changed; preserve the branch');
       if (gitSync(cwd, ['rev-parse', '--verify', branch]) !== expectedTip) throw new Error('Branch advanced; review its new tip before retirement');
       const trees = gitSync(cwd, ['worktree', 'list', '--porcelain', '-z']).split('\0\0');
@@ -500,7 +566,8 @@ export class WorkspaceLedger {
       if (b.unaccountedCommits && !delivery) reasons.push(`仍有 ${b.unaccountedCommits} 笔未交付或未保全提交`);
       if (owners.some(w => w.owner !== actor)) reasons.push('归属其他侧，须由所属侧收口');
       else for (const w of owners) {
-        if (w.tasks.some(id => !['closed', 'cancelled'].includes(this.store.read(id, actor).state))) reasons.push('关联任务尚未关闭');
+        const pending = w.tasks.filter(id => !['closed', 'cancelled'].includes(this.store.read(id, actor).state));
+        if (pending.length) reasons.push(`关联任务尚未关闭：${pending.map(id => `#${id}`).join('、')}`);
         if (this.db.prepare("SELECT 1 FROM handoff_integrations j JOIN handoff_deliveries d ON d.id=j.delivery_id WHERE d.workspace_id=? AND j.state IN ('queued','running','blocked')").get(w.id)) reasons.push('仍有待集成交付');
         if (!b.worktree && w.state === 'active' && existsSync(w.path)) reasons.push('原工作树仍存在，须先核对登记');
       }
@@ -510,7 +577,11 @@ export class WorkspaceLedger {
         else {
           const item = report.workspaces.find(w => w.workspace.id === workspace.id);
           if (!report.complete || !item || 'error' in item) reasons.push('工作树对账不完整，保留现场');
-          else if (!item.eligibleForRetirement) reasons.push(...(item.blockers ?? []));
+          else if (!item.eligibleForRetirement) {
+            reasons.push(...(item.blockers ?? []));
+            if (item.status?.length) reasons.push(`未提交文件：${item.status.slice(0, 3).join('；')}`);
+            if (item.ignored?.length) reasons.push(`待保全的 ignored 文件或目录：${item.ignored.slice(0, 3).join('、')}`);
+          }
           if (b.worktree === dirname(target.repo)) reasons.push('主检出不能删除');
           if (!reasons.length) {
             const occupied = workspaceOccupancy(b.worktree);
@@ -522,6 +593,17 @@ export class WorkspaceLedger {
       return { ...b, state: delivery?.state ?? b.state, delivery, owners: delivery ? [actor] : [...new Set(owners.map(w => w.owner))], workspaceId: workspace?.id ?? null,
         action, eligible: reasons.length === 0, automatic: reasons.length === 0 && (!!delivery || owners.some(w => w.tasks.length > 0)), reasons: [...new Set(reasons)] };
     });
+    const spare = branches.find(b => b.automatic && b.action === 'workspace' && b.state === 'merged');
+    if (spare) {
+      const next = this.db.prepare(`SELECT t.id FROM handoff_tasks t WHERE t.assignee=? AND t.requires_integration=1
+        AND COALESCE((SELECT e.kind FROM handoff_task_events e WHERE e.task_id=t.id AND e.kind IN ('reopen','complete','close','cancel') ORDER BY e.seq DESC LIMIT 1),'reopen')='reopen'
+        AND NOT EXISTS (SELECT 1 FROM handoff_workspaces w, json_each(w.tasks_json) bound WHERE w.owner=t.assignee AND w.repo=? AND w.state='active' AND bound.value=t.id)
+        ORDER BY t.id LIMIT 1`).get(actor, target.repo);
+      if (next) {
+        spare.automatic = false;
+        spare.reasons.push(`为本侧未绑定工作树的任务 #${next.id} 预留一棵；仍可显式清理`);
+      }
+    }
     const materials = await this.materialCommits(cwd, actor);
     const receipts = new Map(report.archivedBranches.map(b => [String(b.ref), String(b.branch)]));
     const archives = list(await git(cwd, ['for-each-ref', '--format=%(refname) %(objectname)',
@@ -604,22 +686,24 @@ export class WorkspaceLedger {
     }
     const report = await this.reconcile(cwd, actor), item = report.workspaces.find(r => r.workspace.id === id);
     if (!report.complete || !item?.eligibleForRetirement || !('tip' in item)) throw new Error('Workspace still has unintegrated code, open tasks, files or incomplete evidence; retirement refused');
-    const occupied = workspaceOccupancy(w.path);
-    if (occupied) throw new Error(occupied);
-    const sides = this.store.sides().filter(s => s.worktree === w.path && alive(s.pid));
-    if (sides.length) throw new Error('A registered live Pi still owns this worktree; retire from another idle location');
     const tip = item.tip!;
     if (reviewed && tip !== reviewed.tip) throw new Error('Workspace advanced since cleanup preview; nothing removed');
-    await git(cwd, ['update-ref', `refs/pi-cowork/retired/${w.id}`, tip]);
-    if (await git(w.path, ['rev-parse', 'HEAD']) !== tip || await git(w.path, ['status', '--porcelain=v1', '-uall', '--ignored']) || await git(w.path, ['symbolic-ref', '-q', 'HEAD']) !== w.branch) throw new Error('Workspace changed during retirement; nothing removed');
-    if (remove) {
-      // Git refuses dirty/locked worktrees. Keep a permanent ref and compare-delete the branch.
-      if (w.path === dirname(w.repo)) throw new Error('The main checkout cannot be removed');
-      await git(cwd, ['worktree', 'remove', w.path]);
-      if ((await git(cwd, ['worktree', 'list', '--porcelain'])).includes(`branch ${w.branch}\n`)) throw new Error('Branch is still checked out; reference retained');
-      await git(cwd, ['update-ref', '-d', w.branch, tip]);
-    }
+    if (this.beforeBranchWrite) await this.beforeBranchWrite();
     return this.transaction(() => {
+      const current = this.read(id, actor);
+      this.beforeRetirement?.();
+      if (current.state !== 'active' || current.branch !== w.branch || current.tasks.some(taskId => !['closed', 'cancelled'].includes(this.store.read(taskId, actor).state))) throw new Error('Workspace registration changed or has open tasks; nothing removed');
+      const occupied = workspaceOccupancy(w.path);
+      if (occupied) throw new Error(occupied);
+      if (this.store.sides().some(s => alive(s.pid) && (s.worktree === w.path || s.worktree.startsWith(w.path + sep)))) throw new Error('A registered live Pi still owns this worktree; retire from another idle location');
+      if (gitSync(w.path, ['rev-parse', 'HEAD']) !== tip || gitSync(w.path, ['status', '--porcelain=v1', '-uall', '--ignored']) || gitSync(w.path, ['symbolic-ref', '-q', 'HEAD']) !== w.branch) throw new Error('Workspace changed during retirement; nothing removed');
+      gitSync(cwd, ['update-ref', `refs/pi-cowork/retired/${w.id}`, tip]);
+      if (remove) {
+        if (w.path === dirname(w.repo)) throw new Error('The main checkout cannot be removed');
+        gitSync(cwd, ['worktree', 'remove', w.path]);
+        if (gitSync(cwd, ['worktree', 'list', '--porcelain', '-z']).split('\0').includes(`branch ${w.branch}`)) throw new Error('Branch is still checked out; reference retained');
+        gitSync(cwd, ['update-ref', '-d', w.branch, tip]);
+      }
       this.db.prepare("UPDATE handoff_workspaces SET state='retired' WHERE id=? AND state='active'").run(id);
       this.event(id, actor, 'retire', { tip, removed: remove });
       return this.read(id, actor);

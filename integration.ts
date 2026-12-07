@@ -4,7 +4,7 @@ import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { gitSync, integrationRepository } from "./repository.ts";
 export { integrationRepository } from "./repository.ts";
-import { IntegrationQueue } from "./integration-store.ts";
+import { executionChecks, IntegrationQueue } from "./integration-store.ts";
 import type { HandoffStore } from "./store.ts";
 import type { IntegrationJob } from "./types.ts";
 import { WorkspaceLedger } from "./workspaces.ts";
@@ -158,7 +158,7 @@ export class IntegrationWorker {
           const ledger = new WorkspaceLedger(this.store);
           try {
             const policy = ledger.policy(repository.targetKey);
-            if (policy?.revision !== job.policyRevision || JSON.stringify(policy.checks) !== JSON.stringify(job.checks)) throw new Error('Project policy changed; review and explicitly retry');
+            if (policy?.revision !== job.policyRevision || JSON.stringify(executionChecks(policy.checks, job.directRelease)) !== JSON.stringify(job.checks)) throw new Error('Project policy changed; review and explicitly retry');
             const outside = await ledger.outsideQueue(dirname(this.repo), target);
             let retained = '';
             try { retained = await this.git(['rev-parse', `${ref}/candidate`]); } catch {
@@ -202,7 +202,8 @@ export class IntegrationWorker {
         const confirmed = await this.git(["rev-parse", `${ref}/confirmed`]);
         if (!await this.ancestor(pushed, confirmed)) throw new Error("Remote main no longer contains the integration; recheck before closure");
       }
-      this.queue.finish(job.jobId, "pushed", `已核实 origin/main 包含交付提交，通过 ${job.checks.length} 项合并后检查。集成提交 ${pushed}；本地 main 独立同步，其结果不阻塞本交付或后续集成，可用 cowork_reconcile 查看。${job.note}`, pushed);
+      const results = job.directRelease ? `按用户直发指令跳过 ${job.directRelease.skipTests.length} 项测试（未运行），其余 ${job.checks.length} 项检查已执行。` : `通过 ${job.checks.length} 项合并后检查。`;
+      this.queue.finish(job.jobId, "pushed", `已核实 origin/main 包含交付提交，${results}集成提交 ${pushed}；本地 main 独立同步，其结果不阻塞本交付或后续集成，可用 cowork_reconcile 查看。${job.note}`, pushed);
     } catch (error) {
       if (job) this.queue.finish(job.jobId, this.stopped ? "queued" : "blocked", `${error instanceof Error ? error.message : String(error)}${worktree ? `\n隔离工作树保留于 ${worktree}` : ""}`.replace(/(https?:\/\/)[^\s/]*@/g, "$1[redacted]@"), pushed);
     } finally {

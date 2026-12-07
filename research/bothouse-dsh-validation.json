@@ -1,0 +1,14 @@
+{
+  "command": [
+    "node",
+    "--test",
+    "--test-concurrency=1",
+    "dsh/collab/bridge-tasks.test.mjs",
+    "dsh/collab/instance-lock.test.mjs",
+    "dsh/collab/bridge-bin-2366.test.mjs"
+  ],
+  "exit_code": 1,
+  "seconds": 21.85,
+  "isolation_dir": "/tmp/bothouse-dsh-research-psmypb4u",
+  "output": "✔ #2366 BOTHOUSE_BIN (the bridge that started the page) wins over an older bothouse on PATH (0.570314ms)\n✔ #2366 supported list and local CLIs come from the running bridge, without a bothouse binary (53.943458ms)\n✔ #2404 board times: MM-DD HH:MM is this year, a future date is last year (0.722884ms)\n✔ #2404 chatTasks keeps this channel and its workspaces, maps states and members (0.835786ms)\n✔ #2404 board message keys (0.08663ms)\n✖ #2404 GET /collab/api/rooms/:id/tasks forwards the bridge board with its token (21470.137998ms)\n✔ #2404 the bridge posting or editing its board message tells pages to re-read the board (6.307581ms)\n✔ a second process cannot take the lock while the first holds it, and can after release (44.136246ms)\n✔ a second taker in the same process is refused too (plugin reload before teardown) (1.406989ms)\n✔ a holder killed with SIGKILL leaves no stale lock (25.99144ms)\n✔ the refusal says what happened in plain words and names the data (0.360515ms)\n✔ the holder publishes who it is, and the record goes away with its lock (1.58158ms)\n✔ clearing one pid leaves another live holder's record alone (0.697694ms)\n✔ a taken lock with no holder record still reads as busy, holder unknown (1.235836ms)\n✔ the holder record names the live holder, and a freed lock reads as free (0.906099ms)\n✔ a record left by a dead holder does not count as a live holder (0.438344ms)\n✔ a dead holder record next to a held lock reads as held, holder unknown (0.859419ms)\n✔ a live holder record next to a free lock reads as free, not held (0.973962ms)\n✔ reading the status never takes the lock and never creates the lock file (0.760171ms)\n✔ a failed owner record releases the lock instead of welding the data directory shut (22.999169ms)\nℹ tests 20\nℹ suites 0\nℹ pass 19\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 21802.389352\n\n✖ failing tests:\n\ntest at dsh/collab/bridge-tasks.test.mjs:83:1\n✖ #2404 GET /collab/api/rooms/:id/tasks forwards the bridge board with its token (21470.137998ms)\n  Error: timed out\n      at until (file:///home/edy/projects/pi-cowork/research/bothouse/dsh/collab/bridge-tasks.test.mjs:80:9)\n      at async TestContext.<anonymous> (file:///home/edy/projects/pi-cowork/research/bothouse/dsh/collab/bridge-tasks.test.mjs:107:19)\n      at async Test.run (node:internal/test_runner/test:1409:7)\n      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7)\n"
+}

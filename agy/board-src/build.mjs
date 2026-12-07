@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 
 const srcDir = import.meta.dirname;
 const outHtml = join(dirname(srcDir), "board.html");
+const outSidecarHtml = join(dirname(srcDir), "board-sidecar.html");
 
 const bundled = await build({
   entryPoints: [join(srcDir, "app.ts")],
@@ -25,8 +26,8 @@ html, body {
   margin: 0;
   padding: 0;
   height: 100%;
-  background: var(--color-background-primary, #0f172a);
-  color: var(--color-text-primary, #e2e8f0);
+  background: var(--color-background-primary, var(--background, #0f172a));
+  color: var(--color-text-primary, var(--foreground, #e2e8f0));
   font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
   font-size: 13px;
   line-height: 1.45;
@@ -214,6 +215,7 @@ button, input, select {
 .pill-ok { border-color: #22c55e; color: #4ade80; }
 .pill-warn { border-color: #f59e0b; color: #fbbf24; }
 .pill-err { border-color: #ef4444; color: #f87171; }
+.pill-desk { border-color: #a78bfa; color: #c4b5fd; }
 .muted {
   color: var(--color-text-secondary, #94a3b8);
   font-size: 11px;
@@ -225,6 +227,17 @@ button, input, select {
 .title-text {
   font-weight: 600;
   font-size: 13px;
+}
+.conv-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-text-primary, #e2e8f0);
+}
+.rename-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
 }
 .pre {
   white-space: pre-wrap;
@@ -261,12 +274,12 @@ button, input, select {
 }
 `;
 
-const html = `<!doctype html>
+const renderHtml = (withPreload) => `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Pi CoWork Board</title>
+  <title>Pi CoWork Board</title>${withPreload ? '\n  <script src="/preload.js"></script>' : ""}
   <style>${css}</style>
 </head>
 <body>
@@ -276,5 +289,14 @@ const html = `<!doctype html>
 </html>
 `;
 
+const html = renderHtml(false);
+const sidecarHtml = renderHtml(true);
 writeFileSync(outHtml, html, "utf8");
-console.log(JSON.stringify({ ok: true, outHtml, bytes: Buffer.byteLength(html, "utf8") }));
+writeFileSync(outSidecarHtml, sidecarHtml, "utf8");
+console.log(JSON.stringify({
+  ok: true,
+  outHtml,
+  bytes: Buffer.byteLength(html, "utf8"),
+  outSidecarHtml,
+  sidecarBytes: Buffer.byteLength(sidecarHtml, "utf8"),
+}));

@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { HANDOFF_EXTENSION_VERSION, type CreateInput, type HandoffTask, type Side, type SideAvailability, type TaskEvent, type TaskPriority, type TaskSummary, type BackgroundResult, type UserAction, type BlockerAction, type BlockerActionInput } from "./types.ts";
+import { HANDOFF_EXTENSION_VERSION, type CreateInput, type HandoffTask, type PauseKind, type Side, type SideAvailability, type TaskEvent, type TaskPriority, type TaskSummary, type BackgroundResult, type UserAction, type BlockerAction, type BlockerActionInput } from "./types.ts";
 
 function text(value: unknown, name: string, max: number): string {
   if (typeof value !== "string" || !value.trim() || value.length > max) {
@@ -139,11 +139,11 @@ export class HandoffStore {
   private readonly db: DatabaseSync;
   private closed = false;
 
-  constructor(channelDir: string) {
+  constructor(channelDir: string, { readOnly = false } = {}) {
     this.rootDir = join(channelDir, "pi-handoff");
     this.dbPath = join(this.rootDir, "handoff.sqlite");
-    mkdirSync(this.rootDir, { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(this.dbPath);
+    if (!readOnly) mkdirSync(this.rootDir, { recursive: true, mode: 0o700 });
+    this.db = new DatabaseSync(this.dbPath, { readOnly });
     try {
       this.db.function('cowork_valid_user_request', (value) => {
         try {
@@ -152,6 +152,10 @@ export class HandoffStore {
           return 1;
         } catch { return 0; }
       });
+      if (readOnly) {
+        this.db.exec("PRAGMA busy_timeout=1500");
+        return;
+      }
       this.db.exec("PRAGMA busy_timeout=30000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
       // New tables preserve all V3 messages and any earlier board records unchanged.
       this.transaction(() => {
@@ -447,8 +451,18 @@ export class HandoffStore {
       `);
       // Bootstrap old clients' records once. Triggers also cover writes by Pi
       // processes still running an earlier extension version.
-      if (!(this.db.prepare("PRAGMA table_info(handoff_resume_state)").all() as Array<{ name: string }>).some(column => column.name === "routing_paused")) {
+      const resumeCols = new Set((this.db.prepare("PRAGMA table_info(handoff_resume_state)").all() as Array<{ name: string }>).map(column => column.name));
+      if (!resumeCols.has("routing_paused")) {
         this.db.exec("ALTER TABLE handoff_resume_state ADD COLUMN routing_paused INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!resumeCols.has("pause_kind")) {
+        this.db.exec("ALTER TABLE handoff_resume_state ADD COLUMN pause_kind TEXT DEFAULT NULL");
+      }
+      if (!resumeCols.has("retry_after")) {
+        this.db.exec("ALTER TABLE handoff_resume_state ADD COLUMN retry_after INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!resumeCols.has("error_streak")) {
+        this.db.exec("ALTER TABLE handoff_resume_state ADD COLUMN error_streak INTEGER NOT NULL DEFAULT 0");
       }
       if (!exists) this.db.exec(`
         INSERT OR IGNORE INTO handoff_resume_events(recipient,task_id,kind,source)
@@ -516,8 +530,50 @@ export class HandoffStore {
       ORDER BY n.block_seq,n.task_id LIMIT ?`).all(sideId, limit).map((row) => ({ taskId: Number(row.task_id), blockSeq: Number(row.block_seq) }));
   }
 
+  peekUserRequestNotifications(sideId: string, limit = 50): Array<{ taskId: number; blockSeq: number; subject: string; userRequest: string }> {
+    const pending = this.pendingUserRequestNotifications(sideId, limit);
+    const out: Array<{ taskId: number; blockSeq: number; subject: string; userRequest: string }> = [];
+    for (const item of pending) {
+      try {
+        const task = this.read(item.taskId, sideId);
+        if (task.state !== 'open' || !task.block?.userRequest || task.block.userRequestNeedsReview || task.events.findLast((event) => event.kind === 'block')?.seq !== item.blockSeq) continue;
+        out.push({ taskId: task.id, blockSeq: item.blockSeq, subject: task.subject, userRequest: task.block.userRequest });
+      } catch {}
+    }
+    return out;
+  }
+
   isSideArchived(id: string): boolean {
     return !!this.db.prepare(`SELECT 1 WHERE ${isArchivedSql("?")}`).get(id, id);
+  }
+
+  maybeRecoverTransientPause(actor: string, now = Date.now()): boolean {
+    return this.transaction(() => {
+      if (this.isSideArchived(actor)) return false;
+      const row = this.db.prepare("SELECT enabled,routing_paused,pause_kind,retry_after,ack_seq FROM handoff_resume_state WHERE side_id=?").get(actor) as
+        { enabled?: number; routing_paused?: number; pause_kind?: string | null; retry_after?: number; ack_seq?: number } | undefined;
+      if (!row || row.enabled !== 0 || row.routing_paused !== 0 || row.pause_kind !== "error") return false;
+      const retryAfter = Number(row.retry_after ?? 0);
+      if (retryAfter <= 0 || retryAfter > now) return false;
+      this.db.prepare("UPDATE handoff_resume_state SET enabled=1,pause_kind=NULL,retry_after=0,reason=NULL WHERE side_id=?").run(actor);
+      const source = `retry:${randomUUID()}:`;
+      this.db.prepare(`INSERT INTO handoff_resume_events(recipient,task_id,kind,source)
+        SELECT ?,t.id,CASE WHEN t.assignee=? AND lifecycle IS NOT 'complete' THEN 'created' ELSE 'complete' END,?||t.id
+        FROM (SELECT t.*, (SELECT kind FROM handoff_task_events WHERE task_id=t.id AND kind IN ('complete','close','reopen','cancel') ORDER BY seq DESC LIMIT 1) AS lifecycle
+          FROM handoff_tasks t WHERE t.assignee=? OR t.creator=?) t
+        WHERE ((t.assignee=? AND COALESCE(lifecycle,'reopen')='reopen') OR (t.creator=? AND lifecycle='complete'))
+          AND NOT EXISTS(SELECT 1 FROM handoff_resume_events r JOIN handoff_resume_state s ON s.side_id=r.recipient
+            WHERE r.recipient=? AND r.task_id=t.id AND r.seq>s.ack_seq AND r.source LIKE 'retry:%')`)
+        .run(actor, actor, source, actor, actor, actor, actor, actor);
+      this.enqueueActionResume(actor, Number(row.ack_seq ?? 0), true);
+      return true;
+    });
+  }
+
+  recordTurnSuccess(actor: string): void {
+    try {
+      this.db.prepare("UPDATE handoff_resume_state SET error_streak=0 WHERE side_id=? AND error_streak>0").run(actor);
+    } catch {}
   }
 
   acquireResume(actor: string, sessionId: string, consumer: string, now = Date.now()): boolean {
@@ -525,6 +581,7 @@ export class HandoffStore {
       if (this.isSideArchived(actor)) return false;
       if (!this.db.prepare("SELECT 1 FROM handoff_sides WHERE id=? AND session_id=?").get(actor, sessionId)) return false;
       this.db.prepare("INSERT OR IGNORE INTO handoff_resume_state(side_id) VALUES(?)").run(actor);
+      this.maybeRecoverTransientPause(actor, now);
       return this.db.prepare(`UPDATE handoff_resume_state SET consumer=?,lease_until=? WHERE side_id=? AND enabled=1
         AND (consumer IS NULL OR consumer=? OR lease_until<=?)`).run(consumer, now + 15000, actor, consumer, now).changes === 1;
     });
@@ -790,7 +847,7 @@ export class HandoffStore {
     };
   }
 
-  private computeSideAvailability(row: { pid: unknown; removed_at?: unknown; bound_session?: unknown; resume_enabled?: unknown; routing_paused?: unknown }): SideAvailability {
+  private computeSideAvailability(row: { pid: unknown; removed_at?: unknown; bound_session?: unknown; resume_enabled?: unknown; routing_paused?: unknown; pause_kind?: unknown; retry_after?: unknown }): SideAvailability {
     if (row.removed_at) return "archived";
     if (!row.bound_session) return "offline";
     if (row.resume_enabled === 0 && row.routing_paused === 1) return "paused";
@@ -801,6 +858,12 @@ export class HandoffStore {
       catch (error) { if ((error as NodeJS.ErrnoException).code === "EPERM") alive = true; }
     }
     if (!alive) return "offline";
+    // Transient model errors enter a short auto-recovering cooldown without
+    // poisoning peer routing availability. Exhausted retries or explicit pauses
+    // still surface as "paused".
+    if (row.resume_enabled === 0 && row.pause_kind === "error" && Number(row.retry_after ?? 0) > 0) {
+      return "available";
+    }
     return row.resume_enabled === 0 ? "paused" : "available";
   }
 
@@ -811,8 +874,16 @@ export class HandoffStore {
       bound_session: row.bound_session,
       resume_enabled: row.resume_enabled,
       routing_paused: row.routing_paused,
+      pause_kind: row.pause_kind,
+      retry_after: row.retry_after,
     });
-    const pauseReason = availability === "paused" && row.resume_reason ? String(row.resume_reason) : undefined;
+    const transientCooldown = availability === "available"
+      && row.resume_enabled === 0
+      && row.pause_kind === "error"
+      && Number(row.retry_after ?? 0) > 0;
+    const pauseReason = (availability === "paused" || transientCooldown) && row.resume_reason
+      ? String(row.resume_reason)
+      : undefined;
     return {
       id: String(row.id),
       name: String(row.name),
@@ -822,6 +893,7 @@ export class HandoffStore {
       branch: String(row.branch),
       availability,
       ...(pauseReason ? { pauseReason } : {}),
+      ...(transientCooldown ? { transientCooldown: true, retryAfter: new Date(Number(row.retry_after)).toISOString() } : {}),
       ...(row.removed_at ? { removedAt: String(row.removed_at) } : {}),
     };
   }
@@ -869,26 +941,50 @@ export class HandoffStore {
     }
   }
 
-  setResumeEnabled(actor: string, enabled: boolean, reason: string | null = null, requestedByUser = false): void {
+  setResumeEnabled(
+    actor: string,
+    enabled: boolean,
+    reason: string | null = null,
+    requestedByUser = false,
+    options?: { pauseKind?: PauseKind; retryAfterMs?: number; now?: number },
+  ): void {
     this.transaction(() => {
       if (!this.sideById(actor, true)) throw new Error('Side not found');
       if (this.isSideArchived(actor)) {
         if (enabled) throw new Error('Side was removed (archived); start a new Pi session to join again');
         return;
       }
-      const previous = this.db.prepare("SELECT enabled,routing_paused,ack_seq FROM handoff_resume_state WHERE side_id=?").get(actor);
+      const previous = this.db.prepare("SELECT enabled,routing_paused,ack_seq,error_streak FROM handoff_resume_state WHERE side_id=?").get(actor) as
+        { enabled?: number; routing_paused?: number; ack_seq?: number; error_streak?: number } | undefined;
       if (!enabled && requestedByUser) {
-        this.db.prepare(`INSERT INTO handoff_resume_state(side_id,enabled,routing_paused,reason,consumer,lease_until) VALUES(?,0,1,?,NULL,0)
-          ON CONFLICT(side_id) DO UPDATE SET enabled=0,routing_paused=1,reason=excluded.reason,consumer=NULL,lease_until=0`).run(actor, reason);
+        this.db.prepare(`INSERT INTO handoff_resume_state(side_id,enabled,routing_paused,pause_kind,retry_after,error_streak,reason,consumer,lease_until) VALUES(?,0,1,'manual',0,0,?,NULL,0)
+          ON CONFLICT(side_id) DO UPDATE SET enabled=0,routing_paused=1,pause_kind='manual',retry_after=0,error_streak=0,reason=excluded.reason,consumer=NULL,lease_until=0`).run(actor, reason);
         if (previous?.enabled !== 0 || previous?.routing_paused !== 1) {
           this.notifyPeersSideUnavailable(actor, "paused");
         }
       } else if (!enabled) {
-        this.db.prepare(`INSERT INTO handoff_resume_state(side_id,enabled,reason) VALUES(?,0,?)
-          ON CONFLICT(side_id) DO UPDATE SET enabled=0,reason=excluded.reason`).run(actor, reason);
+        const pauseKind: PauseKind = options?.pauseKind ?? "abort";
+        if (pauseKind === "error") {
+          const streak = Number(previous?.error_streak ?? 0) + 1;
+          const baseMs = options?.retryAfterMs !== undefined
+            ? Math.max(0, Math.trunc(options.retryAfterMs))
+            : Math.max(0, Number(process.env.PI_COWORK_ERROR_COOLDOWN_MS || "60000"));
+          const multipliers = [1, 3, 10];
+          const now = options?.now ?? Date.now();
+          const retryAfter = streak <= multipliers.length && baseMs > 0
+            ? now + baseMs * multipliers[streak - 1]
+            : 0;
+          this.db.prepare(`INSERT INTO handoff_resume_state(side_id,enabled,routing_paused,pause_kind,retry_after,error_streak,reason,consumer,lease_until) VALUES(?,0,0,'error',?,?,?,NULL,0)
+            ON CONFLICT(side_id) DO UPDATE SET enabled=0,pause_kind='error',retry_after=excluded.retry_after,error_streak=excluded.error_streak,reason=excluded.reason,consumer=NULL,lease_until=0`)
+            .run(actor, retryAfter, streak, reason);
+        } else {
+          this.db.prepare(`INSERT INTO handoff_resume_state(side_id,enabled,pause_kind,retry_after,error_streak,reason) VALUES(?,0,?,0,0,?)
+            ON CONFLICT(side_id) DO UPDATE SET enabled=0,pause_kind=excluded.pause_kind,retry_after=0,error_streak=0,reason=excluded.reason`)
+            .run(actor, pauseKind, reason);
+        }
       } else {
-        this.db.prepare(`INSERT INTO handoff_resume_state(side_id,enabled,routing_paused,reason) VALUES(?,1,0,?)
-          ON CONFLICT(side_id) DO UPDATE SET enabled=1,routing_paused=0,reason=excluded.reason`).run(actor, reason);
+        this.db.prepare(`INSERT INTO handoff_resume_state(side_id,enabled,routing_paused,pause_kind,retry_after,error_streak,reason) VALUES(?,1,0,NULL,0,0,?)
+          ON CONFLICT(side_id) DO UPDATE SET enabled=1,routing_paused=0,pause_kind=NULL,retry_after=0,error_streak=0,reason=excluded.reason`).run(actor, reason);
       }
       if (enabled && (previous?.enabled === 0 || requestedByUser)) {
         // A human recovery command checks current work, never replays the old cursor.
@@ -908,15 +1004,36 @@ export class HandoffStore {
   }
 
   resumeStatus(actor: string): Record<string, unknown> {
-    const state = this.db.prepare("SELECT enabled,routing_paused,ack_seq,reason FROM handoff_resume_state WHERE side_id=?").get(actor);
+    const state = this.db.prepare("SELECT enabled,routing_paused,pause_kind,retry_after,error_streak,ack_seq,reason FROM handoff_resume_state WHERE side_id=?").get(actor) as
+      { enabled?: number; routing_paused?: number; pause_kind?: string | null; retry_after?: number; error_streak?: number; ack_seq?: number; reason?: string | null } | undefined;
     const ackSeq = Number(state?.ack_seq ?? 0);
+    const enabled = state ? !!state.enabled : true;
+    const routingPaused = state ? !!(state.enabled === 0 && state.routing_paused) : false;
+    const pauseKind = !enabled ? ((state?.pause_kind as PauseKind | null) ?? (routingPaused ? "manual" : "abort")) : null;
+    const retryAfterNum = !enabled && pauseKind === "error" ? Number(state?.retry_after ?? 0) : 0;
+    const transientCooldown = !enabled && !routingPaused && pauseKind === "error" && retryAfterNum > 0;
     return {
-      enabled: state ? !!state.enabled : true,
-      routingPaused: state ? !!(state.enabled === 0 && state.routing_paused) : false,
+      enabled,
+      routingPaused,
+      pauseKind,
+      transientCooldown,
+      ...(retryAfterNum > 0 ? { retryAfter: new Date(retryAfterNum).toISOString() } : {}),
+      errorStreak: Number(state?.error_streak ?? 0),
       ackSeq,
       reason: state?.reason ?? null,
       pendingEvents: Number(this.db.prepare("SELECT COUNT(*) AS total FROM handoff_resume_events WHERE recipient=? AND seq>?").get(actor, ackSeq)!.total),
     };
+  }
+
+  // Cheap wake-up hint only. The workspace ledger still verifies Git evidence,
+  // ownership, open obligations and occupancy before retiring anything.
+  hasWorkspaceCloseoutCandidate(repo: string, owner: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM handoff_workspaces w
+      WHERE w.repo=? AND w.owner=? AND w.state='active' AND json_array_length(w.tasks_json)>0
+      AND NOT EXISTS (SELECT 1 FROM json_each(w.tasks_json) task WHERE COALESCE((
+        SELECT e.kind FROM handoff_task_events e WHERE e.task_id=task.value
+        AND e.kind IN ('complete','close','reopen','cancel') ORDER BY e.seq DESC LIMIT 1
+      ),'open') NOT IN ('close','cancel')) LIMIT 1`).get(repo, owner);
   }
 
   close(): void {
@@ -926,6 +1043,7 @@ export class HandoffStore {
   }
 
   private transaction<T>(fn: () => T): T {
+    if (this.db.isTransaction) return fn();
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const result = fn();
@@ -954,6 +1072,16 @@ export class HandoffStore {
       this.db.prepare(`INSERT INTO handoff_side_sessions(session_id,side_id,released_at) VALUES(?,?,NULL)
         ON CONFLICT(session_id) DO UPDATE SET released_at=NULL WHERE side_id=excluded.side_id`).run(side.sessionId, side.id);
     });
+  }
+
+  withBoardSideWrite<T>(fn: () => T): T {
+    return this.transaction(fn);
+  }
+
+  renameSideForHumanUi(sideId: string, name: string): void {
+    if (!name || name.length > 80 || /[\x00-\x1f\x7f]/.test(name)) throw new Error("侧名无效");
+    const updated = this.db.prepare(`UPDATE handoff_sides SET name=? WHERE id=? AND NOT (${isArchivedSql("handoff_sides.id")})`).run(name, sideId);
+    if (!updated.changes) throw new Error("项目侧不存在或已归档，请刷新看板");
   }
 
   release(side: Side): void {
@@ -1161,7 +1289,7 @@ export class HandoffStore {
   }
 
   private sideById(id: string, includeRemoved = false): Side | undefined {
-    const row = this.db.prepare(`SELECT s.*,b.session_id AS bound_session,${archivedAtSql("s.id")} AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason
+    const row = this.db.prepare(`SELECT s.*,b.session_id AS bound_session,${archivedAtSql("s.id")} AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.pause_kind AS pause_kind,rs.retry_after AS retry_after,rs.reason AS resume_reason
       FROM handoff_sides s
       LEFT JOIN handoff_side_bindings b ON b.side_id=s.id
       LEFT JOIN handoff_resume_state rs ON rs.side_id=s.id
@@ -1171,7 +1299,7 @@ export class HandoffStore {
   }
 
   private currentSides(): Side[] {
-    return this.db.prepare(`SELECT s.*,b.session_id AS bound_session,NULL AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason
+    return this.db.prepare(`SELECT s.*,b.session_id AS bound_session,NULL AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.pause_kind AS pause_kind,rs.retry_after AS retry_after,rs.reason AS resume_reason
       FROM handoff_sides s
       JOIN handoff_side_bindings b ON b.side_id=s.id AND b.session_id IS NOT NULL
       LEFT JOIN handoff_resume_state rs ON rs.side_id=s.id
@@ -1179,7 +1307,7 @@ export class HandoffStore {
   }
 
   private allSides(includeRemoved = false): Side[] {
-    return this.db.prepare(`SELECT s.*,b.session_id AS bound_session,${archivedAtSql("s.id")} AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason
+    return this.db.prepare(`SELECT s.*,b.session_id AS bound_session,${archivedAtSql("s.id")} AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.pause_kind AS pause_kind,rs.retry_after AS retry_after,rs.reason AS resume_reason
       FROM handoff_sides s
       LEFT JOIN handoff_side_bindings b ON b.side_id=s.id
       LEFT JOIN handoff_resume_state rs ON rs.side_id=s.id
@@ -1187,7 +1315,7 @@ export class HandoffStore {
   }
 
   sides(includeRemoved = false): Side[] {
-    return this.db.prepare(`SELECT s.*,b.session_id AS bound_session,${archivedAtSql("s.id")} AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason
+    return this.db.prepare(`SELECT s.*,b.session_id AS bound_session,${archivedAtSql("s.id")} AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.pause_kind AS pause_kind,rs.retry_after AS retry_after,rs.reason AS resume_reason
       FROM handoff_sides s
       JOIN handoff_side_bindings b ON b.side_id=s.id AND b.session_id IS NOT NULL
       LEFT JOIN handoff_resume_state rs ON rs.side_id=s.id
@@ -1202,7 +1330,8 @@ export class HandoffStore {
         WHERE task_id=t.id AND kind IN ('complete','close','reopen','cancel') ORDER BY seq DESC LIMIT 1),'reopen') NOT IN ('close','cancel')`).get(id, id)!.total);
     const totalTasks = Number(this.db.prepare("SELECT COUNT(*) AS total FROM handoff_tasks WHERE creator=? OR assignee=?").get(id, id)!.total);
     const workspaces = Number(this.db.prepare("SELECT COUNT(*) AS total FROM handoff_workspaces WHERE owner=? AND state='active'").get(id)!.total);
-    return { side, openTasks, totalTasks, workspaces, autoResume: this.resumeStatus(id) };
+    const bound = !!this.db.prepare("SELECT 1 FROM handoff_side_bindings WHERE side_id=? AND session_id IS NOT NULL").get(id);
+    return { side, bound, openTasks, totalTasks, workspaces, autoResume: this.resumeStatus(id) };
   }
 
   historyPageForHumanUi(options: { filter?: "all" | "unarchived" | "archived"; query?: string; limit?: number } = {}): {
@@ -1231,7 +1360,7 @@ export class HandoffStore {
     const whereSql = `${base} ${filterSql}
       AND (?='' OR instr(lower(s.name),lower(?))>0 OR instr(lower(s.id),lower(?))>0 OR instr(lower(s.session_id),lower(?))>0)`;
     const matched = Number(this.db.prepare(`SELECT COUNT(*) AS total ${whereSql}`).get(query, query, query, query)!.total);
-    const rows = this.db.prepare(`SELECT s.*,b.session_id AS bound_session,${archivedAtSql("s.id")} AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason,
+    const rows = this.db.prepare(`SELECT s.*,b.session_id AS bound_session,${archivedAtSql("s.id")} AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.pause_kind AS pause_kind,rs.retry_after AS retry_after,rs.reason AS resume_reason,
       CASE WHEN s.name NOT GLOB 'Pi [0-9]*' THEN 0 ELSE 1 END AS is_default_name,
       CASE WHEN EXISTS(SELECT 1 FROM handoff_tasks t WHERE t.creator=s.id OR t.assignee=s.id) THEN 0 ELSE 1 END AS has_no_tasks
       ${whereSql}
@@ -1261,7 +1390,7 @@ export class HandoffStore {
         : '';
     const base = `FROM handoff_sides s LEFT JOIN handoff_side_bindings b ON b.side_id=s.id LEFT JOIN handoff_resume_state rs ON rs.side_id=s.id WHERE s.id>? ${scopeSql}
       AND (instr(lower(s.name),lower(?))>0 OR instr(lower(s.id),lower(?))>0)`;
-    const rows = this.db.prepare(`SELECT s.*,b.session_id AS bound_session,${archivedAtSql("s.id")} AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.reason AS resume_reason ${base} ORDER BY s.id LIMIT ?`).all(after, query, query, limit + 1);
+    const rows = this.db.prepare(`SELECT s.*,b.session_id AS bound_session,${archivedAtSql("s.id")} AS removed_at,rs.enabled AS resume_enabled,rs.routing_paused AS routing_paused,rs.pause_kind AS pause_kind,rs.retry_after AS retry_after,rs.reason AS resume_reason ${base} ORDER BY s.id LIMIT ?`).all(after, query, query, limit + 1);
     const hasMore = rows.length > limit;
     if (hasMore) rows.pop();
     const sides = rows.map(row => this.sideFromRow(row as Record<string, unknown>));
@@ -1321,7 +1450,7 @@ export class HandoffStore {
   private actionRows(scope: 'active' | number, where: 'a.owner=? OR t.assignee=?' | 'a.id=?' | 'a.owner=?' | '1', ...params: (string | number)[]) {
     const eventSeq = scope === 'active' ? Number.MAX_SAFE_INTEGER : scope;
     return this.db.prepare(`SELECT a.*,t.assignee, owner.name AS owner_name, owner.pid, requester.name AS requester_name,
-      binding.session_id AS bound_session, ${archivedAtSql("a.owner")} AS archived_at,s.enabled,s.routing_paused,r.seq AS result_seq,r.data_json AS result
+      binding.session_id AS bound_session, ${archivedAtSql("a.owner")} AS archived_at,s.enabled,s.routing_paused,s.pause_kind,s.retry_after,r.seq AS result_seq,r.data_json AS result
       FROM handoff_blocker_actions a JOIN handoff_tasks t ON t.id=a.task_id
       JOIN handoff_sides owner ON owner.id=a.owner JOIN handoff_sides requester ON requester.id=t.assignee
       LEFT JOIN handoff_side_bindings binding ON binding.side_id=a.owner
@@ -1350,6 +1479,8 @@ export class HandoffStore {
       bound_session: row.bound_session,
       resume_enabled: row.enabled,
       routing_paused: row.routing_paused,
+      pause_kind: row.pause_kind,
+      retry_after: row.retry_after,
     });
     return { id: Number(row.id), taskId: Number(row.task_id), owner: { id: String(row.owner), name: String(row.owner_name) },
       requester: { id: String(row.assignee), name: String(row.requester_name) }, action: String(row.action), expectedResult: String(row.expected_result),
@@ -1429,13 +1560,16 @@ export class HandoffStore {
       if (event.kind === "complete") {
         task.block = null;
         task.deliveryId = event.data.deliveryId ? String(event.data.deliveryId) : undefined;
-        task.state = "completed"; task.commit = String(event.data.commit); task.summary = String(event.data.summary);
+        task.state = "completed";
+        task.commit = event.data.commit ? String(event.data.commit) : null;
+        task.artifactRef = event.data.artifactRef ? String(event.data.artifactRef) : undefined;
+        task.summary = String(event.data.summary);
       }
       if (event.kind === "close") { task.state = "closed"; task.reviewNote = String(event.data.note); }
       if (event.kind === "cancel") { task.state = "cancelled"; task.block = null; task.cancellation = { actor: event.actor, reason: String(event.data.reason), at: event.at }; }
       if (event.kind === "integration") { task.integration = event.data as unknown as HandoffTask["integration"]; task.requiresIntegration = true; }
       if (event.kind === "reopen") {
-        task.integration = null; task.deliveryId = undefined;
+        task.integration = null; task.deliveryId = undefined; task.artifactRef = undefined;
         task.state = "open"; task.block = null; task.commit = null; task.summary = null; task.reviewNote = null;
         task.items.forEach((item) => { item.checked = false; });
       }
@@ -1684,15 +1818,18 @@ export class HandoffStore {
     });
   }
 
-  complete(id: number, actor: string, commit: string, summary: string, deliveryId?: string): HandoffTask {
+  complete(id: number, actor: string, commit: string | null, summary: string, deliveryId?: string, artifactRef?: string): HandoffTask {
     text(summary, "Completion summary", 4000);
-    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw new Error("A full Git commit hash is required");
-    return this.update(id, actor, "complete", { commit, summary, ...(deliveryId ? { deliveryId } : {}) }, (task) => {
+    if (commit !== null && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw new Error("A full Git commit hash is required");
+    if (artifactRef !== undefined) text(artifactRef, "Artifact reference", 512);
+    return this.update(id, actor, "complete", { commit, summary, ...(deliveryId ? { deliveryId } : {}), ...(artifactRef ? { artifactRef } : {}) }, (task) => {
       if (task.assignee.id !== actor) throw new Error("Only the assignee can complete this task");
-      if (task.state === "completed" && task.commit === commit && task.summary === summary) return false;
+      if (commit === null && task.requiresIntegration) throw new Error("Code tasks (requiresIntegration=true) require a real Git commit hash");
+      if (task.state === "completed" && task.commit === commit && task.summary === summary && task.artifactRef === artifactRef) return false;
       if (task.state !== "open" || task.items.some((item) => !item.checked)) throw new Error("Check every item before completing an open task");
       if (task.block) throw new Error("Recheck dependencies and unblock the task before completing it");
       if (deliveryId) {
+        if (!commit) throw new Error("Delivery snapshot requires a commit hash");
         const delivery = this.db.prepare('SELECT d.tip,w.owner FROM handoff_deliveries d JOIN handoff_workspaces w ON w.id=d.workspace_id WHERE d.id=?').get(deliveryId);
         if (!delivery || delivery.tip !== commit || delivery.owner !== actor) throw new Error('Delivery snapshot must match this side and commit');
       }
@@ -1700,15 +1837,16 @@ export class HandoffStore {
     });
   }
 
-  closeTask(id: number, actor: string, reviewedCommit: string, note: string): HandoffTask {
+  closeTask(id: number, actor: string, reviewedCommit: string | null, note: string): HandoffTask {
     text(note, "Review note", 4000);
     const data: Record<string, unknown> = { commit: reviewedCommit, note };
     return this.update(id, actor, "close", data, (task) => {
-      if (task.commit !== reviewedCommit) throw new Error("Reviewed commit must match the completed commit");
+      if (task.state === "cancelled") throw new Error("Cannot close a cancelled task");
+      if ((task.commit ?? null) !== (reviewedCommit ?? null)) throw new Error("Reviewed commit must match the completed commit");
       if (task.state === "closed") return false;
       if (task.state !== "completed") throw new Error("The assignee must complete the task before review closure");
       if (task.requiresIntegration) {
-        if (task.integration?.state !== "pushed" || task.integration.commit !== reviewedCommit || !task.integration.mainCommit) throw new Error("Integrate and push the reviewed commit before closing this code task");
+        if (!reviewedCommit || task.integration?.state !== "pushed" || task.integration.commit !== reviewedCommit || !task.integration.mainCommit) throw new Error("Integrate and push the reviewed commit before closing this code task");
         data.mainCommit = task.integration.mainCommit;
         data.jobId = task.integration.jobId;
       }

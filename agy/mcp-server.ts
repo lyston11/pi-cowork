@@ -4,6 +4,8 @@ import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { resolveChannel, type ChannelInfo } from "../channel.ts";
 import { HandoffStore } from "../store.ts";
+import { runBoardSideAction } from "../board-side-actions.ts";
+import { readBoardBranchPlan } from "../board-branch-actions.ts";
 import { IntegrationWorker, integrationRepository } from "../integration.ts";
 import { WorkspaceLedger } from "../workspaces.ts";
 import { installCoworkRules } from "../instructions.ts";
@@ -11,6 +13,8 @@ import { formatResumeMessage } from "../resume.ts";
 import { HANDOFF_EXTENSION_VERSION, type Side } from "../types.ts";
 import {
   createCoworkTools,
+  describeSideClient,
+  inferSideClientKind,
   isCoworkEnabled,
   resolveSideIdentity,
   runGit,
@@ -19,7 +23,14 @@ import {
   type CoworkToolSpec,
 } from "../tools.ts";
 import { toWslPath } from "./paths.ts";
-import { listActiveAgySides, listKnownChannels, loadAgyLastContext, saveAgyLastContext, type AgyLastContext } from "./board-state.ts";
+import {
+  listActiveAgySides,
+  listKnownChannels,
+  loadAgyConversationMeta,
+  loadAgyLastContext,
+  saveAgyLastContext,
+  type AgyLastContext,
+} from "./board-state.ts";
 
 export const BOARD_APP_URI = "ui://cowork/board.html";
 const BOARD_APP_MIME = "text/html;profile=mcp-app";
@@ -105,9 +116,6 @@ const APP_ONLY_META = { ui: { visibility: ["app"] } };
 
 const BOARD_ENTRYPOINT_META = {
   ui: { resourceUri: BOARD_APP_URI },
-  "com.google.antigravity/ui": {
-    entrypoints: [{ type: "aux_pane", title: "Pi CoWork" }],
-  },
 };
 
 export class CoworkMcpServer {
@@ -194,6 +202,7 @@ export class CoworkMcpServer {
             cwd: Type.Optional(Type.String()),
             channelId: Type.Optional(Type.String()),
             sideId: Type.Optional(Type.String()),
+            conversationId: Type.Optional(Type.String()),
             scope: Type.Optional(Type.Union([Type.Literal("own"), Type.Literal("project")])),
             sort: Type.Optional(Type.Union([Type.Literal("pending"), Type.Literal("reviewed"), Type.Literal("id")])),
             sideScope: Type.Optional(Type.Union([Type.Literal("current"), Type.Literal("history")])),
@@ -208,7 +217,7 @@ export class CoworkMcpServer {
       {
         name: "cowork_app_branches",
         description: "App-only human UI query for branch reconciliation, archive refs, remote branches, and local main status.",
-        inputSchema: toMcpJsonSchema(Type.Object({ cwd: Type.Optional(Type.String()), sideId: Type.Optional(Type.String()) }), false),
+        inputSchema: toMcpJsonSchema(Type.Object({ cwd: Type.Optional(Type.String()), channelId: Type.Optional(Type.String()), sideId: Type.Optional(Type.String()), conversationId: Type.Optional(Type.String()) }), false),
         _meta: APP_ONLY_META,
       },
       {
@@ -219,6 +228,7 @@ export class CoworkMcpServer {
             cwd: Type.Optional(Type.String()),
             channelId: Type.Optional(Type.String()),
             sideId: Type.Optional(Type.String()),
+            conversationId: Type.Optional(Type.String()),
             action: Type.Union([
               Type.Literal("toggle_auto"),
               Type.Literal("rename_side"),
@@ -246,7 +256,7 @@ export class CoworkMcpServer {
       {
         name: "cowork_app_poll_resume",
         description: "App-only poll for pending resume events for the current Antigravity side when auto-push is enabled in the side pane.",
-        inputSchema: toMcpJsonSchema(Type.Object({ cwd: Type.Optional(Type.String()), sideId: Type.Optional(Type.String()) }), false),
+        inputSchema: toMcpJsonSchema(Type.Object({ cwd: Type.Optional(Type.String()), channelId: Type.Optional(Type.String()), sideId: Type.Optional(Type.String()), conversationId: Type.Optional(Type.String()) }), false),
         _meta: APP_ONLY_META,
       },
     ];
@@ -339,7 +349,7 @@ export class CoworkMcpServer {
     return disk.updatedAt >= this.lastContext.updatedAt ? disk : this.lastContext;
   }
 
-  private resolveUiContext(input: { cwd?: string; channelId?: string; sideId?: string; rememberChannel?: boolean }): {
+  private resolveUiContext(input: { cwd?: string; channelId?: string; sideId?: string; conversationId?: string; rememberChannel?: boolean }): {
     managed: ManagedChannel | null;
     cwd: string;
     conversationId: string;
@@ -350,6 +360,7 @@ export class CoworkMcpServer {
     const persisted = this.latestContext();
     const explicitCwd = typeof input.cwd === "string" && input.cwd.trim() ? resolve(toWslPath(input.cwd.trim())) : "";
     const explicitSideId = typeof input.sideId === "string" && input.sideId.trim() ? input.sideId.trim() : "";
+    const explicitConvId = typeof input.conversationId === "string" && input.conversationId.trim() ? input.conversationId.trim() : "";
 
     const lookupSide = (managed: ManagedChannel, fallbackConvId: string): Side | null => {
       if (explicitSideId) {
@@ -368,15 +379,56 @@ export class CoworkMcpServer {
       return null;
     };
 
+    // Per-conversation resolution (UI Sidecar passes window.sidecar.conversationId):
+    // Always resolve that exact conversation's bound channel and side without sharing global lastContext.
+    if (explicitConvId && !input.channelId) {
+      const trackedMatch = listActiveAgySides().find((s) => s.conversationId === explicitConvId);
+      const orderedChannels = trackedMatch
+        ? [
+            ...channels.filter((c) => c.id === trackedMatch.channelId),
+            ...channels.filter((c) => c.id !== trackedMatch.channelId),
+          ]
+        : channels;
+      let historicalHit: { managed: ManagedChannel; entry: (typeof channels)[number]; side: Side } | null = null;
+      for (const entry of orderedChannels) {
+        const managed = this.ensureManagedChannel({ id: entry.id, name: entry.name, rootDir: entry.rootDir, source: "git" }, entry.repoPath);
+        const bound = managed.store.sessionSide(explicitConvId);
+        if (bound) {
+          const self = explicitSideId ? lookupSide(managed, explicitConvId) : bound;
+          return {
+            managed,
+            cwd: self?.worktree || explicitCwd || entry.repoPath || "",
+            conversationId: explicitConvId,
+            self,
+            channels,
+          };
+        }
+        if (!historicalHit) {
+          const hist = managed.store.historicalSessionSide(explicitConvId);
+          if (hist) historicalHit = { managed, entry, side: hist };
+        }
+      }
+      if (historicalHit && !explicitCwd) {
+        const self = explicitSideId ? lookupSide(historicalHit.managed, explicitConvId) : historicalHit.side;
+        return {
+          managed: historicalHit.managed,
+          cwd: self?.worktree || historicalHit.entry.repoPath || "",
+          conversationId: explicitConvId,
+          self,
+          channels,
+        };
+      }
+    }
+
     if (input.channelId && !explicitCwd) {
       const entry = channels.find((c) => c.id === input.channelId);
       if (entry) {
         const managed = this.ensureManagedChannel({ id: entry.id, name: entry.name, rootDir: entry.rootDir, source: "git" }, entry.repoPath);
-        const conversationId = persisted?.channelId === entry.id ? persisted.conversationId : "";
+        const conversationId = explicitConvId || (persisted?.channelId === entry.id ? persisted.conversationId : "");
         const self = lookupSide(managed, conversationId);
-        const resolvedConvId = self?.sessionId ?? conversationId;
+        const resolvedConvId = explicitConvId || self?.sessionId || conversationId;
         const cwd = persisted?.channelId === entry.id ? persisted.cwd : (self?.worktree ?? entry.repoPath ?? "");
-        if (input.rememberChannel && cwd) {
+        if (input.rememberChannel && cwd && !explicitConvId) {
           this.recordContext({
             conversationId: resolvedConvId,
             sideId: self?.id,
@@ -392,19 +444,29 @@ export class CoworkMcpServer {
     const candidateCwd = explicitCwd || persisted?.cwd || "";
     if (candidateCwd && isCoworkEnabled(candidateCwd)) {
       const managed = this.ensureChannel(candidateCwd);
-      const conversationId = persisted?.channelId === managed.channel.id || !persisted?.channelId ? (persisted?.conversationId ?? "") : "";
+      const conversationId = explicitConvId || (persisted?.channelId === managed.channel.id || !persisted?.channelId ? (persisted?.conversationId ?? "") : "");
       const self = lookupSide(managed, conversationId);
-      return { managed, cwd: candidateCwd, conversationId: self?.sessionId ?? conversationId, self, channels };
+      const resolvedConvId = explicitConvId || self?.sessionId || conversationId;
+      if (input.rememberChannel && self && !explicitConvId) {
+        this.recordContext({
+          conversationId: resolvedConvId,
+          sideId: self.id,
+          cwd: self.worktree || candidateCwd,
+          channelId: managed.channel.id,
+          channelRootDir: managed.channel.rootDir,
+        });
+      }
+      return { managed, cwd: candidateCwd, conversationId: resolvedConvId, self, channels };
     }
 
     if (channels.length > 0) {
       const fallback = channels[0];
       const managed = this.ensureManagedChannel({ id: fallback.id, name: fallback.name, rootDir: fallback.rootDir, source: "git" }, fallback.repoPath);
-      const self = lookupSide(managed, "");
-      return { managed, cwd: self?.worktree ?? fallback.repoPath ?? "", conversationId: self?.sessionId ?? "", self, channels };
+      const self = lookupSide(managed, explicitConvId);
+      return { managed, cwd: self?.worktree ?? fallback.repoPath ?? "", conversationId: explicitConvId || (self?.sessionId ?? ""), self, channels };
     }
 
-    return { managed: null, cwd: candidateCwd, conversationId: persisted?.conversationId ?? "", self: null, channels };
+    return { managed: null, cwd: candidateCwd, conversationId: explicitConvId || (persisted?.conversationId ?? ""), self: null, channels };
   }
 
   private async handleBoardTool(rawArgs: Record<string, unknown> | undefined) {
@@ -488,6 +550,7 @@ export class CoworkMcpServer {
       cwd: typeof input.cwd === "string" ? input.cwd : undefined,
       channelId: typeof input.channelId === "string" ? input.channelId : undefined,
       sideId: typeof input.sideId === "string" ? input.sideId : undefined,
+      conversationId: typeof input.conversationId === "string" ? input.conversationId : undefined,
       rememberChannel: input.rememberChannel === true,
     });
 
@@ -525,9 +588,12 @@ export class CoworkMcpServer {
         after = curPage.nextAfter;
       }
 
-      const detectClientKind = (side: Side): "antigravity" | "pi" => {
-        const expectedAgyId = `pi_${createHash("sha256").update(`agy:${side.sessionId}`).digest("hex").slice(0, 24)}`;
-        return side.id === expectedAgyId ? "antigravity" : "pi";
+      const convMeta = loadAgyConversationMeta();
+      const resolveConversationTitle = (sessionId: string): string | undefined => {
+        const meta = convMeta[sessionId];
+        if (!meta) return undefined;
+        const text = (meta.title || meta.summary || meta.lastPrompt || "").trim();
+        return text || undefined;
       };
 
       const enrichSide = (s: Side, isCurrent: boolean) => {
@@ -537,14 +603,30 @@ export class CoworkMcpServer {
         // or the Pi process later ran cowork_takeover onto another side.
         const alive = isCurrent && !info.side.removedAt && isPidAlive(info.side.pid);
         const routingPaused = isCurrent && !info.side.removedAt && Boolean(info.autoResume?.routingPaused);
-        const clientKind = detectClientKind(info.side);
+        const client = describeSideClient(info.side);
+        const supportsAutoResume = client.clientKind !== "desktop";
+        const conversationTitle = client.clientKind === "antigravity" ? resolveConversationTitle(info.side.sessionId) : undefined;
+        const conversationRunState = client.clientKind === "antigravity" ? convMeta[info.side.sessionId]?.runState : undefined;
         return {
           ...info,
+          autoResume: {
+            ...info.autoResume,
+            enabled: supportsAutoResume && Boolean(info.autoResume?.enabled),
+            supported: supportsAutoResume,
+          },
           current: isCurrent,
           alive,
           routingPaused,
           availability,
-          clientKind,
+          supportsAutoResume,
+          capabilities: client.capabilities,
+          clientKind: client.clientKind,
+          clientLabel: client.clientLabel,
+          clientShortTag: client.clientShortTag,
+          sessionLabel: client.sessionLabel,
+          sessionTag: client.sessionTag,
+          ...(conversationTitle ? { conversationTitle } : {}),
+          ...(conversationRunState ? { conversationRunState } : {}),
         };
       };
 
@@ -585,8 +667,13 @@ export class CoworkMcpServer {
         id: e.side.id,
         name: e.side.name,
         clientKind: e.clientKind,
+        clientLabel: e.clientLabel,
+        clientShortTag: e.clientShortTag,
+        sessionTag: e.sessionTag,
+        ...(e.conversationTitle ? { conversationTitle: e.conversationTitle } : {}),
         alive: e.alive,
-        autoResumeEnabled: Boolean(e.autoResume?.enabled),
+        autoResumeEnabled: e.supportsAutoResume && Boolean(e.autoResume?.enabled),
+        supportsAutoResume: e.supportsAutoResume,
         routingPaused: e.routingPaused,
         availability: e.availability,
         isSelf: self?.id === e.side.id,
@@ -602,6 +689,10 @@ export class CoworkMcpServer {
               e.side.name.toLowerCase().includes(q)
               || e.side.id.toLowerCase().includes(q)
               || e.side.sessionId.toLowerCase().includes(q)
+              || e.sessionTag.toLowerCase().includes(q)
+              || e.clientLabel.toLowerCase().includes(q)
+              || e.clientShortTag.toLowerCase().includes(q)
+              || (e.conversationTitle ?? "").toLowerCase().includes(q)
               || e.clientKind.includes(q),
             )
           : currentEntries;
@@ -611,11 +702,16 @@ export class CoworkMcpServer {
         sides = histPage.sides.map((s) => enrichSide(s, false));
       }
 
+      const selfConversationTitle = self && inferSideClientKind(self) === "antigravity"
+        ? resolveConversationTitle(self.sessionId)
+        : undefined;
+
       const payload = {
         cwd,
         channel: managed.channel,
         channels,
         self,
+        ...(selfConversationTitle ? { selfConversationTitle } : {}),
         scope: requestedScope,
         sort,
         sideScope,
@@ -643,12 +739,11 @@ export class CoworkMcpServer {
       if (!actor) throw new Error("当前频道尚无已登记侧。");
       const ledger = new WorkspaceLedger(store);
       try {
-        const report = await ledger.reconcile(cwd, actor);
-        const plan = await ledger.cleanupPlan(cwd, actor, report);
+        const plan = await readBoardBranchPlan(ledger, cwd, actor);
         const payload = {
           cwd,
           remote: plan.remote,
-          localMainStatus: report.localMainStatus,
+          localMainStatus: plan.localMainStatus,
           summary: plan.summary,
           branches: plan.branches,
           archives: plan.archives,
@@ -666,68 +761,9 @@ export class CoworkMcpServer {
 
     if (name === "cowork_app_action") {
       const action = String(input.action ?? "");
-      if (action === "toggle_auto") {
-        const targetId = typeof input.targetId === "string" && input.targetId.trim() ? input.targetId.trim() : self?.id;
-        if (!targetId) throw new Error("未指定要暂停或继续的协作侧。");
-        const target = store.sideForHumanUi(targetId).side;
-        const enabled = Boolean(input.enabled);
-        const pauseReason = typeof input.reason === "string" && input.reason.trim() ? input.reason.trim() : "用户在看板暂停该侧执行";
-        store.setResumeEnabled(target.id, enabled, enabled ? null : pauseReason, true);
-        const payload = { ok: true, targetId: target.id, targetName: target.name, autoResume: store.resumeStatus(target.id) };
-        return { content: [{ type: "text" as const, text: JSON.stringify(payload) }], structuredContent: payload };
-      }
-      if (action === "rename_side") {
-        if (!self) throw new Error("未绑定当前 Antigravity 会话侧。");
-        const nextName = String(input.name ?? "").trim();
-        if (!nextName || nextName.length > 80 || /[\x00-\x1f\x7f]/.test(nextName)) throw new Error("侧名无效");
-        store.register({ ...self, name: nextName });
-        const payload = { ok: true, name: nextName };
-        return { content: [{ type: "text" as const, text: JSON.stringify(payload) }], structuredContent: payload };
-      }
-      if (action === "archive_side") {
-        const actor = self ?? store.sidePage({ scope: "current", limit: 1 }).sides[0];
-        if (!actor) throw new Error("没有可用的操作侧");
-        const targetId = String(input.targetId ?? "");
-        const expectedSessionId = String(input.expectedSessionId ?? "");
-        const reason = String(input.reason ?? "User archived side from Pi CoWork board");
-        const removed = store.removeSide(actor, targetId, expectedSessionId, reason);
-        const payload = { ok: true, removed };
-        return { content: [{ type: "text" as const, text: JSON.stringify(payload) }], structuredContent: payload };
-      }
-      if (action === "restore_side") {
-        const actor = self ?? store.sidePage({ scope: "current", limit: 1 }).sides[0];
-        if (!actor) throw new Error("没有可用的当前绑定操作侧");
-        const targetId = String(input.targetId ?? "");
-        const reason = typeof input.reason === "string" && input.reason.trim()
-          ? input.reason.trim()
-          : "User restored archived side from Pi CoWork board";
-        const restored = store.restoreSide(actor, targetId, reason);
-        const payload = { ok: true, restored };
-        return { content: [{ type: "text" as const, text: JSON.stringify(payload) }], structuredContent: payload };
-      }
-      if (action === "archive_sides_batch") {
-        const actor = self ?? store.sidePage({ scope: "current", limit: 1 }).sides[0];
-        if (!actor) throw new Error("没有可用的当前绑定操作侧");
-        const sideIds = Array.isArray(input.sideIds) ? input.sideIds.map((v) => String(v)) : [];
-        const reason = typeof input.reason === "string" && input.reason.trim()
-          ? input.reason.trim()
-          : "User batch-archived selected sides from Pi CoWork board";
-        const result = store.archiveSidesByIds(actor, sideIds, reason);
-        const payload = { ok: true, ...result };
-        return { content: [{ type: "text" as const, text: JSON.stringify(payload) }], structuredContent: payload };
-      }
-      if (action === "archive_history_batch") {
-        const actor = self ?? store.sidePage({ scope: "current", limit: 1 }).sides[0];
-        if (!actor) throw new Error("没有可用的当前绑定操作侧");
-        const query = typeof input.query === "string" ? input.query.trim() : "";
-        const reason = typeof input.reason === "string" && input.reason.trim()
-          ? input.reason.trim()
-          : "User batch-archived inactive historical sides from Pi CoWork board";
-        const excludeIds = listActiveAgySides()
-          .filter((s) => s.channelId === managed.channel.id)
-          .map((s) => s.sideId);
-        const result = store.archiveHistoryBatch(actor, { query, excludeIds, reason });
-        const payload = { ok: true, ...result };
+      if (action !== "sync_main" && action !== "cleanup_branches") {
+        const payload = runBoardSideAction(store, input, self, () => listActiveAgySides()
+          .filter(side => side.channelId === managed.channel.id).map(side => side.sideId));
         return { content: [{ type: "text" as const, text: JSON.stringify(payload) }], structuredContent: payload };
       }
       if (action === "sync_main") {

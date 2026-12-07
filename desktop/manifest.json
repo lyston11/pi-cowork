@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "pi.cowork",
+  "name": "Pi CoWork",
+  "version": "5.4.13",
+  "description": "CoWork boards and session-bound task handoffs for local and SSH workspaces.",
+  "main": "main.cjs",
+  "permissions": ["agent.extension", "ui.view", "fs.read"],
+  "fs": { "read": { "root": "workspace", "scope": [".pi-cowork-board.json"] } },
+  "contributes": {
+    "agentExtensions": ["runtime/desktop.ts"],
+    "views": [{ "id": "board", "title": { "en": "CoWork Board", "zh-CN": "CoWork 看板" }, "icon": "workflow", "entry": "renderer/index.html", "order": 30 }],
+    "commands": [{ "id": "pi.cowork.openBoard", "title": "打开 CoWork 看板" }]
+  },
+  "engines": { "piDesktop": ">=0.23.0" }
+}

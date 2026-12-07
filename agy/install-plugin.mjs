@@ -14,10 +14,21 @@ function argValue(argv, flag) {
 }
 
 const argv = process.argv.slice(2);
+const targetPlatform = argValue(argv, "--platform") || process.platform;
+const useWslBridge = targetPlatform === "win32";
 const wslDistro = argValue(argv, "--distro") || process.env.PI_COWORK_WSL_DISTRO || "Ubuntu";
-const wslRepoRoot = argValue(argv, "--wsl-root") || process.env.PI_COWORK_WSL_ROOT || "/home/edy/projects/pi-cowork";
+const wslRepoRoot = argValue(argv, "--wsl-root") || process.env.PI_COWORK_WSL_ROOT || (useWslBridge ? "/home/edy/projects/pi-cowork" : repoRoot);
 const pluginsBase = argValue(argv, "--plugins-dir") || join(homedir(), ".gemini", "config", "plugins");
 const targetDir = resolve(argValue(argv, "--target") || join(pluginsBase, "pi-cowork"));
+const runNodePath = `${wslRepoRoot}/agy/run-node.sh`;
+
+function quoteShellArg(value) {
+  return /[^A-Za-z0-9_./:-]/.test(value) ? `'${value.replace(/'/g, `'\\''`)}'` : value;
+}
+
+const hookCommand = useWslBridge
+  ? "node ./hook-bridge.mjs"
+  : `${quoteShellArg(runNodePath)} ./hook-bridge.mjs`;
 
 const pluginManifest = {
   name: "pi-cowork",
@@ -35,16 +46,21 @@ const pluginManifest = {
 
 const mcpConfig = {
   mcpServers: {
-    "pi-cowork": {
-      command: "wsl.exe",
-      args: [
-        "-d",
-        wslDistro,
-        "--exec",
-        `${wslRepoRoot}/agy/run-node.sh`,
-        `${wslRepoRoot}/agy/mcp-server.ts`,
-      ],
-    },
+    "pi-cowork": useWslBridge
+      ? {
+          command: "wsl.exe",
+          args: [
+            "-d",
+            wslDistro,
+            "--exec",
+            runNodePath,
+            `${wslRepoRoot}/agy/mcp-server.ts`,
+          ],
+        }
+      : {
+          command: runNodePath,
+          args: [`${wslRepoRoot}/agy/mcp-server.ts`],
+        },
   },
 };
 
@@ -53,14 +69,14 @@ const hooksConfig = {
     SessionStart: [
       {
         type: "command",
-        command: "node ./hook-bridge.mjs",
+        command: hookCommand,
         timeout: 20,
       },
     ],
     PreInvocation: [
       {
         type: "command",
-        command: "node ./hook-bridge.mjs",
+        command: hookCommand,
         timeout: 15,
       },
     ],
@@ -70,7 +86,7 @@ const hooksConfig = {
         hooks: [
           {
             type: "command",
-            command: "node ./hook-bridge.mjs",
+            command: hookCommand,
             timeout: 10,
           },
         ],
@@ -79,7 +95,7 @@ const hooksConfig = {
     Stop: [
       {
         type: "command",
-        command: "node ./hook-bridge.mjs",
+        command: hookCommand,
         timeout: 30,
       },
     ],
@@ -100,46 +116,46 @@ name: pi-cowork
 description: Collaborate with Pi sessions via Pi CoWork (cowork_* MCP tools, cross-side task delegation, commit review, serial origin/main integration, workspace reconciliation, and reactive background event resume). Activate when working in a repository with pi-cowork enabled or when coordinating tasks with Pi agents.
 ---
 
-# Pi CoWork Collaboration Guide (Antigravity Side)
+# Pi CoWork (Antigravity Side)
 
-This plugin connects the current Antigravity conversation as a first-class **Side** in the repository's \`pi-cowork\` channel, sharing the same WSL SQLite database (\`~/.pi/agent/state/pi-handoff/\`) and Git delivery refs (\`refs/pi-cowork/*\`) with all live \`Pi\` processes.
+Connects this Antigravity conversation as a first-class **Side** sharing the repository's WSL SQLite channel (\`~/.pi/agent/state/pi-handoff/\`) and Git delivery refs (\`refs/pi-cowork/*\`).
 
-## 1. Repository Opt-In
+## Opt-In & Identity
+- Only active in repos with \`git config --local pi-cowork.enabled true\`.
+- \`PreToolUse\` hook auto-injects \`__agySession\`; omit it on all \`cowork_*\` calls.
+- Name this side with \`cowork_identity({ name })\`. Check peers and \`supportsAutoResume\` via \`cowork_sides\`.
 
-\`pi-cowork\` only activates in Git repositories explicitly enabled by the user:
+## Core Loop
+1. Start & end each turn with \`cowork_list({ activeOnly: true })\`; read targets with \`cowork_read\` or \`cowork_action({ operation: "read" })\`.
+2. Code tasks (\`requiresIntegration: true\`): isolate in a task worktree via \`cowork_workspace({ action: "select" })\`, submit commit via \`cowork_complete\`, integrate via \`cowork_integrate\`, then \`cowork_close\`.
+3. Non-code / review / research tasks (\`requiresIntegration: false\`): may complete with \`commit\` or with \`artifactRef\` only, then \`cowork_close\`.
+4. Visual board: open **+** → **Pi CoWork** in the side pane (native UI Sidecar auto-bound to this conversation), or call \`cowork_board\` inline.
 
-\`\`\`bash
-git -C /path/to/repo config --local pi-cowork.enabled true
-\`\`\`
-
-Never enable \`pi-cowork.enabled\` on an unrelated repository without explicit user authorization.
-
-## 2. Identity & Core Workflow
-
-- **Identity Binding**: Your \`conversationId\` and WSL \`cwd\` are automatically bound by the plugin's \`PreToolUse\` hook via \`__agySession\`. **Omit \`__agySession\`** when calling \`cowork_*\` tools.
-- **Set Role Name**: Call \`cowork_identity({ name: "架构" })\` (or another role name) to make this Antigravity side easy to recognize in \`/cowork sides\`.
-- **Start & End Check**:
-  1. Call \`cowork_list({ activeOnly: true })\` and follow \`nextBefore\` across pages.
-  2. Call \`cowork_read({ id })\` for event targets, dependencies, and new/changed actionable tasks.
-  3. To delegate to a \`Pi\` side: call \`cowork_sides\` first to verify the exact \`id\`, then call \`cowork_create({ to: "<sideId>", subject, body, items, refs })\`. Omit \`to\` for your own local tasks.
-  4. For code deliveries: register the task worktree with \`cowork_workspace({ action: "register", tasks: [id] })\`, check items via \`cowork_check\`, and freeze the delivery commit with \`cowork_complete\`.
-  5. When reviewing a peer \`Pi\` delivery: inspect the actual \`reviewedBase..commit\` git diff, verify/configure \`cowork_integration_policy\`, queue serial merge/checks/push via \`cowork_integrate\`, and close with \`cowork_close\` once \`integration.state === "pushed"\`.
-
-- **Visual Side-Pane Board (MCP App)**: Call \`cowork_board({ view: "tasks" | "sides" | "branches" })\` or click **+** → **Pi CoWork** in Antigravity's side pane to open the interactive task board, side manager, branch closeout viewer, and optional live auto-push toggle. Project-wide views are restricted to app-only tools (\`visibility: ["app"]\`) and never leaked into model context.
-
-## 3. Automatic Event Resume (Zero-Occupation Background Sidecar)
-
-- **No Blocking Waits**: When all currently actionable work is done and you are waiting on peer \`Pi\` sides (task deliveries, \`cowork_action\` results, \`cowork_wait_result\` files, or \`cowork_integrate\` pushes), **simply end your turn cleanly so this conversation returns to \`RUN_STATE_IDLE\`**. Do **NOT** hold the conversation busy with a background \`wait-resume.ts\` shell command or polling loop.
-- **Background Sidecar Push (\`pi-cowork/cowork_resume\`)**: The bundled \`Pi CoWork Auto-Resume\` sidecar watches all enabled \`handoff.sqlite\` channels in WSL and pushes \`CoWork 事件定向续跑\` into idle conversations via Antigravity's official \`agentapi send-message\`, matching Pi's \`EventResume\` 1:1.
-- **Turn-End Safeguard (\`Stop\` Hook)**: Canceling (\`Esc\`) or model errors automatically pause auto-resume (\`cowork_auto({ enabled: true })\` restores it). If the sidecar is not enabled, \`Stop\` hook still handles in-turn arrivals automatically.
+## Auto-Resume
+- When waiting on peers, \`cowork_wait_result\`, or \`cowork_integrate\`, **end your turn cleanly**. Never block the session with \`wait-resume.ts\` or polling.
+- The bundled Sidecar (\`pi-cowork/cowork_resume\`) automatically pushes enriched events via \`agentapi send-message\` when idle; transient model errors recover automatically after cooldown, while manual pause / cancel is restored via \`cowork_auto({ enabled: true })\`.
 `;
 
 const sidecarManifest = {
-  display_name: "Pi CoWork Auto-Resume",
-  description: "Watches enabled pi-cowork SQLite channels in WSL and wakes idle Antigravity conversations via agentapi send-message when peer Pi sides deliver, reply, block, or finish integration.",
-  command: "node",
+  display_name: "Pi CoWork",
+  description: "Pi CoWork live side-pane board (auto-bound to each conversation) and background auto-resume daemon over shared SQLite channels.",
+  command: useWslBridge ? "node" : runNodePath,
   args: ["resume-sidecar.mjs"],
   restart_policy: "always",
+  has_web_ui: true,
+  agent_permissions: {
+    allows_user_interactions: false,
+  },
+  ui_config: {
+    display_name: "Pi CoWork",
+    views: [
+      {
+        entrypoint: "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        path: "/",
+        title: "Pi CoWork",
+      },
+    ],
+  },
 };
 
 const pluginReadme = `# Pi CoWork Plugin for Antigravity
@@ -177,6 +193,10 @@ try {
   writeFileSync(join(stagingDir, "hook-bridge.mjs"), bridgeTemplate, "utf8");
   writeFileSync(join(stagingDir, "sidecars", "cowork_resume", "sidecar.json"), `${JSON.stringify(sidecarManifest, null, 2)}\n`, "utf8");
   writeFileSync(join(stagingDir, "sidecars", "cowork_resume", "resume-sidecar.mjs"), sidecarScriptTemplate, "utf8");
+  const boardSidecarSrc = join(agyDir, "board-sidecar.html");
+  if (existsSync(boardSidecarSrc)) {
+    cpSync(boardSidecarSrc, join(stagingDir, "sidecars", "cowork_resume", "board-sidecar.html"));
+  }
   writeFileSync(join(stagingDir, "assets", "logo.svg"), logoSvg, "utf8");
   writeFileSync(join(stagingDir, "skills", "pi-cowork", "SKILL.md"), skillMarkdown, "utf8");
   writeFileSync(join(stagingDir, "README.md"), pluginReadme, "utf8");

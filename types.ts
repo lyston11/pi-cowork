@@ -1,6 +1,15 @@
 export const HANDOFF_EXTENSION_VERSION = "5.4.13";
 
 export type SideAvailability = "available" | "paused" | "offline" | "archived";
+export type PauseKind = "manual" | "abort" | "error";
+
+export interface SideClientCapabilities {
+  autoResume: boolean;
+  worktrees: boolean;
+  integration: boolean;
+  blocking: boolean;
+  sshBridge: boolean;
+}
 
 export interface Side {
   id: string;
@@ -12,6 +21,8 @@ export interface Side {
   removedAt?: string;
   availability?: SideAvailability;
   pauseReason?: string | null;
+  transientCooldown?: boolean;
+  retryAfter?: string | null;
 }
 
 export type TaskPriority = "urgent" | "high" | "normal" | "low";
@@ -87,6 +98,7 @@ export interface HandoffTask {
   deliveryId?: string;
   delivery?: { id: string; workspaceId: string; base: string; tip: string; tree: string; commits: string[]; files: string[]; digest: string };
   commit: string | null;
+  artifactRef?: string;
   summary: string | null;
   reviewNote: string | null;
   requiresIntegration: boolean;
@@ -111,6 +123,12 @@ export interface CreateInput {
 export interface IntegrationCheck {
   command: string;
   args: string[];
+  testOnly?: boolean; // Omitted legacy checks stay mandatory unless reviewed and classified.
+}
+
+export interface DirectRelease {
+  userRequest: string;
+  skipTests: number[]; // 1-based positions in the exact approved policy revision.
 }
 
 export interface TaskIntegration {
@@ -119,6 +137,7 @@ export interface TaskIntegration {
   deliveryId?: string;
   targetKey?: string;
   policyRevision?: string;
+  directRelease?: DirectRelease;
   approvedCommits?: string[];
   jobId: string;
   state: "queued" | "running" | "blocked" | "pushed";

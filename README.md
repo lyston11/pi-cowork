@@ -58,6 +58,27 @@ git -C /path/to/project config --local pi-cowork.enabled true
 
 更新源码并重新安装后，已有 Pi 仍需 `/reload`。安装器不会替换其他进程已经加载到内存的代码。
 
+### PI-Desktop
+
+PI-Desktop 使用独立插件入口，不会自动加载 `~/.pi/agent/extensions`。在源码根目录执行：
+
+```bash
+npm ci
+npm run build:desktop
+```
+
+在 **PI-Desktop → 插件市场 → 更多操作 → 加载本地插件** 中选择本项目的 `desktop/`，确认
+`agent.extension`、`ui.view` 和限定快照文件的 `fs.read` 权限。在目标仓库执行 `git config --local pi-cowork.enabled true`。
+打开项目会话，在右侧工作面板的 **＋ → CoWork 看板** 查看任务、参与方和分支，或在全局搜索中选择 **打开 CoWork 看板**。
+新启用的项目发一条消息后会建立频道。`/cowork` 打开本侧任务对话框，Agent 通过 `ToolSearch` 激活 `cowork_*` 工具。
+
+适配复用核心任务和 Git 集成逻辑，
+以 `ctx.cwd` 与 Desktop session ID 绑定项目和侧，不调用终端 UI。
+本地项目可在接收交接的会话执行 `/cowork resume`，将待处理事件加入该会话队列。
+SSH 项目启用交互发布器后，Desktop 会话可与远端 Pi 双向派单、回复和验收，并在侧栏按本侧身份筛选任务。
+同机、同用户、同状态目录才可与 CLI/Antigravity 互通，Windows 与 WSL 不会自动共享库。
+构建、命令、宿主限制及验证边界见 [Desktop 安装说明](desktop/README.md)。
+
 ## 整体架构与读写流程
 
 扩展加载在各 Pi 进程内部，没有独立通信服务。各进程通过同一项目的 SQLite 读写记录，不互相调用进程接口。
@@ -251,9 +272,13 @@ cowork_integrate({
 任务关闭只证明某次交付验收完成，不证明整个开发分支可以删除。
 
 ```text
-cowork_workspace({ action: "register", tasks: [任务编号] })
-cowork_reconcile({})
+cowork_workspace({ action: "select", tasks: [任务编号] })
+// 只有返回 new 才从 startCommit 建独立树，再 register 实际路径。
+// continue / reuse：直接使用 workspace.path 和 workspace.id。
 ```
+
+会话从项目主目录启动；同一侧优先复用自己的任务树，不限制侧数。续作沿用原登记；新任务接手空闲树时，只做安全快进，并用新登记固定新的交付起点，保留旧快照。若旧任务仍在验收、工作树有未提交文件或分支未合入，`select` 返回保留原因，独立任务可另开，不必等关单。
+本侧还有未绑定的代码任务时，自动清理最多预留一棵已合入、干净且空闲的任务树供下一单复用；没有这类待办时不预留。只清符合保护条件的本地检出，不删除远端分支或归档引用。
 
 Agent 在实施前登记本侧现有的任务工作树，保存侧、common-dir、路径、分支、可信起点和相关任务；不自动认领旧分支，不允许把 main 或 detached HEAD 登记为实施工作区。代码完成时，`cowork_complete` 自动保存不可变交付：`workspaceId`、base、tip、tree、全量提交范围、文件变更摘要及 digest，并通过 Git 私有 ref 固定提交。`cowork_read` 返回这份范围，审查方必须检查整个范围，入队时不能改用后续 HEAD 或缩小为某一个提交。纯审查和材料任务仍可不要求集成；完成和验收时都会保全精确提交到 `refs/pi-cowork/materials/`，保全不表示已合入 main。
 

@@ -5,7 +5,7 @@ import { HandoffStore, type HumanTaskSnapshot } from "./store.ts";
 import { actionLines, loadWithStatus, taskLines } from "./ui.ts";
 import { showSides } from "./side-panel.ts";
 import { showBranches } from "./branch-panel.ts";
-import { COWORK_RUNTIME_RULES, installCoworkRules } from "./instructions.ts";
+import { buildCoworkRuntimeRules, hasInstalledCoworkRules, installCoworkRules } from "./instructions.ts";
 import type { BlockerAction, HandoffTask, Side } from "./types.ts";
 import { resolveChannel } from "./channel.ts";
 import { WorkspaceLedger } from "./workspaces.ts";
@@ -88,7 +88,9 @@ export default function piCowork(pi: ExtensionAPI): void {
   pi.on("ui_prompt_start", () => { resume?.uiWaiting(true); });
   pi.on("ui_prompt_end", () => { resume?.uiWaiting(false); });
   pi.on("before_agent_start", (event) => {
-    event.systemPromptOptions.sections.pi_cowork = COWORK_RUNTIME_RULES;
+    event.systemPromptOptions.sections.pi_cowork = buildCoworkRuntimeRules("pi", {
+      hasAgentsRules: hasInstalledCoworkRules(cwd),
+    });
   });
 
   const renderResult = (result: any, options: { expanded: boolean }, theme: any) => ({

@@ -14,12 +14,18 @@
     "typebox": "1.3.27"
   },
   "pi": {
-    "extensions": ["./index.ts"]
+    "extensions": [
+      "./index.ts"
+    ]
   },
   "scripts": {
     "test": "node --test test/*.test.ts",
     "install:user": "node ./install.mjs",
     "install:agy": "node ./agy/install-plugin.mjs",
-    "build:agy-board": "npm --prefix agy/board-src run build"
+    "build:agy-board": "npm --prefix agy/board-src run build",
+    "build:desktop": "node ./desktop/build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
   }
 }
