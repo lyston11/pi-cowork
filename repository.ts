@@ -11,8 +11,12 @@ export function git(cwd: string, args: string[]): Promise<string> {
   return new Promise((done, fail) => execFile("git", args, { cwd, encoding: "utf8", timeout: 30000, maxBuffer: 16 * 1024 * 1024,
     env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } }, (error, out, stderr) => error ? fail(new Error(stderr || error.message)) : done(out.trim())));
 }
+/** Local repository identity: independent of remotes, canonical across symlink paths. */
+export function gitCommonDir(cwd: string): string {
+  return realpathSync(resolve(cwd, gitSync(cwd, ["rev-parse", "--git-common-dir"])));
+}
 export function integrationRepository(cwd: string): { repo: string; url: string; fingerprint: string; targetKey: string } {
-  const repo = realpathSync(resolve(cwd, gitSync(cwd, ["rev-parse", "--git-common-dir"])));
+  const repo = gitCommonDir(cwd);
   const anchor = gitSync(dirname(repo), ["--git-dir", repo, "rev-parse", "--is-bare-repository"]) === "true" ? repo : dirname(repo);
   const normalize = (value: string) => {
     if (value.startsWith("file://")) return realpathSync(fileURLToPath(value));

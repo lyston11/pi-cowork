@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readlinkSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { git, gitSync, integrationRepository } from "./repository.ts";
+import { git, gitSync, gitCommonDir, integrationRepository } from "./repository.ts";
 import type { IntegrationCheck } from "./types.ts";
 import type { HandoffStore } from "./store.ts";
 import { TaskCommitLedger } from "./task-commits.ts";
@@ -118,7 +118,7 @@ export class WorkspaceLedger {
   close() { this.db.close(); }
   async collectCommits(cwd: string, actor: string) {
     const errors: { workspaceId: string; reason: string }[] = [];
-    const repo = integrationRepository(cwd).repo;
+    const repo = gitCommonDir(cwd);
     for (const w of this.all(repo, actor).filter(w => w.state === 'active')) {
       try { await new TaskCommitLedger(this.db, this.store).scan(w); }
       catch (error) { errors.push({ workspaceId: w.id, reason: error instanceof Error ? error.message : String(error) }); }
@@ -473,7 +473,7 @@ export class WorkspaceLedger {
     const ref = `refs/pi-cowork/materials/${taskId}/${tip}`;
     const existing = await git(cwd, ['rev-parse', '--verify', ref]).catch(() => null);
     if (existing !== tip) await git(cwd, ['update-ref', ref, tip, '']);
-    const repo = gitSync(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+    const repo = gitCommonDir(cwd);
     const path = realpathSync(gitSync(cwd, ['rev-parse', '--show-toplevel']));
     const w = this.all(repo, task.assignee.id).find(w => w.state === 'active' && w.path === path && w.tasks.includes(taskId));
     new TaskCommitLedger(this.db, this.store).material(cwd, repo, task.assignee.id, taskId, tip, w);

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readdirSync, readFileSync, rmSync, renameSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -149,4 +149,43 @@ test('pushed integration records merge node without duplicating the work/deliver
     assert.deepEqual(rows.map(c => c.sourceKind), ['delivery', 'delivery', 'integration']);
     f.ledger.recordIntegration(f.repo, 'a', task.id, receipt.mainCommit!, d.id); assert.equal(f.rows().length, 3);
   } finally { await worker?.stop(); queue.close(); f.close(); }
+});
+
+
+test('local-only repositories do not report collection errors on ordinary task actions', async () => {
+  const f = fixture(); try {
+    f.git(f.repo, 'remote', 'remove', 'origin');
+    const task = f.task(false);
+    const check = await f.call('cowork_check', { id: task.id, item: 1, checked: true });
+    const reply = await f.call('cowork_reply', { id: task.id, message: 'local research', idempotencyKey: 'local-only' });
+    const block = await f.call('cowork_block', { id: task.id, reason: 'external result pending', waitingFor: 'external system', external: true });
+    f.store.unblock(task.id, 'b', 'result available');
+    const complete = await f.call('cowork_complete', { id: task.id, summary: 'local research complete', commit: f.base });
+    for (const result of [check, reply, block, complete]) assert.equal(result.details.commitCollectionErrors, undefined);
+    assert.deepEqual(f.store.taskCommits(task.id, 'b').map(c => c.commitOid), [f.base]);
+    // Existing registrations continue to scan locally even if their remote is later removed.
+    f.git(f.repo, 'remote', 'add', 'origin', f.remote);
+    const next = f.task(); await f.ledger.register(f.path, 'b', [next.id]);
+    f.git(f.repo, 'remote', 'remove', 'origin'); const oid = f.commit('local registered work');
+    assert.deepEqual(await f.ledger.collectCommits(f.repo, 'b'), []);
+    assert.deepEqual(f.store.taskCommits(next.id, 'b').map(c => c.commitOid), [oid]);
+  } finally { f.close(); }
+});
+
+test('symlinked common Git directory uses one canonical identity for scans, materials and integrations', async () => {
+  const f = fixture(); try {
+    const gitDir = join(f.repo, '.git'), storage = join(f.root, 'git-storage');
+    renameSync(gitDir, storage); symlinkSync(storage, gitDir, 'dir');
+    const task = f.task(false), w = await f.ledger.register(f.path, 'b', [task.id]);
+    assert.equal(w.repo, storage);
+    assert.notEqual(f.git(f.repo, 'rev-parse', '--git-common-dir'), storage, 'fixture exercises the relative, symlinked common-dir entry');
+    const first = f.commit('first via symlink'), last = f.commit('second via symlink');
+    assert.deepEqual(await f.ledger.collectCommits(f.repo, 'b'), []);
+    await f.ledger.preserveMaterial(f.path, 'b', task.id, last);
+    const commits = f.store.taskCommits(task.id, 'b');
+    assert.deepEqual(commits.map(c => c.commitOid), [first, last]);
+    assert.ok(commits.every(c => c.repo === storage && c.workspaceId === w.id && c.sourceKind === 'delivery'));
+    f.ledger.recordIntegration(f.repo, 'a', task.id, last);
+    assert.equal(f.store.taskCommits(task.id, 'a').at(-1)!.repo, storage);
+  } finally { f.close(); }
 });

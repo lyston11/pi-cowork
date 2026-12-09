@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { git, gitSync } from "./repository.ts";
+import { git, gitSync, gitCommonDir } from "./repository.ts";
 import type { HandoffStore } from "./store.ts";
 import type { Workspace, Delivery } from "./workspaces.ts";
 
@@ -79,7 +79,7 @@ export class TaskCommitLedger {
   }
   async scan(w: Workspace): Promise<void> {
     if (w.state !== 'active') return;
-    if (gitSync(w.path, ['rev-parse', '--path-format=absolute', '--git-common-dir']) !== w.repo
+    if (gitCommonDir(w.path) !== w.repo
       || gitSync(w.path, ['symbolic-ref', '-q', 'HEAD']) !== w.branch) throw new Error('Registered workspace repository/branch changed');
     const head = await git(w.path, ['rev-parse', 'HEAD']);
     const previous = this.db.prepare('SELECT head_oid FROM handoff_commit_watermarks WHERE workspace_id=?').get(w.id)?.head_oid as string | undefined;
@@ -137,7 +137,7 @@ export class TaskCommitLedger {
   integration(cwd: string, actor: string, taskId: number, oid: string, deliveryId?: string): void {
     const task = this.store.read(taskId, actor);
     const d = deliveryId ? this.db.prepare('SELECT w.id,w.repo FROM handoff_deliveries d JOIN handoff_workspaces w ON w.id=d.workspace_id WHERE d.id=?').get(deliveryId) : undefined;
-    const repo = gitSync(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+    const repo = gitCommonDir(cwd);
     this.insert(metadata(cwd, oid), task.assignee.id, repo, d ? String(d.id) : null, taskId, 'integration', deliveryId ?? null);
   }
 }
