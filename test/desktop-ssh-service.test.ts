@@ -125,6 +125,22 @@ test('signed Desktop mailboxes and Pi exchange and review tasks through the same
   assert.equal((await call('cowork_identity')).self.id, self.id);
 });
 
+test('signed SSH memory calls share side isolation, schema and one-shot binding receipts', unix, async t => {
+  const f = fixture(t); await f.start();
+  const own = signer(f.repo), other = signer(f.repo);
+  const call = async (tool: string, input = {}) => success(await rpc(f.path, own.ticket(tool, input)));
+  const note = (await call('cowork_memory', { action: 'note', kind: 'decision', content: 'SSH private decision', scope: 'side' })).note;
+  assert.equal((await call('cowork_memory', { action: 'search', query: 'private' })).items[0].note.id, note.id);
+  assert((await call('cowork_identity', { bind: true })).handoffMemory);
+  for (let i = 0; i < 100; i++) assert.equal((await call('cowork_identity', { bind: true })).handoffMemory, undefined);
+  failure(await rpc(f.path, other.ticket('cowork_memory', { action: 'expand', noteId: note.id })), /not found or not visible/);
+  failure(await rpc(f.path, own.ticket('cowork_memory', { action: 'search', sideId: 'spoof' })), /parameters/);
+  assert.equal((await call('cowork_memory', { action: 'expand', noteId: note.id })).note.content, 'SSH private decision');
+  assert((await call('cowork_memory', { action: 'brief', budgetTokens: 500 })).handoffMemory.budget.serializedChars <= 2000);
+  await call('cowork_memory', { action: 'forget', noteId: note.id });
+  assert.equal((await call('cowork_memory', { action: 'search' })).total, 0);
+});
+
 test('signed forced takeover inherits a live SSH mailbox and revokes the replaced key across restart', unix, async t => {
   const f = fixture(t), service = await f.start(), board = f.board();
   const original = signer(f.repo), replacement = signer(f.repo);

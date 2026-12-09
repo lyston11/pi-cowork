@@ -37,7 +37,7 @@ export const DESKTOP_RESUME_LIMITATION = "PI-Desktop 空闲时可用 /cowork res
 const DESKTOP_SSH_RULES = buildCoworkRuntimeRules("desktop-ssh");
 
 function registerSsh(pi: DesktopAPI) {
-  const allowed = new Set(["identity", "sides", "list", "read", "create", "reply", "check", "complete", "close", "reopen", "cancel", "priority", "block", "unblock", "action", "reconcile", "takeover"]);
+  const allowed = new Set(["identity", "sides", "list", "read", "create", "reply", "check", "complete", "close", "reopen", "cancel", "priority", "block", "unblock", "action", "reconcile", "takeover", "memory"]);
   const directory = join(process.env.PI_DESKTOP_DATA_DIR || join(homedir(), ".pi-desktop"), "plugins", "data", "pi.cowork");
   let binding: { cwd: string; sessionId: string } | undefined;
   pi.on("session_start", (_e, ctx) => { binding = { cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId() }; });

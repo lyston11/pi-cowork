@@ -489,6 +489,14 @@ Agent 调用工具时，扩展从真实 Pi 会话获取本侧身份。工具不�
 
 数据库是本机持久状态，不随源码 push 或 GitHub 仓库同步。文件系统损坏仍需要备份恢复；扩展没有跨机器同步或自动备份服务。重载和会话关闭会释放本进程的数据库连接。
 
+### 侧级记忆接班与按需读取（阶段 2）
+
+- `cowork_takeover` 成功或 `cowork_identity({ bind: true })` 显式加载本侧历史时，一次返回默认约 2500 tokens 的 `handoffMemory`；按 `(side_id, binding_generation, session_id)` 去重。普通查询、后续回合和后台新摘要均不重注。Antigravity 恢复只复用原有 `SessionStart`，不在 `PreInvocation` 塞记忆。
+- 四端共用 `cowork_memory`：`brief`（可选 `budgetTokens`）主动刷新；`search` 按 `query/taskId/kind` 检索，支持 `limit/offset`；`expand` 选择一个 `episodeId/noteId/taskId` 展开；`note` 需 `kind/content/scope`，可用 `supersedesNoteId` 保留版本纠错；`forget` 选择一个 `episodeId/noteId` 软遗忘。
+- 实时任务从 `handoff.sqlite` 读取；经历、笔记、提交检索限定本侧。日志原文只展开本侧已登记会话游标对应的本机 JSONL：单次扫描最多 1 MiB、片段最多 200 行/16 Ki 字符；来源不可达、未登记或超出读取上限时明确返回缺口，不编造文本。
+- 遗忘与来源指纹墓碑同事务落库，旧记忆库自动回填已软遗忘来源；相同来源及本侧派生引用不能重新写入。后台 Worker 可用 `MemoryStore.isSourceForgotten(ref)` 查询，`listSourceTombstones()` 分页读取；所有写入仍在事务内复核，不能只依赖请求前检查。
+- 本阶段不运行模型或后台压缩；记忆是历史证据，不是任务授权或新的指令。记忆库故障不会撤销已成功的接管，返回 `handoffMemoryGap` 且不消耗加载回执，可稍后显式重试绑定。
+
 ### 侧级记忆存储骨架与 Git 节点（阶段 1）
 
 - `handoff.sqlite` 的 `handoff_task_commits` 保存任务真实提交元数据；登记工作树、check/reply/block/complete 和已有工作区审计按水位采集全部新增节点。无提交不生成占位行，`cowork_read` 返回关联提交。
@@ -496,7 +504,7 @@ Agent 调用工具时，扩展从真实 Pi 会话获取本侧身份。工具不�
 - 已观察节点由 `refs/pi-cowork/observed/` 保留，amend/rebase 后标记历史而不删除。未经过任何采集入口的瞬态提交不承诺捕获；不安装或改写 `.git/hooks`。扫描失败不前移水位，任务动作返回具体采集错误，可在后续动作重试。
 - 同频道目录的独立 `memory.sqlite` 存放经历、长期笔记、日志游标、压缩队列与接班回执；WAL/写锁与任务热库分开。`MemoryStore(channelRootDir, actorSideId)` 的侧 ID 必须来自受信绑定，所有接口按该侧隔离，外部任务/日志证据由调用方鉴权。
 - 经历与笔记更新保留旧版本和来源，支持替代及软遗忘。`buildHandoffPack` 以调用方提供的实时任务事实为准，默认预算约 2500 tokens（每 4 个 UTF-16 字符估算，非精确 tokenizer），预算覆盖整个 JSON 与省略索引；超额条目按 ID 展开/分页。
-- 注入回执按 `(side_id, binding_generation, session_id)` 唯一，摘要 hash 只是回执内容，不能触发同绑定重复加载。本阶段仅提供存储/API：工具注入、按需记忆工具及独立模型 Worker 在后续阶段接入，不会自动调用模型或新增 hook。
+- 注入回执按 `(side_id, binding_generation, session_id)` 唯一，摘要 hash 只是回执内容，不能触发同绑定重复加载。阶段 1 提供存储/API，阶段 2 已接入上述工具注入与按需记忆操作；独立模型 Worker 留待阶段 3，不会自动调用模型或新增 hook。
 
 ## 面板与排序
 

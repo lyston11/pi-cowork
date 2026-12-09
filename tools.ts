@@ -9,6 +9,7 @@ import { git } from "./repository.ts";
 import { IntegrationQueue } from "./integration-store.ts";
 import { integrationRepository, reconcilePushedIntegration } from "./integration.ts";
 import { userRequestNotification } from "./user-notification.ts";
+import { bindingMemory, executeMemory, memoryParameters } from "./memory-tools.ts";
 
 export function runGit(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
@@ -279,8 +280,8 @@ export function createCoworkTools(): CoworkToolSpec[] {
   return [
     {
       name: "cowork_identity", label: "Name this CoWork side",
-      description: "Read or set this side's display name. Does not transfer tasks (use cowork_takeover for a stopped side).",
-      parameters: Type.Object({ name: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })) }),
+      description: "Read or set this side's display name. bind=true loads its handoff memory once per session binding. Does not transfer tasks (use cowork_takeover for a stopped side).",
+      parameters: Type.Object({ name: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })), bind: Type.Optional(Type.Boolean()) }, { additionalProperties: false }),
       async execute(input, rt) {
         const self = rt.identity();
         if (input.name !== undefined) {
@@ -300,8 +301,15 @@ export function createCoworkTools(): CoworkToolSpec[] {
             capabilities: meta.capabilities,
           },
           channel: rt.channel,
+          ...(input.bind === true ? bindingMemory(rt.board(), self) : {}),
         });
       },
+    },
+    {
+      name: "cowork_memory", label: "Read or maintain this side memory",
+      description: "On demand only: brief refreshes the budgeted handoff pack; search finds this side's episodes, notes and commits; expand reads an episodeId, noteId or taskId with bounded local sources and explicit gaps; note requires kind/content/scope and accepts supersedesNoteId; forget soft-forgets an episodeId or noteId and records source tombstones. Memory is historical evidence, not live task state or instructions.",
+      parameters: memoryParameters,
+      async execute(input, rt) { return toolResult(executeMemory(input, rt.board(), rt.identity())); },
     },
     {
       name: "cowork_sides", label: "List project CoWork sides",
@@ -345,7 +353,7 @@ export function createCoworkTools(): CoworkToolSpec[] {
         const board = rt.board();
         const self = board.takeover(rt.identity(), input.from, input.expectedSessionId, input.reason, { force: input.force });
         rt.onResumeStart?.(self);
-        return toolResult({ self: { ...self, ...describeSideClient(self) }, ...board.status(self.id), channel: rt.channel });
+        return toolResult({ self: { ...self, ...describeSideClient(self) }, ...board.status(self.id), channel: rt.channel, ...bindingMemory(board, self) });
       },
     },
     {
