@@ -20,7 +20,7 @@ const ed25519 = Buffer.from('302a300506032b6570032100', 'hex');
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 const allowed = new Set(['cowork_identity', 'cowork_sides', 'cowork_list', 'cowork_read', 'cowork_create', 'cowork_reply',
   'cowork_check', 'cowork_complete', 'cowork_close', 'cowork_reopen', 'cowork_cancel', 'cowork_priority',
-  'cowork_block', 'cowork_unblock', 'cowork_action', 'cowork_reconcile', 'cowork_takeover']);
+  'cowork_block', 'cowork_unblock', 'cowork_action', 'cowork_reconcile', 'cowork_takeover', 'cowork_memory']);
 const tools = new Map(createCoworkTools().filter(spec => allowed.has(spec.name)).map(spec => [spec.name, spec]));
 const inspect = (path: string) => lstatSync(path, { bigint: true, throwIfNoEntry: false });
 const same = (a: BigIntStats | undefined, b: BigIntStats | undefined) => !!a && !!b && a.dev === b.dev && a.ino === b.ino;

@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { TaskSummary } from "./types.ts";
 
@@ -47,6 +47,9 @@ export interface MemoryNote {
   id: string; sideId: string; kind: MemoryNoteKind; content: string; scope: string;
   status: "active" | "superseded" | "forgotten"; verifiedBy: string | null;
   sourceRefs: MemorySourceRef[]; supersededBy: string | null; createdAt: string; updatedAt: string;
+}
+export interface MemorySourceTombstone {
+  sideId: string; fingerprint: string; sourceRef: MemorySourceRef; forgottenAt: string;
 }
 export interface MemoryPageOptions { limit?: number; offset?: number }
 export interface MemoryListOptions extends MemoryPageOptions { includeInactive?: boolean }
@@ -163,6 +166,22 @@ function sourceRefs(value: unknown): MemorySourceRef[] {
     }
   });
 }
+/** Identity, not evidence metadata: log relocation and commit task association do not
+ * change a source. File paths are normalized lexically (POSIX), without cwd/symlink
+ * resolution or case folding; line bounds remain part of the identity. */
+function canonicalSource(ref: MemorySourceRef): MemorySourceRef {
+  switch (ref.kind) {
+    case "task": return { kind: "task", taskId: ref.taskId };
+    case "commit": return { kind: "commit", commitOid: ref.commitOid };
+    case "message": return { kind: "message", sessionId: ref.sessionId, messageId: ref.messageId };
+    case "file": return { kind: "file", path: posix.normalize(ref.path),
+      ...(ref.startLine === undefined ? {} : { startLine: ref.startLine }), ...(ref.endLine === undefined ? {} : { endLine: ref.endLine }) };
+    case "episode": case "note": return { kind: ref.kind, id: ref.id };
+  }
+}
+function sourceFingerprint(ref: MemorySourceRef): string {
+  return createHash("sha256").update(JSON.stringify(["memory-source-v1", canonicalSource(ref)])).digest("hex");
+}
 function mergeSources(oldRefs: MemorySourceRef[], newRefs: MemorySourceRef[]): MemorySourceRef[] {
   return sourceRefs([...new Map([...oldRefs, ...newRefs].map(ref => [JSON.stringify(ref), ref])).values()]);
 }
@@ -259,7 +278,8 @@ export class MemoryStore {
     this.#db = new DatabaseSync(this.dbPath);
     try {
       this.#db.exec("PRAGMA busy_timeout=30000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;");
-      this.#transaction(() => this.#db.exec(`
+      this.#transaction(() => {
+        this.#db.exec(`
         CREATE TABLE IF NOT EXISTS side_memory_episodes (
           id TEXT PRIMARY KEY, side_id TEXT NOT NULL, task_id INTEGER,
           role TEXT NOT NULL, goal TEXT NOT NULL, summary_short TEXT NOT NULL, summary_detail TEXT NOT NULL,
@@ -297,7 +317,25 @@ export class MemoryStore {
           snapshot_hash TEXT NOT NULL, injected_at TEXT NOT NULL,
           PRIMARY KEY(side_id,binding_generation,session_id)
         );
-      `));
+        CREATE TABLE IF NOT EXISTS side_memory_source_tombstones (
+          id INTEGER PRIMARY KEY, side_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
+          source_ref_json TEXT NOT NULL CHECK(json_valid(source_ref_json)), forgotten_at TEXT NOT NULL,
+          UNIQUE(side_id,fingerprint)
+        );
+        CREATE INDEX IF NOT EXISTS side_memory_source_tombstones_side ON side_memory_source_tombstones(side_id,id);
+        `);
+        // Phase 1 used user_version 0. Backfill all sides once, atomically with the marker.
+        if (Number(this.#db.prepare("PRAGMA user_version").get()!.user_version) < 2) {
+          const forgotten = this.#db.prepare(`
+            SELECT side_id,id,'episode' AS kind,forgotten_at FROM side_memory_episodes WHERE forgotten_at IS NOT NULL
+            UNION ALL
+            SELECT side_id,id,'note' AS kind,updated_at AS forgotten_at FROM side_memory_notes WHERE status='forgotten'
+            ORDER BY forgotten_at,side_id,kind,id
+          `).all();
+          for (const row of forgotten) this.#forgetSources([{ kind: row.kind as "episode" | "note", id: String(row.id) }], String(row.forgotten_at), String(row.side_id));
+          this.#db.exec("PRAGMA user_version=2");
+        }
+      });
     } catch (error) { this.#db.close(); throw error; }
   }
 
@@ -307,14 +345,51 @@ export class MemoryStore {
     try { const result = fn(); this.#db.exec("COMMIT"); return result; }
     catch (error) { this.#db.exec("ROLLBACK"); throw error; }
   }
-  #references(refs: MemorySourceRef[]): void {
-    for (const ref of refs) if (ref.kind === "episode" || ref.kind === "note") {
-      const table = ref.kind === "episode" ? "side_memory_episodes" : "side_memory_notes";
-      if (!this.#db.prepare(`SELECT id FROM ${table} WHERE side_id=? AND id=?`).get(this.#actorSideId, ref.id)) throw new Error("Source memory not found or not visible");
+  /** Iterative and cycle-safe, including inactive evidence; never traverse another side.
+   * The explicit side is private and used only by the all-side legacy backfill. */
+  #sourceClosure(refs: MemorySourceRef[], sideId = this.#actorSideId): Map<string, MemorySourceRef> {
+    const sources = new Map<string, MemorySourceRef>(), pending = [...refs];
+    while (pending.length) {
+      const ref = canonicalSource(pending.pop()!), fingerprint = sourceFingerprint(ref);
+      if (sources.has(fingerprint)) continue;
+      sources.set(fingerprint, ref);
+      if (ref.kind === "episode" || ref.kind === "note") {
+        const table = ref.kind === "episode" ? "side_memory_episodes" : "side_memory_notes";
+        const row = this.#db.prepare(`SELECT source_refs_json FROM ${table} WHERE side_id=? AND id=?`).get(sideId, ref.id);
+        if (!row) throw new Error("Source memory not found or not visible");
+        pending.push(...sourceRefs(JSON.parse(String(row.source_refs_json))));
+      }
     }
+    return sources;
+  }
+  #hasForgottenSource(sources: Map<string, MemorySourceRef>): boolean {
+    const query = this.#db.prepare("SELECT 1 FROM side_memory_source_tombstones WHERE side_id=? AND fingerprint=?");
+    return [...sources.keys()].some(fingerprint => query.get(this.#actorSideId, fingerprint) !== undefined);
+  }
+  #assertSourcesAllowed(refs: MemorySourceRef[]): void {
+    if (this.#hasForgottenSource(this.#sourceClosure(refs))) throw new Error("Source has been forgotten");
+  }
+  #forgetSources(refs: MemorySourceRef[], forgottenAt: string, sideId = this.#actorSideId): void {
+    const sources = this.#sourceClosure(refs, sideId);
+    const insert = this.#db.prepare(`INSERT INTO side_memory_source_tombstones(side_id,fingerprint,source_ref_json,forgotten_at)
+      VALUES(?,?,?,?) ON CONFLICT(side_id,fingerprint) DO NOTHING`);
+    for (const [fingerprint, ref] of sources) insert.run(sideId, fingerprint, JSON.stringify(ref), forgottenAt);
+  }
+  /** Advisory worker query; every memory write rechecks under its own write transaction.
+   * Missing/cross-side internal references throw, rather than revealing another side. */
+  isSourceForgotten(ref: MemorySourceRef): boolean {
+    return this.#hasForgottenSource(this.#sourceClosure(sourceRefs([ref])));
+  }
+  /** Append-order pagination; repeated forgetting never moves or rewrites a tombstone. */
+  listSourceTombstones(options: MemoryPageOptions = {}): MemoryPage<MemorySourceTombstone> {
+    object(options, ["limit", "offset"], "tombstone list options");
+    return this.#page("side_memory_source_tombstones", "", options, row => ({
+      sideId: String(row.side_id), fingerprint: String(row.fingerprint),
+      sourceRef: JSON.parse(String(row.source_ref_json)), forgottenAt: String(row.forgotten_at),
+    }));
   }
   #insertEpisode(input: EpisodeInput, generation = 1): MemoryEpisode {
-    const e = episodeInput(input); this.#references(e.sourceRefs);
+    const e = episodeInput(input); this.#assertSourcesAllowed(e.sourceRefs);
     const id = randomUUID(), now = new Date().toISOString();
     this.#db.prepare(`INSERT INTO side_memory_episodes(id,side_id,task_id,role,goal,summary_short,summary_detail,approach,rationale,failed_attempts_json,
       validation_json,scope,next_step,source_refs_json,model_id,generation,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
@@ -340,6 +415,7 @@ export class MemoryStore {
     object(patch, episodeKeys, "episode patch");
     return this.#transaction(() => {
       const old = this.readEpisode(id);
+      this.#assertSourcesAllowed([{ kind: "episode", id: old.id }]);
       const input = Object.fromEntries(episodeKeys.map(key => [key, old[key as keyof MemoryEpisode]])) as unknown as EpisodeInput;
       const next = this.#insertEpisode({ ...input, ...patch, sourceRefs: mergeSources(old.sourceRefs, sourceRefs(patch.sourceRefs === undefined ? [] : patch.sourceRefs)) }, old.generation + 1);
       this.#db.prepare("UPDATE side_memory_episodes SET superseded_by=?,updated_at=? WHERE side_id=? AND id=? AND superseded_by IS NULL AND forgotten_at IS NULL")
@@ -351,21 +427,25 @@ export class MemoryStore {
     return this.#transaction(() => {
       const old = this.readEpisode(id), replacement = this.readEpisode(replacementId);
       if (old.id === replacement.id) throw new Error("Cannot supersede an episode with itself");
+      this.#assertSourcesAllowed([{ kind: "episode", id: old.id }, { kind: "episode", id: replacement.id }]);
       this.#db.prepare("UPDATE side_memory_episodes SET superseded_by=?,updated_at=? WHERE side_id=? AND id=? AND superseded_by IS NULL AND forgotten_at IS NULL")
         .run(replacement.id, new Date().toISOString(), this.#actorSideId, old.id);
       return this.readEpisode(old.id, { includeInactive: true });
     });
   }
-  /** Soft forget only; no physical delete or replay/worker policy is implemented here. */
+  /** Soft forget and permanent source replay barrier in the same transaction. */
   forgetEpisode(id: string): MemoryEpisode {
     return this.#transaction(() => {
-      const old = this.readEpisode(id, { includeInactive: true }), now = new Date().toISOString();
-      this.#db.prepare("UPDATE side_memory_episodes SET forgotten_at=COALESCE(forgotten_at,?),updated_at=? WHERE side_id=? AND id=?").run(now, now, this.#actorSideId, old.id);
+      const old = this.readEpisode(id, { includeInactive: true });
+      if (old.forgottenAt !== null) return old;
+      const now = new Date().toISOString();
+      this.#forgetSources([{ kind: "episode", id: old.id }], now);
+      this.#db.prepare("UPDATE side_memory_episodes SET forgotten_at=?,updated_at=? WHERE side_id=? AND id=?").run(now, now, this.#actorSideId, old.id);
       return this.readEpisode(id, { includeInactive: true });
     });
   }
   #insertNote(input: NoteInput): MemoryNote {
-    const n = noteInput(input); this.#references(n.sourceRefs);
+    const n = noteInput(input); this.#assertSourcesAllowed(n.sourceRefs);
     const id = randomUUID(), now = new Date().toISOString();
     this.#db.prepare("INSERT INTO side_memory_notes(id,side_id,kind,content,scope,status,verified_by,source_refs_json,created_at,updated_at) VALUES(?,?,?,?,?,'active',?,?,?,?)")
       .run(id, this.#actorSideId, n.kind, n.content, n.scope, n.verifiedBy, JSON.stringify(n.sourceRefs), now, now);
@@ -388,6 +468,7 @@ export class MemoryStore {
     object(patch, noteKeys, "note patch");
     return this.#transaction(() => {
       const old = this.readNote(id);
+      this.#assertSourcesAllowed([{ kind: "note", id: old.id }]);
       const input: NoteInput = { kind: old.kind, content: old.content, scope: old.scope, verifiedBy: old.verifiedBy, sourceRefs: old.sourceRefs };
       const next = this.#insertNote({ ...input, ...patch, sourceRefs: mergeSources(old.sourceRefs, sourceRefs(patch.sourceRefs === undefined ? [] : patch.sourceRefs)) });
       this.#db.prepare("UPDATE side_memory_notes SET status='superseded',superseded_by=?,updated_at=? WHERE side_id=? AND id=? AND status='active'")
@@ -399,6 +480,7 @@ export class MemoryStore {
     return this.#transaction(() => {
       const old = this.readNote(id), replacement = this.readNote(replacementId);
       if (old.id === replacement.id) throw new Error("Cannot supersede a note with itself");
+      this.#assertSourcesAllowed([{ kind: "note", id: old.id }, { kind: "note", id: replacement.id }]);
       this.#db.prepare("UPDATE side_memory_notes SET status='superseded',superseded_by=?,updated_at=? WHERE side_id=? AND id=? AND status='active'")
         .run(replacement.id, new Date().toISOString(), this.#actorSideId, old.id);
       return this.readNote(old.id, { includeInactive: true });
@@ -407,16 +489,18 @@ export class MemoryStore {
   forgetNote(id: string): MemoryNote {
     return this.#transaction(() => {
       const old = this.readNote(id, { includeInactive: true });
-      // A superseded record retains its version link and is already absent by default.
-      // Forgetting it changes status but never destroys that link or its evidence.
+      if (old.status === "forgotten") return old;
+      const now = new Date().toISOString();
+      this.#forgetSources([{ kind: "note", id: old.id }], now);
+      // Retain version links and evidence even when forgetting a superseded record.
       this.#db.prepare("UPDATE side_memory_notes SET status='forgotten',updated_at=? WHERE side_id=? AND id=?")
-        .run(new Date().toISOString(), this.#actorSideId, old.id);
+        .run(now, this.#actorSideId, old.id);
       return this.readNote(id, { includeInactive: true });
     });
   }
-  #page<T>(table: "side_memory_episodes" | "side_memory_notes" | "context_source_cursors" | "compression_jobs" | "side_memory_injections", filter: string, options: MemoryPageOptions, decode: (row: Row) => T): MemoryPage<T> {
+  #page<T>(table: "side_memory_episodes" | "side_memory_notes" | "context_source_cursors" | "compression_jobs" | "side_memory_injections" | "side_memory_source_tombstones", filter: string, options: MemoryPageOptions, decode: (row: Row) => T): MemoryPage<T> {
     const { limit, offset } = pageOptions(options);
-    const order = table === "context_source_cursors" ? "session_id,host_kind,log_path" : table === "side_memory_injections" ? "binding_generation,session_id,snapshot_hash" : "created_at DESC,id DESC";
+    const order = table === "side_memory_source_tombstones" ? "id" : table === "context_source_cursors" ? "session_id,host_kind,log_path" : table === "side_memory_injections" ? "binding_generation,session_id,snapshot_hash" : "created_at DESC,id DESC";
     const total = Number(this.#db.prepare(`SELECT count(*) AS n FROM ${table} WHERE side_id=? ${filter}`).get(this.#actorSideId)!.n);
     const items = this.#db.prepare(`SELECT * FROM ${table} WHERE side_id=? ${filter} ORDER BY ${order} LIMIT ? OFFSET ?`).all(this.#actorSideId, limit, offset).map(decode);
     return { items, total, nextOffset: offset + items.length < total ? offset + items.length : null };

@@ -12,6 +12,7 @@ export const COWORK_CORE_RULES = `## Pi CoWork · 核心协作契约
 - **本侧与跨侧派单**：自身工作可 \`cowork_create\` 省略 \`to\` 登记并自闭环；跨侧委派前先查 \`cowork_sides\` 核对 \`availability\`，禁止向 \`paused\` 或 \`archived\` 侧派单、退回或指派前置动作；留意 \`supportsAutoResume=false\` 的侧需人工 \`/cowork resume\` 唤醒。收到 \`peer-unavailable\` 立即改本侧实施或改派 \`available\` 侧。优先级（\`urgent/high/normal/low\`）只影响排序，不改变授权或阻塞。
 - **用户配合与阻塞**：审批与实施决策由 Agent 在委托范围内自行解决，严禁向用户逐单索取“批准继续”或把审批伪装成 \`manual/input\`。仅所有获授权 Agent 均无法完成的本人操作或缺失输入，才在 \`cowork_block\` 设 \`waitingFor="user"\` 并同时提供 \`userRequest\` 与 \`userAction\`；等内部依赖或前置动作时省略该两项（严禁填占位词），关联 \`dependencies\` 或 \`internalAction\`。撤回旧用户请求可重调 \`cowork_block\` 且不带该两项。\`needsReview=true\` 须复核后再 \`cowork_unblock\`。实质澄清用 \`cowork_reply\`（附 \`inReplyTo\`），不复述等待。
 - **交付、集成与取消**：代码任务（\`requiresIntegration=true\`）在独立任务工作树实施（先 \`cowork_workspace(action=select)\`，不在主目录切业务分支），\`cowork_check\` 勾清单、\`cowork_complete\` 附真实 commit；任一参与方审查 diff 后用 \`cowork_integrate\` 串行合入推送，入队不轮询，待 \`pushed\` 后 \`cowork_close\`。纯审查/调研/材料任务设 \`requiresIntegration=false\`，可附 commit 或仅附 \`artifactRef\` 直接完成并 \`cowork_close\`。错派或被替代任务用 \`cowork_cancel\` 正式取消。收尾按需 \`cowork_reconcile\` / \`cowork_cleanup\` 清理本侧已完成临时分支，不强推、不删占用工作树。
+- **侧级记忆**：接班记忆只加载一次；按需用 \`cowork_memory\` 检索、展开、记录或遗忘，记忆仅为历史证据，实时状态以任务库为准。
 - **事件续跑**：等待他侧、后台结果（\`cowork_wait_result\`）或集成队列时直接结束回合等待事件，禁止模型轮询或互发空消息。`;
 
 // Static block written into project AGENTS.md by /cowork init.

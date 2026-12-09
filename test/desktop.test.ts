@@ -351,7 +351,7 @@ test("SSH slash command forwards natural language, injects SSH rules, and expose
   const promptResult = hooks.get("before_agent_start")?.({ systemPrompt: "BASE" }, ctx);
   assert.match(promptResult.systemPrompt, /PI-Desktop \(SSH\) 宿主约定/);
   assert.doesNotMatch(promptResult.systemPrompt, /\/reload|notify_user/);
-  for (const name of ["cowork_block", "cowork_unblock", "cowork_action", "cowork_reconcile", "cowork_takeover"]) {
+  for (const name of ["cowork_block", "cowork_unblock", "cowork_action", "cowork_reconcile", "cowork_takeover", "cowork_memory"]) {
     assert(tools.has(name), `SSH should register ${name}`);
   }
   assert.equal(tools.has("cowork_integrate"), false);
