@@ -20,7 +20,7 @@ const ed25519 = Buffer.from('302a300506032b6570032100', 'hex');
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 const allowed = new Set(['cowork_identity', 'cowork_sides', 'cowork_list', 'cowork_read', 'cowork_create', 'cowork_reply',
   'cowork_check', 'cowork_complete', 'cowork_close', 'cowork_reopen', 'cowork_cancel', 'cowork_priority',
-  'cowork_block', 'cowork_unblock', 'cowork_action', 'cowork_reconcile']);
+  'cowork_block', 'cowork_unblock', 'cowork_action', 'cowork_reconcile', 'cowork_takeover']);
 const tools = new Map(createCoworkTools().filter(spec => allowed.has(spec.name)).map(spec => [spec.name, spec]));
 const inspect = (path: string) => lstatSync(path, { bigint: true, throwIfNoEntry: false });
 const same = (a: BigIntStats | undefined, b: BigIntStats | undefined) => !!a && !!b && a.dev === b.dev && a.ino === b.ino;
@@ -204,7 +204,7 @@ export async function startDesktopSshService(root: string) {
       catch (err) { if ((err as NodeJS.ErrnoException).code !== 'ESRCH') throw err; alive = false; }
       if (alive) throw new Error('Desktop side is bound to another live service');
     }
-    const self = resolveSideIdentity({ board, cwd: root, sessionId, pid: process.pid, defaultName: 'PI-Desktop (SSH)' });
+    const self = resolveSideIdentity({ board, cwd: root, sessionId, pid: process.pid, defaultName: 'PI-Desktop (SSH)', clientKind: 'desktop' });
     if (!self.removedAt) sides.set(sessionId, self);
     // Completion can preserve a Git ref before the store records the event.
     // Check the assignee before allowing those delivery side effects.
@@ -217,7 +217,11 @@ export async function startDesktopSshService(root: string) {
     const effectiveInput = spec.name === 'cowork_create' && input.requiresIntegration === undefined
       ? { ...input, requiresIntegration: false }
       : input;
-    const result = await spec.execute(effectiveInput, { cwd: root, channel, board: () => board, identity: () => self, mode: 'desktop', sessionId });
+    const result = await spec.execute(effectiveInput, {
+      cwd: root, channel, board: () => board, identity: () => self, mode: 'desktop', sessionId,
+      // A takeover inherits a different side id under this same signed key.
+      onResumeStart: side => { sides.set(sessionId, side); },
+    });
     return JSON.parse(result.content[0].text);
   }
 
@@ -231,8 +235,8 @@ export async function startDesktopSshService(root: string) {
         try { process.kill(side.pid, 0); }
         catch (err) { if ((err as NodeJS.ErrnoException).code === 'ESRCH') alive = false; }
         if (alive) continue;
-        const adopted: Side = { ...side, pid: process.pid };
-        board.register(adopted);
+        const adopted = resolveSideIdentity({ board, cwd: root, sessionId: side.sessionId,
+          pid: process.pid, defaultName: 'PI-Desktop (SSH)', clientKind: 'desktop' });
         sides.set(side.sessionId, adopted);
       }
       if (!page.nextAfter) break;

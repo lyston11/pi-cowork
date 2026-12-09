@@ -488,6 +488,7 @@ export class CoworkMcpServer {
         sessionId: session.conversationId,
         sessionName: session.sessionName,
         defaultName: this.defaultSideName,
+        clientKind: "antigravity",
         seedPrefix: "agy:",
       });
       if (!self.removedAt) managed.sides.set(self.id, { side: self, cwd: session.cwd });
@@ -857,6 +858,7 @@ export class CoworkMcpServer {
           sessionId: session.conversationId,
           sessionName: session.sessionName,
           defaultName: this.defaultSideName,
+          clientKind: "antigravity",
           seedPrefix: "agy:",
         });
         if (!side.removedAt) {

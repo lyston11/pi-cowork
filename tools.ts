@@ -75,7 +75,8 @@ function buildCloseoutHint(board: HandoffStore, actor: string) {
   }
 }
 
-export type SideClientKind = "antigravity" | "desktop" | "pi";
+export type { SideClientKind } from "./types.ts";
+import type { SideClientKind } from "./types.ts";
 
 export interface SideClientDescriptor {
   clientKind: SideClientKind;
@@ -88,15 +89,21 @@ export interface SideClientDescriptor {
   capabilities: SideClientCapabilities;
 }
 
-export function inferSideClientKind(side: Pick<Side, "id" | "sessionId">): SideClientKind {
-  if (side.id.startsWith("agy_") || side.sessionId.startsWith("agy:")) return "antigravity";
-  if (side.id.startsWith("desk_") || side.sessionId.startsWith("desktop:")) return "desktop";
+export function inferSideClientKind(side: Pick<Side, "id" | "sessionId" | "clientKind">): SideClientKind {
+  if (side.clientKind) return side.clientKind;
+  if (side.sessionId.startsWith("desktop:")) return "desktop";
+  if (side.sessionId.startsWith("agy:")) return "antigravity";
+  if (side.sessionId.startsWith("pi:")) return "pi";
+  // Bare Pi and AGY UUIDs are ambiguous; only historical rows without an
+  // explicit host fall back to the original side prefix.
+  if (side.id.startsWith("agy_")) return "antigravity";
+  if (side.id.startsWith("desk_")) return "desktop";
   const legacyAgyId = `pi_${createHash("sha256").update(`agy:${side.sessionId}`).digest("hex").slice(0, 24)}`;
   if (side.id === legacyAgyId) return "antigravity";
   return "pi";
 }
 
-export function describeSideClient(side: Pick<Side, "id" | "sessionId">): SideClientDescriptor {
+export function describeSideClient(side: Pick<Side, "id" | "sessionId" | "clientKind">): SideClientDescriptor {
   const clientKind = inferSideClientKind(side);
   if (clientKind === "antigravity") {
     const sessionTag = side.sessionId.startsWith("agy:") ? side.sessionId : `agy:${side.sessionId}`;
@@ -177,13 +184,14 @@ export function resolveSideIdentity(options: {
   const side: Side = {
     id,
     sessionId,
+    clientKind,
     pid,
     worktree: cwd,
     branch,
     name: known?.name || process.env.PI_COWORK_NAME?.trim() || options.sessionName?.trim() || options.defaultName || `Pi ${pid}`,
   };
   board.register(side);
-  return side;
+  return { ...side, bindingGeneration: board.sessionSide(sessionId)!.bindingGeneration };
 }
 
 export function requireActiveSide(board: HandoffStore, self: Side): Side {
@@ -311,18 +319,19 @@ export function createCoworkTools(): CoworkToolSpec[] {
       },
     },
     {
-      name: "cowork_takeover", label: "Inherit a stopped CoWork side",
-      description: "Only when the user explicitly requests inheriting a stopped side: pass its exact id and expectedSessionId from cowork_sides, plus reason. Old process must be stopped and this side must own no tasks.",
+      name: "cowork_takeover", label: "Inherit a CoWork side",
+      description: "Only when the user explicitly requests inheriting a side: pass its exact id and expectedSessionId from cowork_sides (scope=all for released sides), plus reason. This side must own no tasks. The old process must have exited, its session must be released with no active resume lease, or force=true must explicitly authorize replacing a live session. Revokes the old session; does not expand task authorization.",
       parameters: Type.Object({
         from: Type.String({ minLength: 1, maxLength: 256 }),
         expectedSessionId: Type.String({ minLength: 1, maxLength: 256 }),
         reason: Type.String({ minLength: 1, maxLength: 2000 }),
+        force: Type.Optional(Type.Boolean()),
       }),
       async execute(input, rt) {
         const board = rt.board();
-        const self = board.takeover(rt.identity(), input.from, input.expectedSessionId, input.reason);
+        const self = board.takeover(rt.identity(), input.from, input.expectedSessionId, input.reason, { force: input.force });
         rt.onResumeStart?.(self);
-        return toolResult({ self, ...board.status(self.id), channel: rt.channel });
+        return toolResult({ self: { ...self, ...describeSideClient(self) }, ...board.status(self.id), channel: rt.channel });
       },
     },
     {

@@ -40,6 +40,7 @@ export default function piCowork(pi: ExtensionAPI): void {
       board: board(),
       cwd,
       sessionId: ctx.sessionManager.getSessionId(),
+      clientKind: "pi",
       sessionName: ctx.sessionManager.getSessionName(),
     });
     if (!side.removedAt) activeSide = side;

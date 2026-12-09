@@ -294,6 +294,20 @@ export class HandoffStore {
       }
       });
       this.transaction(() => {
+        const columns = this.db.prepare("PRAGMA table_info(handoff_sides)").all() as Array<{ name: string }>;
+        if (!columns.some(column => column.name === "client_kind")) {
+          this.db.exec("ALTER TABLE handoff_sides ADD COLUMN client_kind TEXT CHECK(client_kind IN ('pi','desktop','antigravity'))");
+        }
+        if (!columns.some(column => column.name === "binding_generation")) {
+          this.db.exec("ALTER TABLE handoff_sides ADD COLUMN binding_generation INTEGER NOT NULL DEFAULT 1");
+          // Backfill archived sides too, under the same migration writer lock.
+          this.db.exec(`DROP TRIGGER handoff_removed_side_update;
+            UPDATE handoff_sides SET binding_generation=1+(
+              SELECT COUNT(*) FROM handoff_side_transfers t WHERE t.side_id=handoff_sides.id);
+            CREATE TRIGGER handoff_removed_side_update BEFORE UPDATE ON handoff_sides
+              WHEN ${isArchivedSql("OLD.id")}
+              BEGIN SELECT RAISE(ABORT,'Side was removed; it cannot register again'); END;`);
+        }
         this.db.exec(`
           INSERT OR IGNORE INTO handoff_side_sessions(session_id,side_id,released_at)
             SELECT s.session_id,s.id,CASE WHEN EXISTS(SELECT 1 FROM handoff_side_bindings b WHERE b.side_id=s.id AND b.session_id=s.session_id) THEN NULL ELSE CURRENT_TIMESTAMP END FROM handoff_sides s;
@@ -888,6 +902,8 @@ export class HandoffStore {
       id: String(row.id),
       name: String(row.name),
       sessionId: String(row.session_id),
+      ...(row.client_kind ? { clientKind: String(row.client_kind) as Side["clientKind"] } : {}),
+      bindingGeneration: Number(row.binding_generation ?? 1),
       pid: Number(row.pid),
       worktree: String(row.worktree),
       branch: String(row.branch),
@@ -1056,16 +1072,21 @@ export class HandoffStore {
   }
 
   register(side: Side): void {
+    if (side.clientKind !== undefined && !["pi", "desktop", "antigravity"].includes(side.clientKind)) {
+      throw new Error("Invalid side client kind");
+    }
     this.transaction(() => {
       const bound = this.sessionSide(side.sessionId);
       const historical = this.historicalSessionSide(side.sessionId);
       if (historical && historical.id !== side.id) throw new Error("Session belongs to another historical side; use its inherited identity");
       if (bound && bound.id !== side.id) throw new Error("Session is bound to another side; use its inherited identity");
       if (this.isSideArchived(side.id)) throw new Error("Side was removed; it cannot register again");
-      this.db.prepare(`INSERT INTO handoff_sides(id,name,session_id,pid,worktree,branch) VALUES(?,?,?,?,?,?)
+      this.db.prepare(`INSERT INTO handoff_sides(id,name,session_id,pid,worktree,branch,client_kind) VALUES(?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET name=excluded.name,session_id=excluded.session_id,
-        pid=excluded.pid,worktree=excluded.worktree,branch=excluded.branch`).run(
-          side.id, side.name, side.sessionId, side.pid, side.worktree, side.branch,
+        pid=excluded.pid,worktree=excluded.worktree,branch=excluded.branch,
+        client_kind=CASE WHEN excluded.session_id=handoff_sides.session_id THEN COALESCE(excluded.client_kind,handoff_sides.client_kind) ELSE excluded.client_kind END,
+        binding_generation=handoff_sides.binding_generation+(excluded.session_id<>handoff_sides.session_id)`).run(
+          side.id, side.name, side.sessionId, side.pid, side.worktree, side.branch, side.clientKind ?? null,
         );
       this.db.prepare(`INSERT INTO handoff_side_bindings(side_id,session_id) VALUES(?,?)
         ON CONFLICT(side_id) DO UPDATE SET session_id=excluded.session_id`).run(side.id, side.sessionId);
@@ -1112,11 +1133,13 @@ export class HandoffStore {
     return mapping ? this.sideById(mapping.side_id, true) : undefined;
   }
 
-  takeover(actor: Side, targetId: string, expectedSessionId: string, reason: string): Side {
+  takeover(actor: Side, targetId: string, expectedSessionId: string, reason: string, options: { force?: boolean } = {}): Side {
     text(targetId, "Target side id", 256);
     text(expectedSessionId, "Expected session id", 256);
     text(reason, "Takeover reason", 2000);
+    if (options.force !== undefined && typeof options.force !== "boolean") throw new Error("force must be a boolean");
     return this.transaction(() => {
+      this.sessionSide(actor.sessionId); // Preserve the explicit revoked-session error.
       const current = this.currentSides().find((side) => side.id === actor.id);
       const target = this.sideById(targetId);
       if (!current || current.sessionId !== actor.sessionId) throw new Error("Current side ownership has changed");
@@ -1127,26 +1150,39 @@ export class HandoffStore {
         || this.actionRows('active', 'a.owner=?', actor.id).length) {
         throw new Error("Current side already owns tasks. Start a fresh Pi session to take over without losing its access.");
       }
-      try {
-        process.kill(target.pid, 0);
-        throw new Error(`Old side process ${target.pid} is still running; stop it before taking over`);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      const now = Date.now();
+      const released = !!this.db.prepare(`SELECT 1 FROM handoff_side_sessions
+        WHERE side_id=? AND session_id=? AND released_at IS NOT NULL`).get(target.id, target.sessionId);
+      const leased = !!this.db.prepare(`SELECT 1 FROM handoff_resume_state
+        WHERE side_id=? AND consumer IS NOT NULL AND lease_until>?`).get(target.id, now);
+      // An absent lease alone does not mean the host's conversation has ended.
+      // Long-lived Desktop/AGY processes require a confirmed release or force.
+      if (!options.force && !(released && !leased)) {
+        try {
+          process.kill(target.pid, 0);
+          throw new Error(`Old side process ${target.pid} is still running; release the session or explicitly use force to take over`);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+        }
       }
-      const at = new Date().toISOString();
+      const at = new Date(now).toISOString();
       this.db.prepare("UPDATE handoff_side_sessions SET released_at=? WHERE side_id=? AND session_id=?").run(at, actor.id, actor.sessionId);
       this.db.prepare("INSERT INTO handoff_side_sessions(session_id,side_id,released_at) VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET released_at=excluded.released_at").run(target.sessionId,target.id,at);
       this.db.prepare("INSERT INTO handoff_side_sessions(session_id,side_id,released_at) VALUES(?,?,NULL) ON CONFLICT(session_id) DO UPDATE SET side_id=excluded.side_id,released_at=NULL").run(actor.sessionId,target.id);
       this.db.prepare("INSERT INTO handoff_side_bindings(side_id,session_id) VALUES(?,NULL) ON CONFLICT(side_id) DO UPDATE SET session_id=NULL").run(actor.id);
       this.db.prepare("INSERT INTO handoff_side_bindings(side_id,session_id) VALUES(?,?) ON CONFLICT(side_id) DO UPDATE SET session_id=excluded.session_id").run(target.id, actor.sessionId);
-      this.db.prepare("UPDATE handoff_sides SET session_id=?,pid=?,worktree=?,branch=? WHERE id=?").run(actor.sessionId, actor.pid, actor.worktree, actor.branch, target.id);
+      this.db.prepare(`UPDATE handoff_sides SET session_id=?,pid=?,worktree=?,branch=?,client_kind=?,
+        binding_generation=binding_generation+1 WHERE id=?`).run(actor.sessionId, actor.pid, actor.worktree, actor.branch, current.clientKind ?? null, target.id);
+      // Revoke the replaced consumer as well as its session. The inherited side
+      // retains its resume preference/cursor; a new host must acquire its own lease.
+      this.db.prepare("UPDATE handoff_resume_state SET consumer=NULL,lease_until=0 WHERE side_id=?").run(target.id);
       this.db.prepare("UPDATE handoff_side_sessions SET released_at=? WHERE side_id=? AND session_id=?").run(at,target.id,target.sessionId);
       this.db.prepare("INSERT INTO handoff_side_transfers(side_id,from_session,to_session,actor_side,reason,at) VALUES(?,?,?,?,?,?)").run(target.id, target.sessionId, actor.sessionId, actor.id, reason, at);
       // Auto-archive the 0-task temporary side that performed the takeover so it never lingers as unarchived history.
       this.recordSideArchive(actor.id, actor.sessionId, target.id, `Auto-archived temporary side after taking over ${target.id}`, at);
       this.db.prepare("INSERT INTO handoff_resume_state(side_id,enabled,routing_paused,reason) VALUES(?,0,1,?) ON CONFLICT(side_id) DO UPDATE SET enabled=0,routing_paused=1,consumer=NULL,lease_until=0,reason=excluded.reason")
         .run(actor.id, "接管后自动归档临时侧");
-      return { ...actor, id: target.id, name: target.name };
+      return this.sideById(target.id)!;
     });
   }
 
