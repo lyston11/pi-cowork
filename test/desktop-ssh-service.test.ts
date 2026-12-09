@@ -79,6 +79,7 @@ test('signed Desktop mailboxes and Pi exchange and review tasks through the same
   const self = (await call('cowork_identity', { name: 'Desktop' })).self;
   assert.equal(self.sessionId, `desktop:ssh:${desktop.key}`);
   assert.equal(self.pid, process.pid);
+  assert.equal(self.clientKind, 'desktop');
   assert.equal(lstatSync(f.path).mode & 0o777, 0o600);
   assert((await call('cowork_sides')).sides.some((s: any) => s.id === cli.id));
   const task = { subject: 'Review material', body: 'Check the attached note', items: ['Read it'], requiresIntegration: false };
@@ -122,6 +123,88 @@ test('signed Desktop mailboxes and Pi exchange and review tasks through the same
   assert.equal(piBoard.sessionSide(cli.sessionId)?.id, cli.id);
   await f.start();
   assert.equal((await call('cowork_identity')).self.id, self.id);
+});
+
+test('signed forced takeover inherits a live SSH mailbox and revokes the replaced key across restart', unix, async t => {
+  const f = fixture(t), service = await f.start(), board = f.board();
+  const original = signer(f.repo), replacement = signer(f.repo);
+  const target = success(await rpc(f.path, original.ticket('cowork_identity', { name: 'Inherited SSH side' }))).self;
+  const temporary = success(await rpc(f.path, replacement.ticket())).self;
+  assert.equal(target.pid, process.pid);
+  assert.equal(temporary.pid, process.pid);
+  const task = success(await rpc(f.path, original.ticket('cowork_create', {
+    subject: 'Continue inherited work', body: 'Keep the existing mailbox and task', items: ['Verify inherited work'],
+  }))).task;
+  const input = { from: target.id, expectedSessionId: target.sessionId, reason: 'User explicitly requested takeover' };
+  failure(await rpc(f.path, replacement.ticket('cowork_takeover', input)), /still running/);
+  failure(await rpc(f.path, replacement.ticket('cowork_takeover', { ...input, force: false })), /still running/);
+  failure(await rpc(f.path, replacement.ticket('cowork_takeover', { ...input, expectedSessionId: 'stale-session', force: true })), /ownership changed/);
+  for (const force of ['true', 1, null]) {
+    failure(await rpc(f.path, replacement.ticket('cowork_takeover', { ...input, force })), /parameters/);
+  }
+  const unsignedForce = replacement.ticket('cowork_takeover', { ...input, force: false });
+  const altered = JSON.parse(Buffer.from(unsignedForce.message, 'base64url').toString());
+  altered.input.force = true;
+  failure(await rpc(f.path, { ...unsignedForce, message: Buffer.from(JSON.stringify(altered)).toString('base64url') }), /signature/);
+  assert.equal(board.sessionSide(target.sessionId)?.id, target.id);
+
+  const ticket = replacement.ticket('cowork_takeover', { ...input, force: true });
+  const inherited = success(await rpc(f.path, ticket)).self;
+  assert.equal(inherited.id, target.id);
+  assert.equal(inherited.name, target.name);
+  assert.equal(inherited.sessionId, temporary.sessionId);
+  assert.equal(inherited.clientKind, 'desktop');
+  assert(board.isSideArchived(temporary.id));
+  failure(await rpc(f.path, ticket), /already used/);
+  failure(await rpc(f.path, original.ticket('cowork_check', { id: task.id, item: 1, checked: true })), /replaced.*takeover/i);
+  failure(await rpc(f.path, original.ticket()), /replaced.*takeover/i);
+  assert.equal(board.read(task.id, inherited.id).items[0].checked, false);
+
+  const call = async (tool: string, params = {}) => success(await rpc(f.path, replacement.ticket(tool, params)));
+  const self = (await call('cowork_identity')).self;
+  assert.equal(self.id, target.id, 'the service cache must track the inherited side, not the temporary side');
+  assert.equal(self.clientKind, 'desktop');
+  assert.equal(self.supportsAutoResume, false);
+  assert.equal(self.capabilities.sshBridge, true);
+  assert.equal(self.capabilities.worktrees, false);
+  assert.equal(self.capabilities.integration, false);
+  assert.equal((await call('cowork_read', { id: task.id })).task.body, 'Keep the existing mailbox and task');
+  assert((await call('cowork_list')).tasks.some((row: any) => row.id === task.id));
+  await call('cowork_reply', { id: task.id, message: 'Continuing inherited work', idempotencyKey: 'inherited-reply' });
+  await call('cowork_check', { id: task.id, item: 1, checked: true });
+  const completed = (await call('cowork_complete', {
+    id: task.id, artifactRef: 'reports/inherited.md', summary: 'Inherited work verified',
+  })).task;
+  assert.equal(completed.state, 'completed');
+  assert.equal(completed.assignee.id, target.id);
+  assert.equal((await call('cowork_close', { id: task.id, note: 'Verified the inherited report' })).task.state, 'closed');
+
+  await service.close();
+  assert.equal(board.sessionSide(inherited.sessionId), undefined);
+  assert.throws(() => board.sessionSide(target.sessionId), /replaced.*takeover/i);
+  await f.start();
+  assert.equal((await call('cowork_identity')).self.id, target.id);
+  assert.equal((await call('cowork_read', { id: task.id })).task.state, 'closed');
+  failure(await rpc(f.path, original.ticket('cowork_reply', {
+    id: task.id, message: 'Old key must not write', idempotencyKey: 'revoked-reply',
+  })), /replaced.*takeover/i);
+  failure(await rpc(f.path, ticket), /already used/);
+});
+
+test('SSH shutdown releases the inherited binding immediately after takeover without another identity read', unix, async t => {
+  const f = fixture(t), service = await f.start(), board = f.board();
+  const original = signer(f.repo), replacement = signer(f.repo);
+  const target = success(await rpc(f.path, original.ticket())).self;
+  const inherited = success(await rpc(f.path, replacement.ticket('cowork_takeover', {
+    from: target.id, expectedSessionId: target.sessionId, reason: 'User requested session replacement', force: true,
+  }))).self;
+  await service.close();
+  assert.equal(inherited.id, target.id);
+  assert.equal(board.sessionSide(inherited.sessionId), undefined, 'shutdown must release the inherited, not temporary, side');
+  assert(!board.sidePage({ scope: 'current' }).sides.some(side => side.id === target.id));
+  await f.start();
+  assert.equal(success(await rpc(f.path, replacement.ticket())).self.id, target.id);
+  failure(await rpc(f.path, original.ticket()), /replaced.*takeover/i);
 });
 
 test('signed panel actions require an existing SSH binding and update the shared side directory', unix, async t => {
@@ -205,7 +288,7 @@ test('signature, canonical encoding, repository, TTL, schema and replay protecti
   failure(await rpc(f.path, desktop.ticket(undefined, {}, { exp: Date.now() + 130_000 })), /120-second/);
   failure(await rpc(f.path, desktop.ticket(undefined, {}, { cwd: f.dir })), /worktree/);
   failure(await rpc(f.path, desktop.ticket(undefined, {}, { nonce: 'z'.repeat(32) })), /nonce/);
-  for (const tool of ['cowork_takeover', 'cowork_remove_side', 'cowork_integrate', 'cowork_workspace']) {
+  for (const tool of ['cowork_remove_side', 'cowork_integrate', 'cowork_workspace']) {
     failure(await rpc(f.path, desktop.ticket(tool)), /not allowed/);
   }
   failure(await rpc(f.path, desktop.ticket('cowork_identity', { actor: 'real-pi', sessionId: 'real-pi' })), /parameters/);
@@ -298,7 +381,7 @@ test('interactive watcher recovers its own socket after SIGKILL and releases the
   assert.equal(f.board().sessionSide(two.self.sessionId), undefined);
 });
 
-test('SIGHUP graceful reload preserves SSH bindings and restarted watcher immediately adopts them without re-binding', unix, async t => {
+test('SIGHUP graceful reload preserves inherited SSH bindings and restarted watcher immediately adopts them without re-binding', unix, async t => {
   const f = fixture(t), desktop = signer(f.repo);
   buildDesktop(join(f.dir, 'desktop/runtime'));
   const entry = join(f.dir, 'desktop-remote-board.mjs');
@@ -329,10 +412,16 @@ test('SIGHUP graceful reload preserves SSH bindings and restarted watcher immedi
     assert.fail('Watcher failed to become ready: ' + w.stderr());
   };
 
-  // 1. Start publisher #1 and bind a Desktop SSH session.
+  // 1. Start publisher #1 and inherit a live Desktop SSH session's mailbox.
   const one = spawnWatcher();
   await waitReady(one);
-  const bound = success(await rpc(f.path, desktop.ticket('cowork_identity', { name: '视频转译侧' }))).self;
+  const original = signer(f.repo);
+  const target = success(await rpc(f.path, original.ticket('cowork_identity', { name: '视频转译侧' }))).self;
+  const bound = success(await rpc(f.path, desktop.ticket('cowork_takeover', {
+    from: target.id, expectedSessionId: target.sessionId, reason: 'User requested a replacement SSH session', force: true,
+  }))).self;
+  assert.equal(bound.id, target.id);
+  assert.equal(bound.sessionId, `desktop:ssh:${desktop.key}`);
   assert.match(bound.id, /^desk_[0-9a-f]{16}$/);
 
   // 2. SIGHUP closes socket cleanly with exit 75 WITHOUT releasing the binding.
@@ -349,6 +438,8 @@ test('SIGHUP graceful reload preserves SSH bindings and restarted watcher immedi
   assert.equal(adopted?.id, bound.id);
   assert.equal(adopted?.name, '视频转译侧');
   assert.equal(adopted?.pid, two.child.pid);
+  assert.equal(adopted?.clientKind, 'desktop');
+  failure(await rpc(f.path, original.ticket()), /replaced.*takeover/i);
   let sideRow: any;
   const snapDeadline = Date.now() + 5000;
   while (Date.now() < snapDeadline) {

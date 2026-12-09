@@ -1,5 +1,6 @@
 export const HANDOFF_EXTENSION_VERSION = "5.4.13";
 
+export type SideClientKind = "antigravity" | "desktop" | "pi";
 export type SideAvailability = "available" | "paused" | "offline" | "archived";
 export type PauseKind = "manual" | "abort" | "error";
 
@@ -15,6 +16,8 @@ export interface Side {
   id: string;
   name: string;
   sessionId: string;
+  clientKind?: SideClientKind;
+  bindingGeneration?: number;
   pid: number;
   worktree: string;
   branch: string;

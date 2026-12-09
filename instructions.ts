@@ -35,7 +35,7 @@ export const COWORK_HOST_ADAPTERS: Record<CoworkPromptHost, string> = {
 
   "desktop-ssh": `## PI-Desktop (SSH) 宿主约定
 - 所有 \`cowork_*\` 工具均返回一次性签名命令，须立即用当前 SSH 工作区内置 Bash 原样执行，以远端 \`ok:true\` 回执为准。
-- SSH 模式支持任务全生命周期、回复、阻塞/解阻塞（\`cowork_block\` / \`cowork_unblock\`）、前置动作（\`cowork_action\`）与只读对账（\`cowork_reconcile\`）；**不开放** \`cowork_workspace\`、\`cowork_integrate\`、\`cowork_takeover\`、\`cowork_remove_side\`。
+- SSH 模式支持任务全生命周期、回复、阻塞/解阻塞（\`cowork_block\` / \`cowork_unblock\`）、前置动作（\`cowork_action\`）、侧接管（\`cowork_takeover\`）与只读对账（\`cowork_reconcile\`）；**不开放** \`cowork_workspace\`、\`cowork_integrate\`、\`cowork_remove_side\`。接管仅在用户明确要求时核对 ID 与 expectedSessionId；驻留宿主仍存活时须确认已释放且无有效租约，或显式传 \`force: true\` 撤销旧会话。
 - SSH 侧新建非代码或自闭环任务默认 \`requiresIntegration=false\`（无需 Git commit，可凭 \`artifactRef\` 交付并关闭）；需合入主线的代码任务须显式 \`requiresIntegration=true\` 并由支持集成的 Pi/Antigravity 侧合入。
 - PI-Desktop SSH 暂不支持空闲自动唤醒：拉取待处理事件请提示用户执行 \`/cowork resume\`。`,
 };

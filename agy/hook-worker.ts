@@ -110,6 +110,7 @@ export async function handleAgyHook(payload: AgyHookPayload): Promise<Record<str
       cwd,
       sessionId: conversationId,
       defaultName: process.env.PI_COWORK_AGY_DEFAULT_NAME?.trim() || "Antigravity",
+      clientKind: "antigravity",
       seedPrefix: "agy:",
     });
     saveAgyLastContext({ conversationId, sideId: side.id, cwd, channelId: channel.id, channelRootDir: channel.rootDir });
