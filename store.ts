@@ -1,5 +1,6 @@
 import { initializeIntegration } from "./integration-store.ts";
 import { initializeWorkspaces } from "./workspaces.ts";
+import { initializeTaskCommits, readTaskCommits } from "./task-commits.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
@@ -316,7 +317,7 @@ export class HandoffStore {
         `);
       });
       this.initializeResume();
-      this.transaction(() => { initializeWorkspaces(this.db); initializeIntegration(this.db); });
+      this.transaction(() => { initializeWorkspaces(this.db); initializeIntegration(this.db); initializeTaskCommits(this.db); });
     } catch (error) {
       this.db.close();
       throw error;
@@ -1469,6 +1470,11 @@ export class HandoffStore {
       ) VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(actor, assignee, subject, taskPriority, body, JSON.stringify(items), JSON.stringify(refs), new Date().toISOString(), key, hash, Number(requiresIntegration));
       return this.read(Number(result.lastInsertRowid), actor);
     });
+  }
+
+  taskCommits(id: number, actor: string) {
+    this.read(id, actor); // Task participant authorization also covers commit evidence.
+    return readTaskCommits(this.db, id);
   }
 
   read(id: number, actor: string): HandoffTask {
