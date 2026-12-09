@@ -71,6 +71,16 @@ export interface CompressionJob {
   modelProfile: string; leaseOwner: string | null; leaseUntil: string | null;
   attempts: number; lastError: string | null; createdAt: string; updatedAt: string;
 }
+export interface MemoryEvidence {
+  key: string; content: string; sourceRefs: MemorySourceRef[]; milestone?: boolean;
+  range?: ContextSourceRange;
+}
+export interface MemoryCheckpoint {
+  key: string; offset: number; identity: string; gap: string | null; updatedAt: string;
+}
+export interface ClaimedCompression {
+  job: CompressionJob; evidence: MemoryEvidence[]; revision: number;
+}
 export interface InjectionBinding { bindingGeneration: number; sessionId: string }
 export interface InjectionKey extends InjectionBinding { snapshotHash: string }
 export interface MemoryInjection extends InjectionKey { sideId: string; injectedAt: string }
@@ -324,6 +334,31 @@ export class MemoryStore {
         );
         CREATE INDEX IF NOT EXISTS side_memory_source_tombstones_side ON side_memory_source_tombstones(side_id,id);
         `);
+        this.#db.exec(`
+          CREATE TABLE IF NOT EXISTS side_memory_revisions (side_id TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0);
+          CREATE TABLE IF NOT EXISTS side_memory_evidence (
+            side_id TEXT NOT NULL, source_key TEXT NOT NULL, payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+            job_id TEXT REFERENCES compression_jobs(id), created_at INTEGER NOT NULL,
+            PRIMARY KEY(side_id,source_key)
+          );
+          CREATE INDEX IF NOT EXISTS side_memory_evidence_queue ON side_memory_evidence(side_id,job_id,created_at);
+          CREATE TABLE IF NOT EXISTS side_memory_collection (
+            side_id TEXT NOT NULL, source_key TEXT NOT NULL, offset_value INTEGER NOT NULL DEFAULT 0,
+            identity TEXT NOT NULL DEFAULT '', gap TEXT, updated_at TEXT NOT NULL,
+            PRIMARY KEY(side_id,source_key)
+          );
+          CREATE TABLE IF NOT EXISTS memory_job_payloads (
+            job_id TEXT PRIMARY KEY REFERENCES compression_jobs(id), payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+            snapshot_revision INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL DEFAULT 0
+          );
+        `);
+        for (const table of ["side_memory_episodes", "side_memory_notes", "side_memory_source_tombstones"]) {
+          for (const operation of ["INSERT", "UPDATE"]) this.#db.exec(`
+            CREATE TRIGGER IF NOT EXISTS ${table}_revision_${operation} AFTER ${operation} ON ${table}
+            BEGIN INSERT INTO side_memory_revisions(side_id,revision) VALUES(NEW.side_id,1)
+              ON CONFLICT(side_id) DO UPDATE SET revision=revision+1; END;
+          `);
+        }
         // Phase 1 used user_version 0. Backfill all sides once, atomically with the marker.
         if (Number(this.#db.prepare("PRAGMA user_version").get()!.user_version) < 2) {
           const forgotten = this.#db.prepare(`
@@ -564,6 +599,148 @@ export class MemoryStore {
   }
   deleteCompressionJob(id: string): void {
     if (!this.#db.prepare("DELETE FROM compression_jobs WHERE side_id=? AND id=?").run(this.#actorSideId, text(id, "job id", 128)).changes) throw new Error("Job not found or not visible");
+  }
+  memoryRevision(): number {
+    return Number(this.#db.prepare("SELECT revision FROM side_memory_revisions WHERE side_id=?").get(this.#actorSideId)?.revision ?? 0);
+  }
+  checkpoint(key: string): MemoryCheckpoint {
+    const row = this.#db.prepare("SELECT * FROM side_memory_collection WHERE side_id=? AND source_key=?").get(this.#actorSideId, text(key, "source key", 4096));
+    return { key, offset: Number(row?.offset_value ?? 0), identity: String(row?.identity ?? ""), gap: row?.gap as string ?? null, updatedAt: String(row?.updated_at ?? "") };
+  }
+  collectionGap(key: string, gap: string | null): void {
+    this.#db.prepare(`INSERT INTO side_memory_collection(side_id,source_key,offset_value,identity,gap,updated_at) VALUES(?,?,0,'',?,?)
+      ON CONFLICT(side_id,source_key) DO UPDATE SET gap=excluded.gap,updated_at=excluded.updated_at`)
+      .run(this.#actorSideId, text(key, "source key", 4096), nullableText(gap, "source gap", 1024), new Date().toISOString());
+  }
+  /** Durable, side-scoped evidence and offset CAS commit together. Lost acknowledgements are safe to retry. */
+  ingestEvidence(records: MemoryEvidence[], progress?: { key: string; expectedOffset: number; offset: number; identity?: string }, cursorInput?: CursorInput): boolean {
+    if (!Array.isArray(records) || records.length > 100) throw new Error("Invalid evidence batch");
+    const clean = records.map(record => {
+      object(record, ["key", "content", "sourceRefs", "milestone", "range"], "evidence");
+      const refs = sourceRefs(record.sourceRefs);
+      if (!refs.length) throw new Error("Evidence requires sources");
+      return { key: text(record.key, "evidence key", 4096), content: text(record.content, "evidence content", 8192), sourceRefs: refs,
+        milestone: record.milestone === true, ...(record.range ? { range: ranges([record.range])[0] } : {}) };
+    });
+    if (Buffer.byteLength(JSON.stringify(clean)) > 96 * 1024) throw new Error("Evidence batch too large");
+    return this.#transaction(() => {
+      if (progress) {
+        const previous = this.checkpoint(progress.key);
+        integer(progress.expectedOffset, "expected offset"); integer(progress.offset, "offset", progress.expectedOffset);
+        if (previous.offset !== progress.expectedOffset) return false;
+        if (previous.identity && previous.identity !== (progress.identity ?? "")) throw new Error("Source identity changed; retained cursor requires review");
+      }
+      for (const record of clean) {
+        // Forget is a durable consumption barrier, not a retryable queue failure.
+        if (record.sourceRefs.some(ref => this.isSourceForgotten(ref))) continue;
+        this.#assertSourcesAllowed(record.sourceRefs);
+        this.#db.prepare("INSERT OR IGNORE INTO side_memory_evidence(side_id,source_key,payload_json,created_at) VALUES(?,?,?,?)")
+          .run(this.#actorSideId, record.key, JSON.stringify(record), Date.now());
+      }
+      if (progress) this.#db.prepare(`INSERT INTO side_memory_collection(side_id,source_key,offset_value,identity,gap,updated_at) VALUES(?,?,?,?,NULL,?)
+        ON CONFLICT(side_id,source_key) DO UPDATE SET offset_value=excluded.offset_value,identity=excluded.identity,gap=NULL,updated_at=excluded.updated_at`)
+        .run(this.#actorSideId, progress.key, progress.offset, progress.identity ?? "", new Date().toISOString());
+      if (cursorInput) this.putCursor(cursorInput);
+      return true;
+    });
+  }
+  /** Immutable batches; small changes wait for a milestone, eight events, or five minutes. */
+  prepareCompression(profile: string, debounceMs: number, maxBytes: number, now = Date.now()): CompressionJob | null {
+    return this.#transaction(() => {
+      const rows = this.#db.prepare("SELECT source_key,payload_json,created_at FROM side_memory_evidence WHERE side_id=? AND job_id IS NULL ORDER BY created_at,rowid LIMIT 100")
+        .all(this.#actorSideId);
+      if (!rows.length || now - Number(rows[0].created_at) < debounceMs) return null;
+      const selected: typeof rows = []; let size = 2;
+      for (const row of rows) {
+        const cost = Buffer.byteLength(String(row.payload_json)) + 1;
+        if (size + cost > maxBytes) break;
+        selected.push(row); size += cost;
+      }
+      if (!selected.length) return null;
+      const evidence: MemoryEvidence[] = selected.map(row => JSON.parse(String(row.payload_json)));
+      if (!evidence.some(e => e.milestone) && rows.length < 8 && now - Number(rows[0].created_at) < 300_000) return null;
+      const id = randomUUID(), at = new Date(now).toISOString();
+      const sourceRange = evidence.flatMap(e => e.range ? [e.range] : []);
+      this.#db.prepare("INSERT INTO compression_jobs(id,side_id,status,source_range_json,model_profile,attempts,created_at,updated_at) VALUES(?,?,'pending',?,?,0,?,?)")
+        .run(id, this.#actorSideId, JSON.stringify(sourceRange), text(profile, "profile", 2048), at, at);
+      this.#db.prepare("INSERT INTO memory_job_payloads(job_id,payload_json) VALUES(?,?)").run(id, JSON.stringify(evidence));
+      for (const row of selected) this.#db.prepare("UPDATE side_memory_evidence SET job_id=? WHERE side_id=? AND source_key=? AND job_id IS NULL")
+        .run(id, this.#actorSideId, String(row.source_key));
+      return this.readCompressionJob(id);
+    });
+  }
+  claimCompression(owner: string, maxAttempts: number, leaseMs: number, now = Date.now(), modelProfile?: string): ClaimedCompression | null {
+    return this.#transaction(() => {
+      this.#db.prepare("UPDATE compression_jobs SET status='failed',lease_owner=NULL,lease_until=NULL,last_error='Final attempt lease expired; sources retained' WHERE side_id=? AND status='running' AND lease_until<=? AND attempts>=?")
+        .run(this.#actorSideId, new Date(now).toISOString(), maxAttempts);
+      if (this.#db.prepare("SELECT 1 FROM compression_jobs WHERE side_id=? AND status='running' AND lease_until>? LIMIT 1")
+        .get(this.#actorSideId, new Date(now).toISOString())) return null;
+      const row = this.#db.prepare(`SELECT j.*,p.payload_json FROM compression_jobs j JOIN memory_job_payloads p ON p.job_id=j.id
+        WHERE j.side_id=? AND j.status<>'done' AND j.attempts<? AND p.next_attempt_at<=?
+          AND (j.status<>'running' OR j.lease_until<=?) ORDER BY j.created_at,j.id LIMIT 1`)
+        .get(this.#actorSideId, integer(maxAttempts, "max attempts", 1, 100), now, new Date(now).toISOString());
+      if (!row) return null;
+      const revision = this.memoryRevision();
+      this.#db.prepare("UPDATE compression_jobs SET status='running',lease_owner=?,lease_until=?,attempts=attempts+1,model_profile=?,updated_at=? WHERE id=? AND side_id=?")
+        .run(text(owner, "lease owner", 256), new Date(now + integer(leaseMs, "lease ms", 1000)).toISOString(), text(modelProfile ?? row.model_profile, "profile", 2048), new Date(now).toISOString(), String(row.id), this.#actorSideId);
+      this.#db.prepare("UPDATE memory_job_payloads SET snapshot_revision=? WHERE job_id=?").run(revision, String(row.id));
+      return { job: this.readCompressionJob(String(row.id)), evidence: JSON.parse(String(row.payload_json)), revision };
+    });
+  }
+  deferCompression(id: string, owner: string, reason: string, now = Date.now()): boolean {
+    return this.#transaction(() => {
+      const old = this.readCompressionJob(id);
+      if (old.status !== "running" || old.leaseOwner !== owner) return false;
+      this.#db.prepare("UPDATE compression_jobs SET status='pending',lease_owner=NULL,lease_until=NULL,attempts=max(0,attempts-1),last_error=?,updated_at=? WHERE side_id=? AND id=?")
+        .run(text(reason, "compression delay", 8192), new Date(now).toISOString(), this.#actorSideId, id);
+      this.#db.prepare("UPDATE memory_job_payloads SET next_attempt_at=? WHERE job_id=?").run(now + 60_000, id);
+      return true;
+    });
+  }
+  failCompression(id: string, owner: string, error: string, now = Date.now()): boolean {
+    return this.#transaction(() => {
+      const old = this.readCompressionJob(id);
+      if (old.status !== "running" || old.leaseOwner !== owner) return false;
+      this.#db.prepare("UPDATE compression_jobs SET status='failed',lease_owner=NULL,lease_until=NULL,last_error=?,updated_at=? WHERE side_id=? AND id=?")
+        .run(text(error, "compression error", 8192), new Date(now).toISOString(), this.#actorSideId, id);
+      this.#db.prepare("UPDATE memory_job_payloads SET next_attempt_at=? WHERE job_id=?")
+        .run(now + Math.min(3_600_000, 30_000 * 2 ** Math.min(old.attempts - 1, 7)), id);
+      return true;
+    });
+  }
+  /** No hot DB access: publishing cannot enqueue a main-agent wakeup. */
+  publishCompression(claim: ClaimedCompression, owner: string, input: EpisodeInput, notes: NoteInput[], now = Date.now()): MemoryEpisode {
+    return this.#transaction(() => {
+      const current = this.readCompressionJob(claim.job.id);
+      const payload = this.#db.prepare("SELECT snapshot_revision,payload_json FROM memory_job_payloads WHERE job_id=?").get(current.id);
+      if (current.status !== "running" || current.leaseOwner !== owner || !current.leaseUntil || Date.parse(current.leaseUntil) <= now ||
+          Number(payload?.snapshot_revision) !== claim.revision || this.memoryRevision() !== claim.revision) throw new Error("Stale compression lease or memory revision");
+      const evidence: MemoryEvidence[] = JSON.parse(String(payload!.payload_json));
+      const allowed = new Set(evidence.flatMap(e => e.sourceRefs.map(sourceFingerprint)));
+      for (const record of [input, ...notes]) {
+        const refs = sourceRefs(record.sourceRefs);
+        if (!refs.length || refs.some(ref => !allowed.has(sourceFingerprint(ref)))) throw new Error("Compression source outside claimed evidence");
+        this.#assertSourcesAllowed(refs);
+      }
+      // Check ALL request evidence, not just citations selected by an untrusted model.
+      this.#assertSourcesAllowed(evidence.flatMap(e => e.sourceRefs));
+      const episode = this.#insertEpisode(input, 1);
+      for (const note of notes) this.#insertNote(note);
+      this.#db.prepare("UPDATE compression_jobs SET status='done',lease_owner=NULL,lease_until=NULL,last_error=NULL,updated_at=? WHERE side_id=? AND id=?")
+        .run(new Date(now).toISOString(), this.#actorSideId, current.id);
+      return episode;
+    });
+  }
+  pipelineStatus() {
+    const counts = Object.fromEntries(this.#db.prepare("SELECT status,count(*) AS n FROM compression_jobs WHERE side_id=? GROUP BY status")
+      .all(this.#actorSideId).map(row => [String(row.status), Number(row.n)]));
+    const sources = this.#db.prepare("SELECT * FROM side_memory_collection WHERE side_id=? ORDER BY source_key LIMIT 100").all(this.#actorSideId)
+      .map(row => this.checkpoint(String(row.source_key)));
+    const jobs = this.#db.prepare(`SELECT j.id,j.status,j.model_profile,j.attempts,j.last_error,j.lease_until,p.next_attempt_at
+      FROM compression_jobs j LEFT JOIN memory_job_payloads p ON p.job_id=j.id WHERE j.side_id=? AND j.status<>'done' ORDER BY j.created_at LIMIT 30`)
+      .all(this.#actorSideId);
+    return { counts: { pending: 0, running: 0, done: 0, failed: 0, ...counts }, jobs, sources,
+      unbatched: Number(this.#db.prepare("SELECT count(*) AS n FROM side_memory_evidence WHERE side_id=? AND job_id IS NULL").get(this.#actorSideId)!.n) };
   }
   /** One receipt per binding, regardless of later summary changes; keeps the first hash/time. */
   recordInjection(input: InjectionKey): boolean {

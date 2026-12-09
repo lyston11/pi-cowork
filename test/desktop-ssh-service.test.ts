@@ -562,3 +562,25 @@ test('SSH supports block/unblock/action/reconcile, commit-less non-code completi
   const reconciled = await call('cowork_reconcile', {});
   assert.ok(reconciled.reconciliation);
 });
+
+
+test('signed internal memory ingestion is session-scoped, replay-safe and not a model tool', unix, async t => {
+  const f = fixture(t); const service = await f.start();
+  const own = signer(f.repo), stranger = signer(f.repo);
+  const self = success(await rpc(f.path, own.ticket())).self;
+  const batch = { version: 1, logId: 'a'.repeat(64), identity: 'b'.repeat(64), startByte: 0, endByte: 128,
+    messages: [{ messageId: 'desktop-m1', role: 'user', text: 'decision Authorization: Bearer secret' }] };
+  const ticket = own.ticket('cowork_desktop_memory_ingest', batch);
+  assert.equal(success(await rpc(f.path, ticket)).nextByte, 128);
+  failure(await rpc(f.path, ticket), /already used/);
+  assert.equal(success(await rpc(f.path, own.ticket('cowork_desktop_memory_ingest', batch))).duplicate, true);
+  failure(await rpc(f.path, stranger.ticket('cowork_desktop_memory_ingest', batch)), /Bind/);
+  failure(await rpc(f.path, own.ticket('cowork_desktop_memory_ingest', { ...batch, sideId: self.id })), /Invalid/);
+  failure(await rpc(f.path, own.ticket('cowork_desktop_memory_ingest', { ...batch, endByte: 100000 })), /Invalid/);
+  const status = success(await rpc(f.path, own.ticket('cowork_memory', { action: 'status' })));
+  assert.equal(status.cursors.items[0].byteOffset, 128);
+  assert.equal(status.compression.unbatched, 1);
+  assert.equal(status.collection.hasGap, false);
+  service.memoryTick();
+  await new Promise(resolve => setTimeout(resolve, 10));
+});

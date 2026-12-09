@@ -1472,6 +1472,19 @@ export class HandoffStore {
     });
   }
 
+  /** Bounded read-only feed for background memory. Ownership is always SQL-scoped. */
+  memoryEvidencePage(actor: string, kind: "tasks" | "events" | "commits", after = 0) {
+    integer(after, "memory source offset", 0);
+    if (kind === "tasks") return this.db.prepare(`SELECT id AS position,id,subject,body,created_at FROM handoff_tasks
+      WHERE id>? AND (creator=? OR assignee=?) ORDER BY id LIMIT 24`).all(after, actor, actor);
+    if (kind === "events") return this.db.prepare(`SELECT e.seq AS position,e.task_id,e.kind,e.data_json,e.at,t.subject FROM handoff_task_events e
+      JOIN handoff_tasks t ON t.id=e.task_id WHERE e.seq>? AND (t.creator=? OR t.assignee=?) ORDER BY e.seq LIMIT 24`).all(after, actor, actor);
+    if (kind !== "commits") throw new Error("Invalid memory source feed");
+    return this.db.prepare(`SELECT c.rowid AS position,c.task_id,c.commit_oid,c.parent_oids_json,c.subject,c.author,c.authored_at,c.files_stat_json,c.is_superseded
+      FROM handoff_task_commits c LEFT JOIN handoff_tasks t ON t.id=c.task_id
+      WHERE c.rowid>? AND c.side_id=? AND (c.task_id IS NULL OR t.creator=? OR t.assignee=?) ORDER BY c.rowid LIMIT 24`).all(after, actor, actor, actor);
+  }
+
   taskCommits(id: number, actor: string) {
     this.read(id, actor); // Task participant authorization also covers commit evidence.
     return readTaskCommits(this.db, id);

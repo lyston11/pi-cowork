@@ -19,6 +19,7 @@ export interface AgyHookPayload {
   cwd?: string;
   workspacePaths?: string[];
   lastUserInput?: string;
+  transcriptPath?: string;
   terminationReason?: string;
   error?: string;
   continuationActive?: boolean;
@@ -114,7 +115,9 @@ export async function handleAgyHook(payload: AgyHookPayload): Promise<Record<str
       clientKind: "antigravity",
       seedPrefix: "agy:",
     });
-    saveAgyLastContext({ conversationId, sideId: side.id, cwd, channelId: channel.id, channelRootDir: channel.rootDir });
+    let transcriptPath: string | undefined;
+    try { if (typeof payload.transcriptPath === "string" && payload.transcriptPath.endsWith(".jsonl")) transcriptPath = toWslPath(payload.transcriptPath); } catch {}
+    saveAgyLastContext({ conversationId, sideId: side.id, cwd, channelId: channel.id, channelRootDir: channel.rootDir, ...(transcriptPath ? { transcriptPath } : {}) });
     if (payload.lastUserInput) {
       recordAgyConversationHint(conversationId, payload.lastUserInput);
     }

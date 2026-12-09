@@ -1,3 +1,4 @@
+import { backgroundMemoryTick } from "./memory-worker.ts";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -143,7 +144,12 @@ export default async function piCoworkDesktop(pi: DesktopAPI): Promise<void> {
   // Only SQLite on empty ticks. Never retain a hook context or ask the host
   // to wake the model; full Git reconciliation stays single-flight per session.
   const pollCloseout = () => {
-    if (stopped || agentActive || auditRun || !store || !repo || !self) return;
+    if (stopped || agentActive || !store || !self || !cwd || !isCoworkEnabled(cwd)) return;
+    const rawId = sessionId?.slice("desktop:".length);
+    const log = rawId && /^[a-zA-Z0-9_-]+$/.test(rawId)
+      ? join(process.env.PI_DESKTOP_DATA_DIR || join(homedir(), ".pi-desktop"), "sessions", `${rawId}.jsonl`) : undefined;
+    void backgroundMemoryTick(store, self, "desktop", log);
+    if (auditRun || !repo) return;
     try { if (store.hasWorkspaceCloseoutCandidate(repo, self.id)) audit(); }
     catch { /* Retry a busy/unavailable board on a later tick. */ }
   };
