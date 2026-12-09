@@ -218,6 +218,8 @@ export async function runWorkspaceAudit(options: {
   try {
     const report = await ledger.reconcile(cwd, actor);
     if (board().isSideArchived(actor)) return;
+    await ledger.collectCommits(cwd, actor);
+    if (board().isSideArchived(actor)) return;
     if (report.policy && report.complete && !report.outsideQueue.length && report.mainDifference?.[0] === 0 && report.mainDifference?.[1]) {
       const mainSync = await ledger.syncMain(cwd);
       if (mainSync.state === "synced" || mainSync.state === "current") {
@@ -248,6 +250,18 @@ export interface CoworkToolContext {
   onResumeStart?: (self: Side) => void;
   onResumeStop?: () => void;
   onIntegrationStart?: () => void;
+}
+
+// Scan failures are returned as evidence, not recurring notifications or blockers.
+// Watermarks advance only after successful capture, so the next action can retry.
+async function collectWorkspaceCommits(rt: CoworkToolContext) {
+  const ledger = new WorkspaceLedger(rt.board());
+  try {
+    const errors = await ledger.collectCommits(rt.cwd, rt.identity().id);
+    return errors.length ? { commitCollectionErrors: errors } : {};
+  } catch (error) {
+    return { commitCollectionErrors: [{ reason: error instanceof Error ? error.message : String(error) }] };
+  } finally { ledger.close(); }
 }
 
 export interface CoworkToolSpec {
@@ -407,7 +421,7 @@ export function createCoworkTools(): CoworkToolSpec[] {
       parameters: Type.Object({ id: idSchema }),
       async execute(input, rt) {
         const task = rt.board().read(input.id, rt.identity().id);
-        return toolResult({ task, revision: modelTask(task).revision }, true);
+        return toolResult({ task, commits: rt.board().taskCommits(input.id, rt.identity().id), revision: modelTask(task).revision }, true);
       },
     },
     {
@@ -469,7 +483,7 @@ export function createCoworkTools(): CoworkToolSpec[] {
                 formattedMessage,
               );
         const closeoutHint = buildCloseoutHint(board, actor);
-        return toolResult({ task, ...notification, ...(closeoutHint ? { closeoutHint } : {}) });
+        return toolResult({ task, ...notification, ...await collectWorkspaceCommits(rt), ...(closeoutHint ? { closeoutHint } : {}) });
       },
     },
     {
@@ -489,7 +503,10 @@ export function createCoworkTools(): CoworkToolSpec[] {
       name: "cowork_reply", label: "Reply to a task", rendersTasks: true,
       description: "Append substantive input or clarification to a task and notify the peer. Include inReplyTo when replying to a peer reply seq; reuse idempotencyKey on retries.",
       parameters: Type.Object({ id: idSchema, message: Type.String({ minLength: 1, maxLength: 4000 }), idempotencyKey: Type.String({ minLength: 1, maxLength: 160 }), inReplyTo: Type.Optional(idSchema) }),
-      async execute(input, rt) { return toolResult({ task: rt.board().reply(input.id, rt.identity().id, input.message, input.idempotencyKey, input.inReplyTo) }); },
+      async execute(input, rt) {
+        const task = rt.board().reply(input.id, rt.identity().id, input.message, input.idempotencyKey, input.inReplyTo);
+        return toolResult({ task, ...await collectWorkspaceCommits(rt) });
+      },
     },
     {
       name: "cowork_unblock", label: "Clear a verified task blocker", rendersTasks: true,
@@ -503,7 +520,10 @@ export function createCoworkTools(): CoworkToolSpec[] {
       name: "cowork_check", label: "Check an assigned task item", rendersTasks: true,
       description: "Assignee only: check or uncheck a 1-based checklist item on an open task.",
       parameters: Type.Object({ id: idSchema, item: idSchema, checked: Type.Boolean() }),
-      async execute(input, rt) { return toolResult({ task: rt.board().check(input.id, rt.identity().id, input.item, input.checked) }); },
+      async execute(input, rt) {
+        const task = rt.board().check(input.id, rt.identity().id, input.item, input.checked);
+        return toolResult({ task, ...await collectWorkspaceCommits(rt) });
+      },
     },
     {
       name: "cowork_complete", label: "Submit a completed CoWork task", rendersTasks: true,
@@ -518,12 +538,14 @@ export function createCoworkTools(): CoworkToolSpec[] {
       async execute(input, rt) {
         const board = rt.board(), actor = requireActiveSide(board, rt.identity()).id;
         const task = board.read(input.id, actor);
+        if (task.assignee.id !== actor) throw new Error("Only the assigned side can complete this task");
+        const collection = await collectWorkspaceCommits(rt);
         const ledger = new WorkspaceLedger(board);
         try {
           if (!task.requiresIntegration && !input.commit) {
             const completed = board.complete(input.id, actor, null, input.summary, undefined, input.artifactRef);
             const closeoutHint = buildCloseoutHint(board, actor);
-            return toolResult({ task: completed, ...(closeoutHint ? { closeoutHint } : {}) });
+            return toolResult({ task: completed, ...collection, ...(closeoutHint ? { closeoutHint } : {}) });
           }
           if (!input.commit) {
             throw new Error("Code tasks (requiresIntegration=true) require a real Git commit hash");
@@ -534,7 +556,7 @@ export function createCoworkTools(): CoworkToolSpec[] {
             const material = await ledger.preserveMaterial(implementation, actor, input.id, resolved);
             const completed = board.complete(input.id, actor, resolved, input.summary, undefined, input.artifactRef);
             const closeoutHint = buildCloseoutHint(board, actor);
-            return toolResult({ task: completed, material,
+            return toolResult({ task: completed, material, ...collection,
               branchCloseout: "Task acceptance and branch retirement are separate; reconcile and retire the branch after review.",
               ...(closeoutHint ? { closeoutHint } : {}) });
           }
@@ -542,7 +564,7 @@ export function createCoworkTools(): CoworkToolSpec[] {
           const delivery = await ledger.snapshot(implementation, actor, input.id, resolved);
           const completed = board.complete(input.id, actor, resolved, input.summary, delivery.id, input.artifactRef);
           const closeoutHint = buildCloseoutHint(board, actor);
-          return toolResult({ task: completed, delivery,
+          return toolResult({ task: completed, delivery, ...collection,
             reconciliation: await ledger.reconcile(rt.cwd, actor),
             ...(closeoutHint ? { closeoutHint } : {}) });
         } finally { ledger.close(); }

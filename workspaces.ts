@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { git, gitSync, integrationRepository } from "./repository.ts";
 import type { IntegrationCheck } from "./types.ts";
 import type { HandoffStore } from "./store.ts";
+import { TaskCommitLedger } from "./task-commits.ts";
 
 export function initializeWorkspaces(db: DatabaseSync): void {
   db.exec(`
@@ -115,6 +116,18 @@ export class WorkspaceLedger {
     this.db.exec('CREATE TABLE IF NOT EXISTS handoff_branch_retirements(id TEXT PRIMARY KEY,repo TEXT NOT NULL,actor TEXT NOT NULL,branch TEXT NOT NULL,tip TEXT NOT NULL,ref TEXT NOT NULL,note TEXT NOT NULL,evidence_json TEXT NOT NULL)');
   }
   close() { this.db.close(); }
+  async collectCommits(cwd: string, actor: string) {
+    const errors: { workspaceId: string; reason: string }[] = [];
+    const repo = integrationRepository(cwd).repo;
+    for (const w of this.all(repo, actor).filter(w => w.state === 'active')) {
+      try { await new TaskCommitLedger(this.db, this.store).scan(w); }
+      catch (error) { errors.push({ workspaceId: w.id, reason: error instanceof Error ? error.message : String(error) }); }
+    }
+    return errors;
+  }
+  recordIntegration(cwd: string, actor: string, taskId: number, oid: string, deliveryId?: string) {
+    new TaskCommitLedger(this.db, this.store).integration(cwd, actor, taskId, oid, deliveryId);
+  }
   private transaction<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
     try { const result = fn(); this.db.exec('COMMIT'); return result; } catch (error) { this.db.exec('ROLLBACK'); throw error; }
@@ -221,7 +234,7 @@ export class WorkspaceLedger {
     const current = this.all(target.repo).find(w => w.state === 'active' && (w.path === path || w.branch === branch));
     if (current) {
       if (current.owner !== actor || current.path !== path || current.targetKey !== target.targetKey) throw new Error('Workspace/branch is already registered to another owner or target; reconcile it first');
-      return this.transaction(() => {
+      const result = this.transaction(() => {
         const registered = this.read(current.id, actor);
         if (registered.state !== 'active' || registered.branch !== current.branch) throw new Error('Workspace registration changed; retry register');
         const tasks = [...new Set([...registered.tasks, ...taskIds])];
@@ -242,15 +255,19 @@ export class WorkspaceLedger {
         } else this.db.prepare('UPDATE handoff_workspaces SET tasks_json=? WHERE id=?').run(JSON.stringify(tasks), registered.id);
         return this.read(registered.id, actor);
       });
+      await new TaskCommitLedger(this.db, this.store).scan(result);
+      return result;
     }
     const head = await this.remoteHead(path), base = await git(path, ['merge-base', head, 'HEAD']);
     const id = randomUUID();
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       this.db.prepare('INSERT INTO handoff_workspaces(id,repo,target_key,owner,path,branch,base,tasks_json,at) VALUES(?,?,?,?,?,?,?,?,?)')
         .run(id, target.repo, target.targetKey, actor, path, branch, base, JSON.stringify(taskIds), new Date().toISOString());
       this.event(id, actor, 'register', { base, branch, path });
       return this.read(id, actor);
     });
+    await new TaskCommitLedger(this.db, this.store).scan(result);
+    return result;
   }
   private event(id: string, actor: string, kind: string, data: unknown) {
     this.db.prepare('INSERT INTO handoff_workspace_events(workspace_id,actor,kind,data_json,at) VALUES(?,?,?,?,?)')
@@ -263,14 +280,18 @@ export class WorkspaceLedger {
     await git(cwd, ['merge-base', '--is-ancestor', w.base, tip]);
     await git(cwd, ['merge-base', '--is-ancestor', tip, 'HEAD']);
     const previous = this.db.prepare('SELECT id FROM handoff_deliveries WHERE workspace_id=? AND base=? AND tip=?').get(w.id, w.base, tip);
-    if (previous) return this.delivery(String(previous.id));
+    if (previous) {
+      const delivery = this.delivery(String(previous.id));
+      new TaskCommitLedger(this.db, this.store).delivery(cwd, w, delivery, taskId);
+      return delivery;
+    }
     const commits = list(await git(cwd, ['rev-list', '--reverse', `${w.base}..${tip}`]));
     const files = (await git(cwd, ['diff', '--name-status', '-z', w.base, tip])).split('\0').filter(Boolean);
     const tree = await git(cwd, ['rev-parse', `${tip}^{tree}`]);
     const id = randomUUID(), ref = `refs/pi-cowork/deliveries/${id}`;
     const digest = createHash('sha256').update(JSON.stringify({ base: w.base, tip, tree, commits, files })).digest('hex');
     await git(cwd, ['update-ref', ref, tip, '']);
-    return this.transaction(() => {
+    const delivery = this.transaction(() => {
       const existing = this.db.prepare('SELECT id FROM handoff_deliveries WHERE workspace_id=? AND base=? AND tip=?').get(w.id, w.base, tip);
       if (existing) return this.delivery(String(existing.id));
       this.db.prepare('INSERT INTO handoff_deliveries(id,workspace_id,base,tip,tree,commits_json,files_json,digest,ref,at) VALUES(?,?,?,?,?,?,?,?,?,?)')
@@ -278,6 +299,8 @@ export class WorkspaceLedger {
       this.event(w.id, actor, 'delivery', { id, tip, digest });
       return this.delivery(id);
     });
+    new TaskCommitLedger(this.db, this.store).delivery(cwd, w, delivery, taskId);
+    return delivery;
   }
   policy(targetKey: string) {
     const row = this.db.prepare('SELECT * FROM handoff_integration_targets WHERE target_key=?').get(targetKey);
@@ -450,6 +473,10 @@ export class WorkspaceLedger {
     const ref = `refs/pi-cowork/materials/${taskId}/${tip}`;
     const existing = await git(cwd, ['rev-parse', '--verify', ref]).catch(() => null);
     if (existing !== tip) await git(cwd, ['update-ref', ref, tip, '']);
+    const repo = gitSync(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+    const path = realpathSync(gitSync(cwd, ['rev-parse', '--show-toplevel']));
+    const w = this.all(repo, task.assignee.id).find(w => w.state === 'active' && w.path === path && w.tasks.includes(taskId));
+    new TaskCommitLedger(this.db, this.store).material(cwd, repo, task.assignee.id, taskId, tip, w);
     return { taskId, commit: tip, ref, state: 'preserved-not-integrated' as const };
   }
   private async materialCommits(cwd: string, actor?: string) {

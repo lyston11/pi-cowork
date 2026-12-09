@@ -30,6 +30,8 @@ export function reconcilePushedIntegration(cwd: string, store: HandoffStore, tas
       if (task.integration.state !== 'pushed') throw new Error(`Integration is ${task.integration.state}; resolve it before closing`);
       const job = queue.read(task.integration.jobId);
       verifyPushedIntegration(cwd, job);
+      const ledger = new WorkspaceLedger(store);
+      try { ledger.recordIntegration(cwd, actor, taskId, job.mainCommit!, job.deliveryId); } finally { ledger.close(); }
       return job;
     }
     const current = integrationRepository(cwd);
@@ -43,8 +45,11 @@ export function reconcilePushedIntegration(cwd: string, store: HandoffStore, tas
           gitSync(cwd, ['merge-base', '--is-ancestor', source.commit, ref]);
           gitSync(cwd, ['merge-base', '--is-ancestor', source.mainCommit!, ref]);
         } catch { continue; }
-        return queue.reusePushed(taskId, actor, commit, source,
+        const reused = queue.reusePushed(taskId, actor, commit, source,
           `Reused verified pushed integration ${source.jobId} from task #${source.taskId}; its delivered commit contains this exact delivery. ${note}`.slice(0, 4000));
+        const ledger = new WorkspaceLedger(store);
+        try { ledger.recordIntegration(cwd, actor, taskId, reused.mainCommit!, reused.deliveryId); } finally { ledger.close(); }
+        return reused;
       }
     } finally { gitSync(cwd, ['update-ref', '-d', ref]); }
     throw new Error('No verified pushed integration covers this delivery. Either participant may review and queue cowork_integrate with the frozen delivery range and project checks; no new user approval is required.');
@@ -202,6 +207,8 @@ export class IntegrationWorker {
         const confirmed = await this.git(["rev-parse", `${ref}/confirmed`]);
         if (!await this.ancestor(pushed, confirmed)) throw new Error("Remote main no longer contains the integration; recheck before closure");
       }
+      const ledger = new WorkspaceLedger(this.store);
+      try { ledger.recordIntegration(dirname(this.repo), job.creator, job.taskId, pushed, job.deliveryId); } finally { ledger.close(); }
       const results = job.directRelease ? `按用户直发指令跳过 ${job.directRelease.skipTests.length} 项测试（未运行），其余 ${job.checks.length} 项检查已执行。` : `通过 ${job.checks.length} 项合并后检查。`;
       this.queue.finish(job.jobId, "pushed", `已核实 origin/main 包含交付提交，${results}集成提交 ${pushed}；本地 main 独立同步，其结果不阻塞本交付或后续集成，可用 cowork_reconcile 查看。${job.note}`, pushed);
     } catch (error) {
