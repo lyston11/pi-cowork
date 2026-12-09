@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { backgroundMemoryTick } from "./memory-worker.ts";
 import { resolve } from "node:path";
 import { Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { HandoffStore, type HumanTaskSnapshot } from "./store.ts";
@@ -78,7 +79,11 @@ export default function piCowork(pi: ExtensionAPI): void {
     if (ctx.mode === 'tui' || ctx.mode === 'rpc') {
       // Closing a task on another side or releasing a worktree must not require
       // a new model turn. Reuse the serialized audit; never wake a paused Agent.
-      auditTimer = setInterval(() => { if (ctx.isIdle() && activeSide && board().resumeStatus(activeSide.id).enabled) audit(ctx); }, 60_000);
+      auditTimer = setInterval(() => {
+        if (!ctx.isIdle() || !activeSide || !isCoworkEnabled(cwd)) return;
+        void backgroundMemoryTick(board(), activeSide, "pi", ctx.sessionManager.getSessionFile?.());
+        if (board().resumeStatus(activeSide.id).enabled) audit(ctx);
+      }, 60_000);
       auditTimer.unref();
     }
   });

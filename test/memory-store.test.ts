@@ -60,7 +60,7 @@ test("memory creates only its own WAL database and required tables", t => {
   try {
     assert.equal(db.prepare("PRAGMA journal_mode").get()!.journal_mode, "wal");
     assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(row => row.name),
-      ["compression_jobs", "context_source_cursors", "side_memory_episodes", "side_memory_injections", "side_memory_notes", "side_memory_source_tombstones"]);
+      ["compression_jobs", "context_source_cursors", "memory_job_payloads", "side_memory_collection", "side_memory_episodes", "side_memory_evidence", "side_memory_injections", "side_memory_notes", "side_memory_revisions", "side_memory_source_tombstones"]);
     const columns = db.prepare("PRAGMA table_info(side_memory_episodes)").all().map(row => row.name);
     for (const name of ["summary_short", "summary_detail", "failed_attempts_json", "validation_json", "source_refs_json", "generation", "superseded_by", "forgotten_at"]) assert(columns.includes(name));
   } finally { db.close(); }

@@ -22,6 +22,11 @@ const watchedRuntimeFiles = [
   'desktop-ssh-session.cjs',
   'tools.ts',
   'store.ts',
+  'memory-store.ts',
+  'memory-ingest.ts',
+  'memory-worker.ts',
+  'memory-model.ts',
+  'memory-config.ts',
   'board-side-actions.ts',
   'board-branch-actions.ts',
   'agy/board-state.ts',
@@ -306,6 +311,7 @@ async function main(args) {
         throw new Error('The named Git worktree was replaced');
       }
       publish(root, service);
+      service?.memoryTick();
     } catch (error) { console.error(`Board refresh failed: ${error.message}`); }
   };
   timer = setInterval(tick, refreshMs);

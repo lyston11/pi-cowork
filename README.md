@@ -489,13 +489,56 @@ Agent 调用工具时，扩展从真实 Pi 会话获取本侧身份。工具不�
 
 数据库是本机持久状态，不随源码 push 或 GitHub 仓库同步。文件系统损坏仍需要备份恢复；扩展没有跨机器同步或自动备份服务。重载和会话关闭会释放本进程的数据库连接。
 
+### 独立后台记忆压缩与采集（阶段 3）
+
+压缩在持有双库的机器上运行，复用 Pi/Desktop 的 60 秒空闲定时器、AGY daemon 低频周期与 SSH 看板发布器。它不是主 Agent 的子回合，不发送模型续跑消息，不修改接班回执或逐轮提示词。没有常驻宿主时队列保留，重启后继续；未配置模型时不发起任何模型调用。
+
+用户配置只读取 `~/.pi/agent/state/pi-handoff/memory-config.json`（设置 `PI_COWORK_STATE_DIR` 时读取该绝对目录）。不查找仓库配置，也不接受工具参数覆盖端点或选择本侧身份。例如本机兼容端点：
+
+```json
+{
+  "enabled": true,
+  "profiles": {
+    "local": { "runner": "http", "protocol": "openai", "baseUrl": "http://127.0.0.1:11434/v1", "model": "your-local-model", "timeoutMs": 60000 }
+  },
+  "defaultProfile": "local",
+  "fallbackProfiles": [],
+  "maxConcurrency": 1,
+  "maxAttempts": 3,
+  "debounceMs": 30000,
+  "maxInputTokens": 6000,
+  "maxOutputTokens": 2000,
+  "maxCallsPerDay": 100,
+  "maxTokensPerDay": 200000
+}
+```
+
+- `http` 支持 OpenAI-compatible `POST /v1/chat/completions` 与 `protocol: "anthropic"` 的 `POST /v1/messages`。`baseUrl` 是以 `/v1` 结尾的 API 根目录（允许代理前缀）。远程端点必须 HTTPS；仅 loopback 本地无鉴权端点可用 HTTP。需要密钥时设置 `apiKeyEnv` 为本机环境变量名，不在配置里写密钥，不跨机器复制凭据。
+- `pi-cli` profile 使用 `{ "runner": "pi-cli", "model": "provider/model", "timeoutMs": 60000 }`，复用本机 Pi 认证；不能隐式选择主 Agent 当前模型。已核实 Pi 1.8：临时隔离配置通过本机文件符号链接复用用户 `auth.json` / `models.json`（认证刷新保持 Pi 的真实文件锁，不复制密钥）；不加载用户/仓库扩展、工具或上下文。一次性预算扩展将请求输入限定为脱敏批次，并强制输出 token 上限、拒绝第二次请求；仅支持已验证的 OpenAI completions/responses、Azure/Codex responses 与 Anthropic messages API 家族，其余明确失败而不绕过预算。若宿主不支持文件符号链接或该 Pi 扩展 API，也会保留队列并报告失败。所有备用 profile 必须逐一列入 `fallbackProfiles`；一次失败不会自行升级到更贵模型。
+- `enabled` 缺省时，只有有效 `defaultProfile` 才启用。`enabled:false`、配置缺失/非法、超时或模型返回非法 JSON 均保留来源与队列。不向主会话输出维护提醒。
+- 日预算与并发预约位于用户状态目录的 `memory-budget.sqlite`，跨频道/进程共享。输入以 UTF-8 字节加请求包络余量作保守 token 预约，输出使用请求硬上限；失败和显式 fallback 也计入预算。它是调用准入上限，不是精确 tokenizer 计量或供应商账单。预算太小会保留批次并在 `status` 显示失败，不丢弃来源。
+- 任务创建、回复、勾选、阻塞、交付、关闭、重开和本侧真实 Git 节点以持久水位增量入库。里程碑、累计 8 条来源或等待 5 分钟后可组成批次，并经过 `debounceMs`；不因每条消息立即调模型。
+- `memory.sqlite` 原子领取租约，每侧最多一个运行中作业。模型请求期间不持写锁；发布时复查租约有效期、记忆 revision、来源允许集和遗忘墓碑，经历、候选笔记与 `done` 同事务提交。失败按 30 秒起指数退避（最多 1 小时），达到 `maxAttempts` 保留为 failed，调整配置后可继续领取；不改写 `handoff.sqlite` 实时任务状态。
+- 只采集可见 user/assistant 文本与简化工具结果，排除私有 thinking/reasoning、常见凭据字段、接班记忆块和压缩自身输出。脱敏是数据最小化，不保证识别任意自由文本中的所有秘密；启用外部模型前仍应确认数据边界。
+
+| 宿主 | 实际来源与边界 |
+|---|---|
+| Pi CLI | `sessionManager.getSessionFile()` 返回的原生树形 JSONL；未落盘/内存会话报告缺口。 |
+| PI-Desktop 本地 | 用户数据目录 `sessions/<session-id>.jsonl`，schema 2 `blocks`；不把兼容层空的 `getSessionFile()` 当作真实路径。 |
+| Antigravity | 现有 hook 的 `transcriptPath` 登记给 daemon；解析 `USER_INPUT` / `PLANNER_RESPONSE` / `GENERIC` 步骤，不读取 `thinking`。Windows 路径经已有 WSL 转换；缺路径或不可达时不猜测其他会话。 |
+| PI-Desktop SSH | 远端签名 socket 内部动作 `cowork_desktop_memory_ingest`，每批最多 48 KiB / 24 条、64 KiB 原始偏移跨度，重放及会话绑定校验。Desktop 0.24 无公开后台跨机传输 API，因此当前自动路径仅采集任务/提交，明确报告客户端日志不可达；**不宣称自动跨机日志同步已打通**，不走主 Agent Bash，不借用私有凭据。 |
+
+日志每次只读有界完整 JSONL 行，来源入库与游标前移同事务。部分行、坏 JSON、截断/替换文件会保留水位并报告缺口；重复批次可安全重试。原始日志仍在宿主上，队列只存脱敏截断证据和来源指针。
+
+`cowork_memory({ "action": "status" })` 返回本侧条目数、待处理/运行/失败队列、attempts/退避时间、当前 profile（或待配置）、采集水位、分页游标和来源缺口。该操作不运行模型、不消耗接班回执。来源与记忆均是历史证据，不授予任务权限。
+
 ### 侧级记忆接班与按需读取（阶段 2）
 
 - `cowork_takeover` 成功或 `cowork_identity({ bind: true })` 显式加载本侧历史时，一次返回默认约 2500 tokens 的 `handoffMemory`；按 `(side_id, binding_generation, session_id)` 去重。普通查询、后续回合和后台新摘要均不重注。Antigravity 恢复只复用原有 `SessionStart`，不在 `PreInvocation` 塞记忆。
 - 四端共用 `cowork_memory`：`brief`（可选 `budgetTokens`）主动刷新；`search` 按 `query/taskId/kind` 检索，支持 `limit/offset`；`expand` 选择一个 `episodeId/noteId/taskId` 展开；`note` 需 `kind/content/scope`，可用 `supersedesNoteId` 保留版本纠错；`forget` 选择一个 `episodeId/noteId` 软遗忘。
 - 实时任务从 `handoff.sqlite` 读取；经历、笔记、提交检索限定本侧。日志原文只展开本侧已登记会话游标对应的本机 JSONL：单次扫描最多 1 MiB、片段最多 200 行/16 Ki 字符；来源不可达、未登记或超出读取上限时明确返回缺口，不编造文本。
 - 遗忘与来源指纹墓碑同事务落库，旧记忆库自动回填已软遗忘来源；相同来源及本侧派生引用不能重新写入。后台 Worker 可用 `MemoryStore.isSourceForgotten(ref)` 查询，`listSourceTombstones()` 分页读取；所有写入仍在事务内复核，不能只依赖请求前检查。
-- 本阶段不运行模型或后台压缩；记忆是历史证据，不是任务授权或新的指令。记忆库故障不会撤销已成功的接管，返回 `handoffMemoryGap` 且不消耗加载回执，可稍后显式重试绑定。
+- 接班与按需工具本身不运行模型；后台压缩见阶段 3。记忆是历史证据，不是任务授权或新的指令。记忆库故障不会撤销已成功的接管，返回 `handoffMemoryGap` 且不消耗加载回执，可稍后显式重试绑定。
 
 ### 侧级记忆存储骨架与 Git 节点（阶段 1）
 
@@ -504,7 +547,7 @@ Agent 调用工具时，扩展从真实 Pi 会话获取本侧身份。工具不�
 - 已观察节点由 `refs/pi-cowork/observed/` 保留，amend/rebase 后标记历史而不删除。未经过任何采集入口的瞬态提交不承诺捕获；不安装或改写 `.git/hooks`。扫描失败不前移水位，任务动作返回具体采集错误，可在后续动作重试。
 - 同频道目录的独立 `memory.sqlite` 存放经历、长期笔记、日志游标、压缩队列与接班回执；WAL/写锁与任务热库分开。`MemoryStore(channelRootDir, actorSideId)` 的侧 ID 必须来自受信绑定，所有接口按该侧隔离，外部任务/日志证据由调用方鉴权。
 - 经历与笔记更新保留旧版本和来源，支持替代及软遗忘。`buildHandoffPack` 以调用方提供的实时任务事实为准，默认预算约 2500 tokens（每 4 个 UTF-16 字符估算，非精确 tokenizer），预算覆盖整个 JSON 与省略索引；超额条目按 ID 展开/分页。
-- 注入回执按 `(side_id, binding_generation, session_id)` 唯一，摘要 hash 只是回执内容，不能触发同绑定重复加载。阶段 1 提供存储/API，阶段 2 已接入上述工具注入与按需记忆操作；独立模型 Worker 留待阶段 3，不会自动调用模型或新增 hook。
+- 注入回执按 `(side_id, binding_generation, session_id)` 唯一，摘要 hash 只是回执内容，不能触发同绑定重复加载。阶段 1 提供存储/API，阶段 2 已接入上述工具注入与按需记忆操作；阶段 3 Worker 按用户配置独立调用模型，不新增记忆注入 hook。
 
 ## 面板与排序
 

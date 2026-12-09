@@ -9,6 +9,7 @@ export interface AgyLastContext {
   cwd: string;
   channelId?: string;
   channelRootDir?: string;
+  transcriptPath?: string;
   updatedAt: string;
 }
 
@@ -133,6 +134,7 @@ export interface TrackedAgySide {
   cwd: string;
   channelId: string;
   channelRootDir: string;
+  transcriptPath?: string;
   updatedAt: string;
 }
 
@@ -145,7 +147,7 @@ export function trackActiveAgySide(entry: Omit<TrackedAgySide, "updatedAt">): vo
     try {
       if (existsSync(path)) map = JSON.parse(readFileSync(path, "utf8")) as Record<string, TrackedAgySide>;
     } catch {}
-    map[entry.sideId] = { ...entry, updatedAt: new Date().toISOString() };
+    map[entry.sideId] = { ...map[entry.sideId], ...entry, updatedAt: new Date().toISOString() };
     const entries = Object.entries(map).sort((a, b) => b[1].updatedAt.localeCompare(a[1].updatedAt));
     if (entries.length > 200) map = Object.fromEntries(entries.slice(0, 150));
     writeFileSync(path, `${JSON.stringify(map, null, 2)}\n`, { mode: 0o600 });
@@ -187,6 +189,7 @@ export function saveAgyLastContext(ctx: Omit<AgyLastContext, "updatedAt">): void
         cwd: ctx.cwd,
         channelId: ctx.channelId,
         channelRootDir: ctx.channelRootDir,
+        ...(ctx.transcriptPath ? { transcriptPath: ctx.transcriptPath } : {}),
       });
     }
   } catch {
@@ -205,6 +208,7 @@ export function loadAgyLastContext(): AgyLastContext | null {
       sideId: typeof parsed.sideId === "string" ? parsed.sideId : undefined,
       cwd: parsed.cwd,
       channelId: typeof parsed.channelId === "string" ? parsed.channelId : undefined,
+      transcriptPath: typeof parsed.transcriptPath === "string" ? parsed.transcriptPath : undefined,
       channelRootDir: typeof parsed.channelRootDir === "string" ? parsed.channelRootDir : undefined,
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : "",
     };

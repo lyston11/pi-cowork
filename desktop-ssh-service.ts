@@ -1,3 +1,5 @@
+import { ingestDesktopBatch } from "./memory-ingest.ts";
+import { backgroundMemoryTick } from "./memory-worker.ts";
 import { createPublicKey, verify } from 'node:crypto';
 import { chmodSync, linkSync, lstatSync, mkdtempSync, realpathSync, rmdirSync, unlinkSync, type BigIntStats } from 'node:fs';
 import { createConnection, createServer, type Socket } from 'node:net';
@@ -163,6 +165,14 @@ export async function startDesktopSshService(root: string) {
       validateRoot();
     }
     validateService();
+    if (body.tool === 'cowork_desktop_memory_ingest') {
+      const actor = board.sessionSide(sessionId);
+      if (!actor || actor.removedAt || actor.pid !== process.pid || actor.worktree !== root || board.isSideArchived(actor.id)) {
+        throw new Error('Bind the current Desktop SSH session before memory ingestion');
+      }
+      validateConnected(); validateService();
+      return ingestDesktopBatch(board, actor, body.input);
+    }
     // Human board requests use the same signed, same-owner SSH socket.
     if (body.tool === 'cowork_desktop_board_action' || body.tool === 'cowork_desktop_branch_action') {
       const actor = board.sessionSide(sessionId);
@@ -310,6 +320,12 @@ export async function startDesktopSshService(root: string) {
       });
     } finally { db.close(); board.close(); }
   }
-  return { socketPath, close: (options?: { preserveBindings?: boolean }) => closing ??= shutdown(options), branchPreviews: () =>
+  let lastMemoryTick = 0;
+  const memoryTick = () => {
+    if (stopped || Date.now() - lastMemoryTick < 60_000 || !isCoworkEnabled(root)) return;
+    lastMemoryTick = Date.now();
+    for (const actor of sides.values()) void backgroundMemoryTick(board, actor, "desktop-ssh");
+  };
+  return { socketPath, memoryTick, close: (options?: { preserveBindings?: boolean }) => closing ??= shutdown(options), branchPreviews: () =>
     [...previews.values()].filter(entry => Date.now() - entry.closeout.observedAt < branchPreviewLifetime).reverse() };
 }

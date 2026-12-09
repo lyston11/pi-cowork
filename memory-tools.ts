@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { closeSync, fstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { dirname } from "node:path";
+import { loadMemoryConfig } from "./memory-config.ts";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { MemoryStore, type MemoryPage, type MemorySourceRef } from "./memory-store.ts";
@@ -10,7 +11,7 @@ import type { Side, TaskSummary } from "./types.ts";
 const kinds = ["role", "decision", "procedure", "pitfall", "checkpoint"] as const;
 const stringId = Type.String({ minLength: 1, maxLength: 128 });
 export const memoryParameters = Type.Object({
-  action: Type.Union(["brief", "search", "expand", "note", "forget"].map(v => Type.Literal(v))),
+  action: Type.Union(["brief", "search", "expand", "note", "forget", "status"].map(v => Type.Literal(v))),
   budgetTokens: Type.Optional(Type.Integer({ minimum: 256, maximum: 100000 })),
   query: Type.Optional(Type.String({ maxLength: 2048 })),
   taskId: Type.Optional(Type.Integer({ minimum: 1 })),
@@ -119,9 +120,14 @@ function logSource(board: HandoffStore, memory: MemoryStore, ref: Extract<Memory
     if (truncated) lines.pop();
     let start: number, end: number;
     if (ref.kind === "message") {
+      let byteOffset = 0;
       start = lines.findIndex(line => {
-        try { const v = JSON.parse(line); return v.id === ref.messageId || v.messageId === ref.messageId || v.message?.id === ref.messageId; }
-        catch { return false; }
+        const position = byteOffset; byteOffset += Buffer.byteLength(line) + 1;
+        try {
+          const v = JSON.parse(line);
+          return v.id === ref.messageId || v.messageId === ref.messageId || v.message?.id === ref.messageId ||
+            (Number.isSafeInteger(v.step_index) && `step:${v.step_index}` === ref.messageId) || `byte:${position}` === ref.messageId;
+        } catch { return false; }
       });
       if (start < 0) return gap(truncated ? "Message not found within 1 MiB scan bound" : "Message no longer present in source");
       end = start + 1;
@@ -159,6 +165,17 @@ export function executeMemory(input: any, board: HandoffStore, self: Side): Reco
   const memory = new MemoryStore(dirname(board.rootDir), current.id);
   try {
     if (input.taskId !== undefined) board.read(input.taskId, current.id);
+    if (input.action === "status") {
+      const loaded = loadMemoryConfig(), config = loaded.config, pipeline = memory.pipelineStatus();
+      const cursors = page(all(offset => memory.listCursors({ offset, limit: 100 })), input);
+      const host = current.sessionId.startsWith("desktop:ssh:") ? "desktop-ssh" : current.clientKind ?? "unknown";
+      const gap = pipeline.sources.some(s => s.gap) || !pipeline.sources.some(s => s.key.startsWith("host:"));
+      return { sideId: current.id, counts: { episodes: memory.listEpisodes({ limit: 1 }).total, notes: memory.listNotes({ limit: 1 }).total },
+        compression: { enabled: config?.enabled ?? false, profile: config?.defaultProfile || null,
+          fallbackProfiles: config?.fallbackProfiles ?? [], configurationGap: loaded.gap ?? (!config?.enabled ? "Compression disabled or awaiting configuration" : null),
+          ...pipeline }, cursors, collection: { host, hasGap: gap,
+          ...(!pipeline.sources.some(s => s.key.startsWith("host:")) ? { gap: "Host collector has not observed a readable source; task/commit sources remain available" } : {}) } };
+    }
     if (input.action === "brief") return { handoffMemory: packFor(board, memory, input.budgetTokens) };
     if (input.action === "note") {
       if (!kinds.includes(input.kind) || !input.content?.trim() || !input.scope?.trim()) throw new Error("note requires kind, content and scope");
