@@ -31,6 +31,7 @@ const watchedRuntimeFiles = [
   'memory-ingest.ts',
   'memory-worker.ts',
   'memory-model.ts',
+  'memory-model-ui.ts',
   'memory-config.ts',
   'board-side-actions.ts',
   'board-branch-actions.ts',

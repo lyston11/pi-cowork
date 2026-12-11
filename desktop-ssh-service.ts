@@ -3,6 +3,7 @@ import { chmodSync, linkSync, lstatSync, mkdtempSync, readFileSync, realpathSync
 import { createConnection, createServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import { openVersionedDatabase } from './database.ts';
 import { ingestDesktopBatch } from './memory-ingest.ts';
+import { runMemoryModelAction } from './memory-model-ui.ts';
 import { backgroundMemoryTick } from './memory-worker.ts';
 import { isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -230,6 +231,14 @@ export async function startDesktopSshService(root: string, options: DesktopSshSe
       }
       validateConnected(); validateService();
       return ingestDesktopBatch(board, actor, body.input);
+    }
+    if (body.tool === 'cowork_desktop_memory_config') {
+      const actor = board.sessionSide(sessionId);
+      if (!actor || actor.removedAt || actor.pid !== process.pid || actor.worktree !== root || board.isSideArchived(actor.id)) {
+        throw new Error('请先绑定当前 Desktop SSH 会话，再读取或修改记忆模型配置');
+      }
+      validateConnected(); validateService();
+      return runMemoryModelAction(body.input);
     }
     // Human board requests use the same signed, same-owner SSH socket.
     if (body.tool === 'cowork_desktop_board_action' || body.tool === 'cowork_desktop_branch_action') {

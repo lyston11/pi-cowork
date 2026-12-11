@@ -12,9 +12,10 @@ import type { Side } from "./types.ts";
 import { boardSideVersion, parseDesktopSideAction, runDesktopSideAction } from "./board-side-actions.ts";
 import { listActiveAgySides, loadAgyConversationMeta } from "./agy/board-state.ts";
 import { parseDesktopBranchAction, runDesktopBranchAction } from "./board-branch-actions.ts";
+import { parseMemoryModelAction, runMemoryModelAction } from "./memory-model-ui.ts";
 import { formatResumeMessage } from "./resume.ts";
 import ssh from "./desktop-ssh-session.cjs";
-export { parseDesktopBranchAction, parseDesktopSideAction };
+export { parseDesktopBranchAction, parseDesktopSideAction, parseMemoryModelAction, runMemoryModelAction };
 
 // Look up the binding created by resolveChannel during agent startup. A view
 // refresh must not create a channel, adopt a legacy database or migrate it.

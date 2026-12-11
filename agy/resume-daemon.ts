@@ -307,6 +307,7 @@ if (import.meta.main) {
     "cowork_app_branches",
     "cowork_app_action",
     "cowork_app_poll_resume",
+    "cowork_app_memory_config",
   ]);
   let boardServer: CoworkMcpServer | null = null;
   const getBoardServer = (): CoworkMcpServer => {
@@ -381,6 +382,7 @@ if (import.meta.main) {
       "agy/mcp-server.ts",
       "memory-worker.ts",
       "memory-model.ts",
+      "memory-model-ui.ts",
       "memory-config.ts",
       "memory-ingest.ts",
       "memory-store.ts",

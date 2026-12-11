@@ -6,6 +6,7 @@ import { HandoffStore, type HumanTaskSnapshot } from "./store.ts";
 import { actionLines, loadWithStatus, taskLines } from "./ui.ts";
 import { showSides } from "./side-panel.ts";
 import { showBranches } from "./branch-panel.ts";
+import { showMemoryModels } from "./memory-panel.ts";
 import { buildCoworkRuntimeRules, buildCoworkUnboundNotice, hasInstalledCoworkRules, installCoworkRules } from "./instructions.ts";
 import type { BlockerAction, HandoffTask, Side } from "./types.ts";
 import { findExistingChannel, resolveChannel, type ChannelInfo } from "./channel.ts";
@@ -237,9 +238,13 @@ export default function piCowork(pi: ExtensionAPI): void {
   }
 
   pi.registerCommand("cowork", {
-    description: "Open the task board; m manages sides, b opens branch cleanup. /cowork [bind [name]|name <name>|sides|branches|audit|init|status|auto [on|off]|read <id>|cancel <id> <reason>|remove [side-id]|takeover <side-id>]",
+    description: "Open the task board; m manages sides, b opens branch cleanup, k configures memory models. /cowork [bind [name]|name <name>|sides|branches|memory|audit|init|status|auto [on|off]|read <id>|cancel <id> <reason>|remove [side-id]|takeover <side-id>]",
     handler: async (args, ctx) => {
       const command = args.trim();
+      if (command === "memory" || command === "model") {
+        await showMemoryModels(ctx);
+        return;
+      }
       const manageSides = async (query = '') => {
         const db = peekBoard();
         if (!db) {
@@ -416,7 +421,7 @@ export default function piCowork(pi: ExtensionAPI): void {
         const task = board().read(Number(command.slice(5)), self.id);
         ctx.ui.notify(JSON.stringify({ warning, task }, null, 2), "info"); return;
       }
-      if (command && command !== "list") throw new Error("Usage: /cowork [bind [name]|sides [query]|branches|audit|init|status|auto [on|off]|name <name>|read <id>|cancel <id> <reason>|remove [side-id]|takeover <side-id>]");
+      if (command && command !== "list") throw new Error("Usage: /cowork [bind [name]|sides [query]|branches|memory|audit|init|status|auto [on|off]|name <name>|read <id>|cancel <id> <reason>|remove [side-id]|takeover <side-id>]");
       const self = peekIdentity(ctx);
       if (ctx.mode !== "tui") {
         if (!self) {
@@ -526,10 +531,10 @@ export default function piCowork(pi: ExtensionAPI): void {
               "Enter/Esc返回 ↑↓滚动",
               "Enter/Esc返回",
             ] : [
-              "Esc退出 m侧管理 b分支 s排序 ↑↓选任务 Enter详情 Tab本侧/全项目 PgUp/PgDn滚动 Home/End首尾 r刷新",
-              "Esc退出 m侧管理 b分支 s排序 ↑↓选择 Enter详情 Tab切换 PgUp/PgDn滚动",
-              "Esc退出 m侧管理 b分支 s排序 ↑↓ Enter Tab PgUp/PgDn",
-              "Esc退出 m侧管理 b分支 s排序 Enter详情",
+              "Esc退出 m侧管理 b分支 k模型 s排序 ↑↓选任务 Enter详情 Tab本侧/全项目 PgUp/PgDn滚动 Home/End首尾 r刷新",
+              "Esc退出 m侧管理 b分支 k模型 s排序 ↑↓选择 Enter详情 Tab切换 PgUp/PgDn滚动",
+              "Esc退出 m侧管理 b分支 k模型 s排序 ↑↓ Enter Tab PgUp/PgDn",
+              "Esc退出 m侧管理 b分支 k模型 s排序 Enter详情",
             ];
             const footer = keys.map((keys) => `${position} │ ${keys}`).find((text) => visibleWidth(text) <= innerWidth) ?? (detailTask ? "Esc返回" : "Esc退出");
             const userRequests = snapshot?.userRequestCount ?? 0;
@@ -563,6 +568,12 @@ export default function piCowork(pi: ExtensionAPI): void {
               if (managingSides) return;
               managingSides = true;
               void manageBranches().catch(error => ctx.ui.notify(String(error), 'error')).finally(() => { managingSides = false; tui.requestRender(); });
+              return;
+            }
+            if (data === 'k') {
+              if (managingSides) return;
+              managingSides = true;
+              void showMemoryModels(ctx).catch(error => ctx.ui.notify(String(error), 'error')).finally(() => { managingSides = false; tui.requestRender(); });
               return;
             }
             if (data === 'm') {

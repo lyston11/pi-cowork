@@ -51,11 +51,12 @@ function boardContext(workspace, session) {
 async function onPanelInvoke(channel, payload) {
   const bind = channel === "cowork.board.bind";
   const branch = channel === "cowork.board.branchAction";
+  const memoryCfg = channel === "cowork.board.memoryConfig";
   const manage = branch || channel === "cowork.board.sideAction";
   const deadline = Date.now() + 28_000; // The Desktop panel bridge times out at 30 seconds.
   const bindPayloadValid = bind && (payload == null || (typeof payload === "object" && !Array.isArray(payload) &&
     Object.keys(payload).every(k => k === "name") && (payload.name === undefined || typeof payload.name === "string")));
-  if (manage ? (!payload || Object.keys(payload).length !== 2 || typeof payload.context !== "string" || !Object.hasOwn(payload, "operation")) :
+  if ((manage || memoryCfg) ? (!payload || Object.keys(payload).length !== 2 || typeof payload.context !== "string" || !Object.hasOwn(payload, "operation")) :
     bind ? !bindPayloadValid :
     (channel !== "cowork.board.snapshot" || (payload != null && Object.keys(payload).length))) {
     throw new Error("Unsupported CoWork board request");
@@ -64,7 +65,7 @@ async function onPanelInvoke(channel, payload) {
   const selection = () => Promise.all([pi.workspace.get(), pi.session.getActive()]);
   const [workspace, session] = await selection();
   const context = boardContext(workspace, session);
-  if (!context || (manage && payload.context !== context)) return { status: "no-workspace" };
+  if (!context || ((manage || memoryCfg) && payload.context !== context)) return { status: "no-workspace" };
   const stillSelected = async () => boardContext(...await selection()) === context;
   const remote = workspace.remote || workspace.path.startsWith("remote-project:") || session.projectPath.startsWith("remote-project:");
   let snapshot;
@@ -85,13 +86,13 @@ async function onPanelInvoke(channel, payload) {
         return { ok: true, queued: true };
       }
     }
-    if ((bind || manage) && snapshot.remoteMode === "legacy") throw new Error("请更新并重启 SSH 项目的 CoWork 看板发布器，再刷新看板");
-    if (bind || manage || (snapshot.interactive && snapshot.status === "ready")) {
-      if ((bind || manage) && (!snapshot.interactive || snapshot.status !== "ready")) throw new Error("SSH 项目尚未启用双向交接");
+    if ((bind || manage || memoryCfg) && snapshot.remoteMode === "legacy") throw new Error("请更新并重启 SSH 项目的 CoWork 看板发布器，再刷新看板");
+    if (bind || manage || memoryCfg || (snapshot.interactive && snapshot.status === "ready")) {
+      if ((bind || manage || memoryCfg) && (!snapshot.interactive || snapshot.status !== "ready")) throw new Error("SSH 项目尚未启用双向交接");
       const dataDir = await pi.plugin.getDataPath();
       const rpc = snapshot.rpc;
       delete snapshot.rpc;
-      if (!bind && !manage && snapshot.interactive && snapshot.status === "ready" && workspace.remote?.path) {
+      if (!bind && !manage && !memoryCfg && snapshot.interactive && snapshot.status === "ready" && workspace.remote?.path) {
         syncSshBoardBindings(dataDir, workspace.remote.path, [session.sessionId], snapshot);
         if (rpc) snapshot.directSsh = await isRpcReachable(rpc);
       }
@@ -101,13 +102,17 @@ async function onPanelInvoke(channel, payload) {
       const preview = self && snapshot.branchPreviews?.find(entry => entry.binding === key.id && entry.sideId === self.id);
       if (preview) snapshot.branchPreview = preview.closeout;
       delete snapshot.branchPreviews;
-      if (bind || manage) {
+      if (bind || manage || memoryCfg) {
         if (!(await stillSelected())) return { status: "no-workspace" };
-        if (!key || (manage && !snapshot.selfId)) throw new Error("请先绑定当前 Desktop SSH 会话");
+        if (!key || ((manage || memoryCfg) && !snapshot.selfId)) throw new Error("请先绑定当前 Desktop SSH 会话");
         let tool, toolInput;
         if (bind) {
           tool = "cowork_identity";
           toolInput = { bind: true, ...(bindName ? { name: bindName } : {}) };
+        } else if (memoryCfg) {
+          const board = require("./runtime/board.cjs");
+          tool = "cowork_desktop_memory_config";
+          toolInput = board.parseMemoryModelAction(payload.operation);
         } else {
           if (branch && !snapshot.manageBranches) throw new Error("请升级并重启远端 CoWork 看板发布器");
           const board = require("./runtime/board.cjs");
@@ -122,7 +127,7 @@ async function onPanelInvoke(channel, payload) {
               setSshSessionBound(dataDir, key.id, true);
               return { ok: true, self: reply.result?.self };
             }
-            if (!branch && toolInput.action === "archive_side" && toolInput.target?.id === snapshot.selfId) {
+            if (!branch && !memoryCfg && toolInput.action === "archive_side" && toolInput.target?.id === snapshot.selfId) {
               setSshSessionBound(dataDir, key.id, false);
             }
             return reply.result;
@@ -153,6 +158,10 @@ async function onPanelInvoke(channel, payload) {
         return selected;
       });
       return await stillSelected() ? result : { status: "no-workspace" };
+    }
+    if (memoryCfg) {
+      if (!(await stillSelected())) return { status: "no-workspace" };
+      return board.runMemoryModelAction(payload.operation);
     }
     if (manage) {
       if (!(await stillSelected())) return { status: "no-workspace" };

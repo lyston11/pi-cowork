@@ -18,7 +18,7 @@
   const taskStates = { open: ['进行中', 'blue'], completed: ['待验收', 'warm'], closed: ['已关闭', 'green'], cancelled: ['已取消', ''] };
   const kinds = { local: ['本侧任务', ''], handoff: ['跨侧交接', ''] };
   const sideStates = { available: ['可接单', 'green'], paused: ['已暂停', 'warm'], offline: ['离线', ''], archived: ['已归档', ''] };
-  const tabNames = { tasks: '任务', sides: '项目侧', branches: '分支' };
+  const tabNames = { tasks: '任务', sides: '项目侧', branches: '分支', memory: '本机模型' };
   const clients = { pi: ['Pi', ''], desktop: ['PI-Desktop', ''], antigravity: ['Antigravity', ''] };
   const integrationStates = { queued: ['排队中', 'warm'], running: ['进行中', 'blue'], blocked: ['受阻', 'red'], pushed: ['已推送', 'green'] };
   const branchNames = { active: '活动', archive: '归档', remote: '远端' };
@@ -61,7 +61,15 @@
   let branchTab = 'active';
   let selectedId = null;
   let listScroll = 0;
-  const queries = { tasks: '', sides: '', branches: '' };
+  const queries = { tasks: '', sides: '', branches: '', memory: '' };
+  let memoryData = null;
+  let memoryDraft = null;
+  let memoryBusy = false;
+  let memorySaving = false;
+  let memoryError = '';
+  let memoryNotice = '';
+  let memoryCommand = '';
+  let lastContext = '';
   let pinnedSideId = '';
   let sideMessage = '';
   let sideDraft = null;
@@ -162,7 +170,11 @@
         } else {
           selectedSides.clear();
           sideMessage = Number.isInteger(result.archivedCount) ? `已归档 ${result.archivedCount} 侧` : '项目侧已更新';
-          await refresh();
+          if (activeTab === 'memory') {
+      await loadMemoryConfig();
+      return;
+    }
+    await refresh();
         }
       }
     } catch (err) {
@@ -365,7 +377,11 @@
           return;
         }
         sideMessage = '已绑定当前会话为 CoWork 侧';
-        await refresh();
+        if (activeTab === 'memory') {
+      await loadMemoryConfig();
+      return;
+    }
+    await refresh();
       } catch {
         if (btn.isConnected) {
           btn.textContent = '重试绑定当前会话';
@@ -642,7 +658,275 @@
     return [...rows].sort((a, b) => userRank(b) - userRank(a) || stateRank(b) - stateRank(a));
   }
 
+  function syncMemoryDraft(state) {
+    memoryDraft = {
+      enabled: Boolean(state?.enabled),
+      primaryModel: txt(state?.primaryModel),
+      fallbackModel: txt(state?.fallbackModel),
+      maxCallsPerDay: Number(state?.limits?.maxCallsPerDay ?? 80),
+      maxTokensPerDay: Number(state?.limits?.maxTokensPerDay ?? 220000),
+      maxConcurrency: Number(state?.limits?.maxConcurrency ?? 2),
+      maxInputTokens: Number(state?.limits?.maxInputTokens ?? 12000),
+      maxOutputTokens: Number(state?.limits?.maxOutputTokens ?? 1400),
+    };
+  }
+
+  async function loadMemoryConfig() {
+    const ctx = data?.context || lastContext;
+    if (!hasBridge || !ctx || memoryBusy) return;
+    memoryBusy = true;
+    memoryError = '';
+    memoryCommand = '';
+    render();
+    try {
+      const res = await bridge.invoke('cowork.board.memoryConfig', { context: ctx, operation: { action: 'read' } });
+      if (res?.status === 'no-workspace') return;
+      if (res?.command) {
+        memoryCommand = res.command;
+        memoryError = '当前 SSH 未开启直连 RPC，可复制下方一次性命令在远端项目终端读取配置。';
+      } else if (res && typeof res === 'object') {
+        memoryData = res;
+        syncMemoryDraft(res);
+      }
+    } catch (err) {
+      memoryError = err instanceof Error ? err.message : String(err);
+    } finally {
+      memoryBusy = false;
+      render();
+    }
+  }
+
+  async function saveMemoryConfig() {
+    const ctx = data?.context || lastContext;
+    if (!hasBridge || !ctx || !memoryDraft || memorySaving) return;
+    memorySaving = true;
+    memoryError = '';
+    memoryNotice = '';
+    memoryCommand = '';
+    render();
+    try {
+      const d = memoryDraft;
+      const res = await bridge.invoke('cowork.board.memoryConfig', {
+        context: ctx,
+        operation: {
+          action: 'save',
+          enabled: d.enabled,
+          primaryModel: d.primaryModel.trim() || null,
+          fallbackModel: d.fallbackModel.trim() || null,
+          maxCallsPerDay: Number(d.maxCallsPerDay),
+          maxTokensPerDay: Number(d.maxTokensPerDay),
+          maxConcurrency: Number(d.maxConcurrency),
+          maxInputTokens: Number(d.maxInputTokens),
+          maxOutputTokens: Number(d.maxOutputTokens),
+        },
+      });
+      if (res?.status === 'no-workspace') return;
+      if (res?.command) {
+        memoryCommand = res.command;
+        memoryNotice = '当前 SSH 未开启直连 RPC：请复制下方一次性签名命令到远端项目终端执行以写入配置（90 秒内有效）。';
+      } else if (res?.state) {
+        memoryData = res.state;
+        syncMemoryDraft(res.state);
+        memoryNotice = d.enabled
+          ? `已保存记忆压缩模型配置（主模型：${d.primaryModel.trim()}），立即生效无需重启。`
+          : '已暂停后台记忆压缩，现有记忆与队列已保留。';
+      }
+    } catch (err) {
+      memoryError = err instanceof Error ? err.message : String(err);
+    } finally {
+      memorySaving = false;
+      render();
+    }
+  }
+
+  function memoryView() {
+    const wrap = el('div', 'mem-wrap');
+    if (memoryNotice) wrap.append(el('p', 'notice', memoryNotice));
+    if (memoryError) {
+      const errNode = el('p', 'notice', memoryError);
+      errNode.setAttribute('role', 'alert');
+      wrap.append(errNode);
+    }
+    if (memoryCommand) {
+      const cmdCard = el('div', 'mem-card');
+      cmdCard.append(el('span', 'muted', '一次性签名命令'));
+      const ta = el('textarea', 'mem-cmd');
+      ta.readOnly = true;
+      ta.value = memoryCommand;
+      cmdCard.append(ta);
+      wrap.append(cmdCard);
+    }
+    if (!memoryData || !memoryDraft) {
+      wrap.append(empty(memoryBusy ? '…' : '⚙', memoryBusy ? '正在读取本机模型与配置…' : '尚未载入记忆模型配置',
+        memoryError ? '请核对上方提示后点击重新读取。' : '点击下方按钮读取当前主机 models.json 与 memory-config.json。',
+        button('outline-button', memoryBusy ? '读取中…' : '读取本机模型', () => { void loadMemoryConfig(); })));
+      return wrap;
+    }
+
+    const d = memoryDraft;
+    const summary = el('div', 'mem-card');
+    const topRow = el('div', 'mem-row');
+    const toggleLabel = el('label', 'mem-toggle');
+    const checkbox = el('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = d.enabled;
+    checkbox.addEventListener('change', () => { d.enabled = checkbox.checked; render(); });
+    toggleLabel.append(checkbox, '启用后台记忆压缩（保存即热生效，无需重启）');
+    const saveBtn = button('outline-button is-active', memorySaving ? '保存中…' : '保存配置', () => { void saveMemoryConfig(); });
+    saveBtn.disabled = memorySaving;
+    topRow.append(toggleLabel, saveBtn);
+    summary.append(topRow);
+
+    if (memoryData.gap) summary.append(el('p', 'notice', memoryData.gap));
+
+    const modelGrid = el('div', 'mem-grid');
+    const mkTextField = (labelText, value, placeholder, onChange, withClear = false) => {
+      const label = el('label', 'mem-field');
+      label.append(el('span', '', labelText));
+      const input = el('input');
+      input.type = 'text';
+      input.value = value;
+      input.placeholder = placeholder;
+      input.addEventListener('input', () => onChange(input.value));
+      if (withClear && value) {
+        const inline = el('div', 'mem-inline');
+        inline.append(input, button('outline-button', '清空', () => { onChange(''); render(); }));
+        label.append(inline);
+      } else {
+        label.append(input);
+      }
+      return label;
+    };
+    modelGrid.append(
+      mkTextField('主模型 (provider/model)', d.primaryModel, '例如 cpr/gpt-6.1-sol-fast', v => { d.primaryModel = v; }),
+      mkTextField('备用模型（可选）', d.fallbackModel, '留空表示不启用备用', v => { d.fallbackModel = v; }, true),
+    );
+    summary.append(modelGrid);
+
+    const limitGrid = el('div', 'mem-grid');
+    const mkNumField = (labelText, value, min, max, step, onChange) => {
+      const label = el('label', 'mem-field');
+      label.append(el('span', '', labelText));
+      const input = el('input');
+      input.type = 'number';
+      input.min = String(min);
+      input.max = String(max);
+      input.step = String(step);
+      input.value = String(value);
+      input.addEventListener('input', () => onChange(Number(input.value)));
+      label.append(input);
+      return label;
+    };
+    limitGrid.append(
+      mkNumField('每日调用上限', d.maxCallsPerDay, 0, 100000, 1, v => { d.maxCallsPerDay = v; }),
+      mkNumField('每日保守预算 (tokens)', d.maxTokensPerDay, 0, 100000000, 10000, v => { d.maxTokensPerDay = v; }),
+      mkNumField('并发上限', d.maxConcurrency, 1, 16, 1, v => { d.maxConcurrency = v; }),
+      mkNumField('单次输入上限', d.maxInputTokens, 1000, 100000, 1000, v => { d.maxInputTokens = v; }),
+      mkNumField('单次输出上限', d.maxOutputTokens, 256, 16000, 100, v => { d.maxOutputTokens = v; }),
+    );
+    summary.append(limitGrid);
+
+    if (memoryData.budget) {
+      const b = memoryData.budget;
+      const pct = Math.min(100, Math.round((b.tokens / Math.max(1, d.maxTokensPerDay || 1)) * 100));
+      const bRow = el('div', 'mem-row');
+      bRow.append(
+        el('span', 'muted', `今日保守账本（${b.utcDay} UTC）：${b.calls} / ${d.maxCallsPerDay} 次 · ${Number(b.tokens).toLocaleString()} / ${Number(d.maxTokensPerDay).toLocaleString()} tokens`),
+        el('span', 'muted', `运行中 ${b.active}`),
+      );
+      const meter = el('div', 'mem-meter');
+      const bar = el('span');
+      bar.style.width = `${pct}%`;
+      meter.append(bar);
+      summary.append(bRow, meter);
+    }
+    summary.append(el('p', 'mem-path', `配置文件：${txt(memoryData.configPath)}${memoryData.modelsSourcePath ? ` · 本机模型来源：${txt(memoryData.modelsSourcePath)}` : ''}`));
+    wrap.append(summary);
+
+    const customProfiles = Array.isArray(memoryData.customProfiles) ? memoryData.customProfiles : [];
+    const allModels = Array.isArray(memoryData.models) ? memoryData.models : [];
+    const q = queries.memory.trim().toLowerCase();
+    const filtered = q
+      ? allModels.filter(m => [m.ref, m.name, m.provider, m.api].some(v => txt(v).toLowerCase().includes(q)))
+      : allModels;
+
+    const head = el('div', 'section-head');
+    head.append(el('h2', '', '本机可用模型'), el('span', 'count-label', q ? `匹配 ${filtered.length} / ${allModels.length}` : `共 ${allModels.length} 个`));
+    wrap.append(head);
+
+    const buildModelRow = (ref, title, subBadges, supported, unsupportedReason) => {
+      const isPrimary = d.primaryModel === ref;
+      const isFallback = d.fallbackModel === ref;
+      const row = el('div', `mem-model${isPrimary ? ' is-primary' : isFallback ? ' is-fallback' : ''}${supported ? '' : ' is-unsupported'}`);
+      const info = el('div', 'mem-model-info');
+      info.append(el('span', 'mem-ref', ref));
+      const sub = el('div', 'mem-sub');
+      if (title && title !== ref) sub.append(el('span', '', title));
+      for (const [label, tone] of subBadges) sub.append(badge(label, tone));
+      if (isPrimary) sub.append(badge('主模型', 'blue'));
+      if (isFallback) sub.append(badge('备用', 'warm'));
+      if (!supported) sub.append(badge(unsupportedReason || '暂不支持', 'red'));
+      info.append(sub);
+      const actions = el('div', 'side-actions');
+      const pBtn = button(`outline-button${isPrimary ? ' is-active' : ''}`, '设为主模型', () => {
+        d.primaryModel = ref;
+        if (d.fallbackModel === ref) d.fallbackModel = '';
+        d.enabled = true;
+        render();
+      });
+      const fBtn = button(`outline-button${isFallback ? ' is-active' : ''}`, isFallback ? '取消备用' : '设为备用', () => {
+        if (d.primaryModel === ref) {
+          memoryError = '该模型已是主模型，不能同时设为备用模型';
+          render();
+          return;
+        }
+        memoryError = '';
+        d.fallbackModel = isFallback ? '' : ref;
+        render();
+      });
+      pBtn.disabled = !supported;
+      fBtn.disabled = !supported;
+      actions.append(pBtn, fBtn);
+      row.append(info, actions);
+      return row;
+    };
+
+    if (customProfiles.length) {
+      const card = el('div', 'mem-card');
+      card.append(el('div', 'mem-provider-title', `自定义 HTTP 档位（${customProfiles.length}）`));
+      for (const p of customProfiles) {
+        card.append(buildModelRow(`profile:${p.key}`, p.model, [[`http/${p.protocol}`, '']], true, ''));
+      }
+      wrap.append(card);
+    }
+
+    if (!filtered.length) {
+      wrap.append(empty('⌕', allModels.length ? '没有匹配的本机模型' : '未发现 ~/.pi/agent/models.json 模型',
+        allModels.length ? '试试其他关键词或清除搜索。' : '可在上方手动输入 provider/model 并保存。'));
+      return wrap;
+    }
+
+    const grouped = new Map();
+    for (const m of filtered) {
+      const arr = grouped.get(m.provider) || [];
+      arr.push(m);
+      grouped.set(m.provider, arr);
+    }
+    for (const [provider, list] of grouped.entries()) {
+      const card = el('div', 'mem-card');
+      card.append(el('div', 'mem-provider-title', `${provider}（${list.length}）`));
+      for (const m of list) {
+        const tags = [[m.api, '']];
+        if (m.isPiDefault) tags.push(['Pi 默认', 'green']);
+        card.append(buildModelRow(m.ref, m.name !== m.id ? m.name : '', tags, m.supported !== false, m.unsupportedReason));
+      }
+      wrap.append(card);
+    }
+    return wrap;
+  }
+
   function listView() {
+    if (activeTab === 'memory') return memoryView();
     if (activeTab === 'tasks') return recordList(sortedTasks(data.tasks), '任务');
     const fragment = document.createDocumentFragment();
     if (activeTab === 'sides') {
@@ -777,7 +1061,7 @@
     let detail;
     if (data && activeTab === 'tasks' && selectedId !== null) detail = data.tasks.find(task => txt(task.id) === selectedId);
     if (!detail) selectedId = null;
-    byId('filters').hidden = !data || !!detail;
+    byId('filters').hidden = (!data && activeTab !== 'memory') || !!detail;
     byId('scope').hidden = activeTab !== 'tasks';
     byId('sort-select').hidden = activeTab !== 'tasks';
     byId('sort-select').value = sort;
@@ -786,7 +1070,7 @@
     byId('branch-tabs').hidden = activeTab !== 'branches' || !data?.closeout;
     updateChoices();
     const closeout = activeTab === 'branches' && visibleCloseout();
-    byId('truncated').hidden = !data?.truncated && !(closeout && Object.keys(closeout.totals || {}).some(key => closeout.totals[key] > closeout[key]?.length));
+    byId('truncated').hidden = activeTab === 'memory' || (!data?.truncated && !(closeout && Object.keys(closeout.totals || {}).some(key => closeout.totals[key] > closeout[key]?.length)));
     for (const control of scopes) control.setAttribute('aria-pressed', String(control.dataset.scope === scope));
     const searchLabel = `搜索${tabNames[activeTab]}`;
     search.placeholder = searchLabel;
@@ -795,7 +1079,7 @@
     byId('clear-search').hidden = !search.value;
     byId('slash').hidden = !!search.value;
     content.classList.toggle('enter', enter);
-    content.replaceChildren(data ? detail ? taskDetail(detail) : listView() : empty(...unavailable[status], ['waiting', 'disabled', 'remote-missing', 'remote-stale'].includes(status) && canBindWaiting ? bindDirectButton(null, status === 'waiting' ? '绑定当前会话' : '在当前聊天绑定并连接') : undefined));
+    content.replaceChildren(activeTab === 'memory' && (data || lastContext) ? memoryView() : data ? detail ? taskDetail(detail) : listView() : empty(...unavailable[status], ['waiting', 'disabled', 'remote-missing', 'remote-stale'].includes(status) && canBindWaiting ? bindDirectButton(null, status === 'waiting' ? '绑定当前会话' : '在当前聊天绑定并连接') : undefined));
     if (restoreFocus) {
       const taskControl = [...content.querySelectorAll('[data-task]')].find(node => node.dataset.task === focus.dataset.task);
       const sideControl = focus.dataset.sideControl && [...content.querySelectorAll('[data-side-control]')]
@@ -845,7 +1129,12 @@
     selectedBranches.clear();
     if (sideDialog.open) sideDialog.close();
     selectedId = null;
-    queries.tasks = queries.sides = queries.branches = '';
+    queries.tasks = queries.sides = queries.branches = queries.memory = '';
+    memoryData = null;
+    memoryDraft = null;
+    memoryError = '';
+    memoryNotice = '';
+    memoryCommand = '';
     sort = 'pending';
     sideScope = 'current';
     historyFilter = 'all';
@@ -859,6 +1148,7 @@
     selectedId = null;
     render(true);
     viewport.scrollTop = 0;
+    if (name === 'memory' && !memoryData && !memoryBusy) void loadMemoryConfig();
   }
 
   function bindTabs(controls, choose) {
@@ -945,6 +1235,7 @@
       if (!ready || (data && (data.context !== txt(result.context) || data.selfId !== txt(result.selfId)))) resetView();
       if (result.interactive && data?.branchPreview?.observedAt !== result.branchPreview?.observedAt) selectedBranches.clear();
       status = result.status;
+      lastContext = txt(result?.context) || lastContext;
       canBindWaiting = !ready && result.canBind === true;
       const closeout = result.closeout;
       data = ready ? { project: txt(result.project), context: txt(result.context), selfId: txt(result.selfId),
@@ -995,6 +1286,10 @@
   refreshButton.addEventListener('click', async event => {
     const keyboard = event.detail === 0;
     const request = generation + 1;
+    if (activeTab === 'memory') {
+      await loadMemoryConfig();
+      return;
+    }
     await refresh();
     if (keyboard && request === generation && document.activeElement === document.body) {
       refreshButton.focus({ preventScroll: true });

@@ -4,10 +4,21 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 
-type TabKind = "tasks" | "sides" | "branches";
+type TabKind = "tasks" | "sides" | "branches" | "memory";
 type BranchSubTab = "active" | "archive" | "remote";
 type SideScope = "current" | "history";
 type HistoryFilter = "all" | "unarchived" | "archived";
+
+interface MemoryDraft {
+  enabled: boolean;
+  primaryModel: string;
+  fallbackModel: string;
+  maxCallsPerDay: number;
+  maxTokensPerDay: number;
+  maxConcurrency: number;
+  maxInputTokens: number;
+  maxOutputTokens: number;
+}
 
 interface BoardState {
   tab: TabKind;
@@ -29,6 +40,10 @@ interface BoardState {
   toast: { text: string; kind: "info" | "danger" } | null;
   snapshot: any | null;
   branchData: any | null;
+  memoryData: any | null;
+  memoryDraft: MemoryDraft | null;
+  memorySearch: string;
+  memorySaving: boolean;
   selectedTaskId: number | null;
   selectedBranches: Set<string>;
   selectedSideIds: Set<string>;
@@ -60,6 +75,10 @@ const state: BoardState = {
   toast: null,
   snapshot: null,
   branchData: null,
+  memoryData: null,
+  memoryDraft: null,
+  memorySearch: "",
+  memorySaving: false,
   selectedTaskId: null,
   selectedBranches: new Set(),
   selectedSideIds: new Set(),
@@ -71,7 +90,7 @@ const state: BoardState = {
   canSendMessage: false,
 };
 
-const app = new App({ name: "Pi CoWork Board", version: "5.4.13" }, {});
+const app = new App({ name: "Pi CoWork Board", version: "5.5.0" }, {});
 let pollTimer: number | undefined;
 let polling = false;
 
@@ -207,6 +226,68 @@ async function refreshBranches(): Promise<void> {
     state.error = err instanceof Error ? err.message : String(err);
   } finally {
     state.loading = false;
+    render();
+  }
+}
+
+function syncMemoryDraftFromData(data: any): void {
+  state.memoryDraft = {
+    enabled: Boolean(data?.enabled),
+    primaryModel: typeof data?.primaryModel === "string" ? data.primaryModel : "",
+    fallbackModel: typeof data?.fallbackModel === "string" ? data.fallbackModel : "",
+    maxCallsPerDay: Number(data?.limits?.maxCallsPerDay ?? 80),
+    maxTokensPerDay: Number(data?.limits?.maxTokensPerDay ?? 220000),
+    maxConcurrency: Number(data?.limits?.maxConcurrency ?? 2),
+    maxInputTokens: Number(data?.limits?.maxInputTokens ?? 12000),
+    maxOutputTokens: Number(data?.limits?.maxOutputTokens ?? 1400),
+  };
+}
+
+async function refreshMemoryConfig(): Promise<void> {
+  state.loading = true;
+  state.error = null;
+  render();
+  try {
+    const data = await callAppTool("cowork_app_memory_config", { action: "read" });
+    state.memoryData = data;
+    syncMemoryDraftFromData(data);
+  } catch (err) {
+    state.error = err instanceof Error ? err.message : String(err);
+  } finally {
+    state.loading = false;
+    render();
+  }
+}
+
+async function saveMemoryConfig(): Promise<void> {
+  if (!state.memoryDraft || state.memorySaving) return;
+  state.memorySaving = true;
+  state.error = null;
+  render();
+  try {
+    const d = state.memoryDraft;
+    const res = await callAppTool("cowork_app_memory_config", {
+      action: "save",
+      enabled: d.enabled,
+      primaryModel: d.primaryModel.trim() || null,
+      fallbackModel: d.fallbackModel.trim() || null,
+      maxCallsPerDay: Number(d.maxCallsPerDay),
+      maxTokensPerDay: Number(d.maxTokensPerDay),
+      maxConcurrency: Number(d.maxConcurrency),
+      maxInputTokens: Number(d.maxInputTokens),
+      maxOutputTokens: Number(d.maxOutputTokens),
+    });
+    if (res?.state) {
+      state.memoryData = res.state;
+      syncMemoryDraftFromData(res.state);
+    }
+    setToast(d.enabled
+      ? `已保存记忆压缩模型配置（主模型：${d.primaryModel.trim()}），立即生效无需重启。`
+      : "已暂停后台记忆压缩，现有记忆与队列已保留。");
+  } catch (err) {
+    setToast(err instanceof Error ? err.message : String(err), "danger");
+  } finally {
+    state.memorySaving = false;
     render();
   }
 }
@@ -670,6 +751,141 @@ function renderBranchesTab(): string {
   return `${mainCard}${subTabs}${body}`;
 }
 
+function renderMemoryTab(): string {
+  const data = state.memoryData;
+  const draft = state.memoryDraft;
+  if (!data || !draft) {
+    return `<div class="empty">${state.loading ? "正在读取本机模型与记忆压缩配置…" : "点击「刷新」加载本机可用模型"}</div>`;
+  }
+  const budget = data.budget;
+  const maxTokens = Math.max(1, Number(draft.maxTokensPerDay || 1));
+  const tokenPct = budget ? Math.min(100, Math.round((budget.tokens / maxTokens) * 100)) : 0;
+  const query = state.memorySearch.trim().toLowerCase();
+  const allModels: any[] = Array.isArray(data.models) ? data.models : [];
+  const filtered = query
+    ? allModels.filter((m) =>
+        String(m.ref).toLowerCase().includes(query)
+        || String(m.name).toLowerCase().includes(query)
+        || String(m.provider).toLowerCase().includes(query)
+        || String(m.api).toLowerCase().includes(query))
+    : allModels;
+
+  const grouped = new Map<string, any[]>();
+  for (const m of filtered) {
+    const list = grouped.get(m.provider) ?? [];
+    list.push(m);
+    grouped.set(m.provider, list);
+  }
+
+  const customProfiles: any[] = Array.isArray(data.customProfiles) ? data.customProfiles : [];
+  const customHtml = customProfiles.length ? `
+    <div class="mem-card">
+      <div class="mem-provider-title">已配置自定义 HTTP 档位</div>
+      ${customProfiles.map((p) => {
+        const ref = `profile:${p.key}`;
+        const isPrimary = draft.primaryModel === ref;
+        const isFallback = draft.fallbackModel === ref;
+        return `
+          <div class="mem-model-item ${isPrimary ? "selected-primary" : isFallback ? "selected-fallback" : ""}">
+            <div class="mem-model-info">
+              <span class="mem-model-ref">${esc(p.key)} (${esc(p.model)})</span>
+              <span class="mem-model-sub">
+                <span class="mem-pill">http/${esc(p.protocol)}</span>
+                ${isPrimary ? '<span class="mem-pill primary">当前主模型</span>' : ""}
+                ${isFallback ? '<span class="mem-pill fallback">当前备用</span>' : ""}
+              </span>
+            </div>
+            <div class="toolbar">
+              <button class="btn ${isPrimary ? "btn-active" : ""}" data-mem-primary="${esc(ref)}">设为主模型</button>
+              <button class="btn ${isFallback ? "btn-active" : ""}" data-mem-fallback="${esc(ref)}">设为备用</button>
+            </div>
+          </div>`;
+      }).join("")}
+    </div>` : "";
+
+  const providersHtml = grouped.size > 0
+    ? [...grouped.entries()].map(([provider, list]) => `
+        <div class="mem-card">
+          <div class="mem-provider-title">${esc(provider)}（${list.length}）</div>
+          ${list.map((m) => {
+            const isPrimary = draft.primaryModel === m.ref;
+            const isFallback = draft.fallbackModel === m.ref;
+            return `
+              <div class="mem-model-item ${isPrimary ? "selected-primary" : isFallback ? "selected-fallback" : ""} ${m.supported ? "" : "unsupported"}">
+                <div class="mem-model-info">
+                  <span class="mem-model-ref">${esc(m.ref)}</span>
+                  <span class="mem-model-sub">
+                    ${m.name && m.name !== m.id ? `<span>${esc(m.name)}</span>` : ""}
+                    <span class="mem-pill">${esc(m.api)}</span>
+                    ${m.isPiDefault ? '<span class="mem-pill default">Pi 默认</span>' : ""}
+                    ${isPrimary ? '<span class="mem-pill primary">当前主模型</span>' : ""}
+                    ${isFallback ? '<span class="mem-pill fallback">当前备用</span>' : ""}
+                    ${!m.supported ? `<span class="mem-pill warn">${esc(m.unsupportedReason || "暂不支持")}</span>` : ""}
+                  </span>
+                </div>
+                <div class="toolbar">
+                  <button class="btn ${isPrimary ? "btn-active" : ""}" data-mem-primary="${esc(m.ref)}" ${m.supported ? "" : "disabled"}>设为主模型</button>
+                  <button class="btn ${isFallback ? "btn-active" : ""}" data-mem-fallback="${esc(m.ref)}" ${m.supported ? "" : "disabled"}>设为备用</button>
+                </div>
+              </div>`;
+          }).join("")}
+        </div>`).join("")
+    : `<div class="empty">${allModels.length ? "没有匹配筛选条件的本机模型" : "未在 ~/.pi/agent/models.json 发现本机模型，可在上方手动填写 provider/model。"}</div>`;
+
+  return `
+    <div class="mem-section">
+      <div class="mem-card">
+        <div class="mem-row">
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:600">
+            <input type="checkbox" id="mem-enabled" ${draft.enabled ? "checked" : ""} />
+            启用后台记忆压缩（改完保存即刻热生效，无需重启）
+          </label>
+          <div class="toolbar">
+            <button class="btn btn-primary" data-action="save-memory-config" ${state.memorySaving ? "disabled" : ""}>${state.memorySaving ? "保存中…" : "保存配置"}</button>
+          </div>
+        </div>
+        ${data.gap ? `<div class="banner banner-danger">${esc(data.gap)}</div>` : ""}
+        <div class="mem-form-grid">
+          <label class="mem-field">
+            <span>主模型 (provider/model)</span>
+            <input id="mem-primary-input" value="${esc(draft.primaryModel)}" placeholder="例如 cpr/gpt-6.1-sol-fast" />
+          </label>
+          <label class="mem-field">
+            <span>备用模型（可选，主模型失败时回退）</span>
+            <div style="display:flex;gap:4px">
+              <input id="mem-fallback-input" style="flex:1;min-width:0" value="${esc(draft.fallbackModel)}" placeholder="留空表示不启用备用" />
+              ${draft.fallbackModel ? `<button class="btn" type="button" data-action="clear-memory-fallback" title="清空备用模型">清空</button>` : ""}
+            </div>
+          </label>
+        </div>
+        <div class="mem-form-grid">
+          <label class="mem-field"><span>每日调用上限</span><input id="mem-max-calls" type="number" min="0" max="100000" value="${esc(draft.maxCallsPerDay)}" /></label>
+          <label class="mem-field"><span>每日保守预算 (tokens)</span><input id="mem-max-tokens" type="number" min="0" max="100000000" step="10000" value="${esc(draft.maxTokensPerDay)}" /></label>
+          <label class="mem-field"><span>并发上限</span><input id="mem-max-conc" type="number" min="1" max="16" value="${esc(draft.maxConcurrency)}" /></label>
+          <label class="mem-field"><span>单次输入上限</span><input id="mem-max-in" type="number" min="1000" max="100000" step="1000" value="${esc(draft.maxInputTokens)}" /></label>
+          <label class="mem-field"><span>单次输出上限</span><input id="mem-max-out" type="number" min="256" max="16000" step="100" value="${esc(draft.maxOutputTokens)}" /></label>
+        </div>
+        ${budget ? `
+          <div style="display:flex;flex-direction:column;gap:4px">
+            <div class="mem-row" style="font-size:11px;color:var(--color-text-secondary,#94a3b8)">
+              <span>今日保守账本（${esc(budget.utcDay)} UTC）：${esc(budget.calls)} / ${esc(draft.maxCallsPerDay)} 次 · ${esc(budget.tokens.toLocaleString())} / ${esc(draft.maxTokensPerDay.toLocaleString())} tokens</span>
+              <span>运行中 ${esc(budget.active)}</span>
+            </div>
+            <div class="mem-meter"><span style="width:${tokenPct}%"></span></div>
+          </div>` : ""}
+        <div class="mem-path">配置文件：${esc(data.configPath)}${data.modelsSourcePath ? ` · 本机模型来源：${esc(data.modelsSourcePath)}` : ""}</div>
+      </div>
+
+      <div class="mem-row">
+        <span style="font-weight:600;font-size:12px">本机可用模型（共 ${allModels.length} 个）</span>
+        <input class="input" id="mem-search-input" style="max-width:240px" placeholder="搜索模型 / 供应商 / 协议…" value="${esc(state.memorySearch)}" />
+      </div>
+      ${customHtml}
+      ${providersHtml}
+    </div>
+  `;
+}
+
 function render(resetScroll = false): void {
   const root = document.getElementById("root");
   if (!root) return;
@@ -714,12 +930,13 @@ function render(resetScroll = false): void {
       <button class="tab ${state.tab === "tasks" ? "active" : ""}" data-tab="tasks">任务看板</button>
       <button class="tab ${state.tab === "sides" ? "active" : ""}" data-tab="sides">项目侧${snap?.sideCounts ? ` (${snap.sideCounts.currentTotal})` : ""}</button>
       <button class="tab ${state.tab === "branches" ? "active" : ""}" data-tab="branches">分支收口</button>
+      <button class="tab ${state.tab === "memory" ? "active" : ""}" data-tab="memory">记忆模型</button>
     </div>
     ${subbar}
     <div class="content">
       ${state.error ? `<div class="banner banner-danger">${esc(state.error)}</div>` : ""}
       ${state.toast ? `<div class="banner ${state.toast.kind === "danger" ? "banner-danger" : "banner-info"}">${esc(state.toast.text)}</div>` : ""}
-      ${state.tab === "tasks" ? renderTasksTab() : state.tab === "sides" ? renderSidesTab() : renderBranchesTab()}
+      ${state.tab === "tasks" ? renderTasksTab() : state.tab === "sides" ? renderSidesTab() : state.tab === "branches" ? renderBranchesTab() : renderMemoryTab()}
     </div>
   `;
 
@@ -737,6 +954,7 @@ function bindEvents(root: HTMLElement): void {
       state.tab = el.dataset.tab as TabKind;
       state.selectedTaskId = null;
       if (state.tab === "branches" && !state.branchData) void refreshBranches();
+      else if (state.tab === "memory" && !state.memoryData) void refreshMemoryConfig();
       else render(true);
     };
   });
@@ -872,7 +1090,15 @@ function bindEvents(root: HTMLElement): void {
       const action = el.dataset.action;
       if (action === "refresh") {
         if (state.tab === "branches") await refreshBranches();
+        else if (state.tab === "memory") await refreshMemoryConfig();
         else await refreshSnapshot(false, !state.pinnedSide);
+      } else if (action === "save-memory-config") {
+        await saveMemoryConfig();
+      } else if (action === "clear-memory-fallback") {
+        if (state.memoryDraft) {
+          state.memoryDraft.fallbackModel = "";
+          render();
+        }
       } else if (action === "bind-self") {
         try {
           const hostConvId = getHostConversationId();
@@ -1068,12 +1294,67 @@ function bindEvents(root: HTMLElement): void {
       }
     };
   });
+  const memEnabled = root.querySelector<HTMLInputElement>("#mem-enabled");
+  if (memEnabled && state.memoryDraft) {
+    memEnabled.onchange = () => { state.memoryDraft!.enabled = memEnabled.checked; render(); };
+  }
+  const memPrimary = root.querySelector<HTMLInputElement>("#mem-primary-input");
+  if (memPrimary && state.memoryDraft) {
+    memPrimary.oninput = () => { state.memoryDraft!.primaryModel = memPrimary.value; };
+  }
+  const memFallback = root.querySelector<HTMLInputElement>("#mem-fallback-input");
+  if (memFallback && state.memoryDraft) {
+    memFallback.oninput = () => { state.memoryDraft!.fallbackModel = memFallback.value; };
+  }
+  const bindNum = (id: string, key: keyof MemoryDraft) => {
+    const input = root.querySelector<HTMLInputElement>(id);
+    if (input && state.memoryDraft) {
+      input.oninput = () => { (state.memoryDraft as any)[key] = Number(input.value); };
+    }
+  };
+  bindNum("#mem-max-calls", "maxCallsPerDay");
+  bindNum("#mem-max-tokens", "maxTokensPerDay");
+  bindNum("#mem-max-conc", "maxConcurrency");
+  bindNum("#mem-max-in", "maxInputTokens");
+  bindNum("#mem-max-out", "maxOutputTokens");
+
+  const memSearch = root.querySelector<HTMLInputElement>("#mem-search-input");
+  if (memSearch) {
+    memSearch.oninput = () => {
+      state.memorySearch = memSearch.value;
+      render();
+      const next = document.getElementById("mem-search-input") as HTMLInputElement | null;
+      if (next) { next.focus(); next.setSelectionRange(next.value.length, next.value.length); }
+    };
+  }
+  root.querySelectorAll<HTMLElement>("[data-mem-primary]").forEach((el) => {
+    el.onclick = () => {
+      if (!state.memoryDraft) return;
+      const ref = el.dataset.memPrimary || "";
+      state.memoryDraft.primaryModel = ref;
+      if (state.memoryDraft.fallbackModel === ref) state.memoryDraft.fallbackModel = "";
+      state.memoryDraft.enabled = true;
+      render();
+    };
+  });
+  root.querySelectorAll<HTMLElement>("[data-mem-fallback]").forEach((el) => {
+    el.onclick = () => {
+      if (!state.memoryDraft) return;
+      const ref = el.dataset.memFallback || "";
+      if (state.memoryDraft.primaryModel === ref) {
+        setToast("该模型已是主模型，不能同时设为备用模型", "danger");
+        return;
+      }
+      state.memoryDraft.fallbackModel = state.memoryDraft.fallbackModel === ref ? "" : ref;
+      render();
+    };
+  });
 }
 
 // Register all handlers before connect() per MCP Apps SDK contract.
 app.ontoolinput = ({ arguments: args }) => {
   const view = (args as any)?.view;
-  if (view === "tasks" || view === "sides" || view === "branches") state.tab = view;
+  if (view === "tasks" || view === "sides" || view === "branches" || view === "memory") state.tab = view;
   render();
 };
 
@@ -1085,7 +1366,8 @@ app.ontoolresult = (result) => {
     state.sideId = payload.sideId;
     state.pinnedSide = false;
   }
-  if (payload?.view && ["tasks", "sides", "branches"].includes(payload.view)) state.tab = payload.view;
+  if (payload?.view && ["tasks", "sides", "branches", "memory"].includes(payload.view)) state.tab = payload.view;
+  if (state.tab === "memory") void refreshMemoryConfig();
   void refreshSnapshot();
 };
 

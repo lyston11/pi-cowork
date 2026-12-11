@@ -6,6 +6,7 @@ import { findExistingChannel, resolveChannel, type ChannelInfo } from "../channe
 import { HandoffStore } from "../store.ts";
 import { runBoardSideAction } from "../board-side-actions.ts";
 import { readBoardBranchPlan } from "../board-branch-actions.ts";
+import { runMemoryModelAction } from "../memory-model-ui.ts";
 import { IntegrationWorker, integrationRepository } from "../integration.ts";
 import { WorkspaceLedger } from "../workspaces.ts";
 import { installCoworkRules } from "../instructions.ts";
@@ -191,7 +192,7 @@ export class CoworkMcpServer {
       description: "Open the interactive Pi CoWork side-pane board (tasks, sides, branch closeout, and optional live auto-push resume). Returns only this side's own counts to the model; project-wide human overview is fetched privately inside the UI.",
       inputSchema: toMcpJsonSchema(
         Type.Object({
-          view: Type.Optional(Type.Union([Type.Literal("tasks"), Type.Literal("sides"), Type.Literal("branches")])),
+          view: Type.Optional(Type.Union([Type.Literal("tasks"), Type.Literal("sides"), Type.Literal("branches"), Type.Literal("memory")])),
         }),
         true,
       ),
@@ -263,6 +264,25 @@ export class CoworkMcpServer {
         name: "cowork_app_poll_resume",
         description: "App-only poll for pending resume events for the current Antigravity side when auto-push is enabled in the side pane.",
         inputSchema: toMcpJsonSchema(Type.Object({ cwd: Type.Optional(Type.String()), channelId: Type.Optional(Type.String()), sideId: Type.Optional(Type.String()), conversationId: Type.Optional(Type.String()) }), false),
+        _meta: APP_ONLY_META,
+      },
+      {
+        name: "cowork_app_memory_config",
+        description: "App-only human UI query/update for user-level background memory compression model selection and daily budget limits. Never exposed to model tools.",
+        inputSchema: toMcpJsonSchema(
+          Type.Object({
+            action: Type.Union([Type.Literal("read"), Type.Literal("save")]),
+            enabled: Type.Optional(Type.Boolean()),
+            primaryModel: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+            fallbackModel: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+            maxCallsPerDay: Type.Optional(Type.Integer({ minimum: 0, maximum: 100000 })),
+            maxTokensPerDay: Type.Optional(Type.Integer({ minimum: 0, maximum: 100000000 })),
+            maxConcurrency: Type.Optional(Type.Integer({ minimum: 1, maximum: 16 })),
+            maxInputTokens: Type.Optional(Type.Integer({ minimum: 1000, maximum: 100000 })),
+            maxOutputTokens: Type.Optional(Type.Integer({ minimum: 256, maximum: 16000 })),
+          }),
+          false,
+        ),
         _meta: APP_ONLY_META,
       },
     ];
@@ -956,6 +976,15 @@ export class CoworkMcpServer {
     try {
       if (name === "cowork_board") {
         return await this.handleBoardTool(rawArgs);
+      }
+      if (name === "cowork_app_memory_config") {
+        const clean = { ...(rawArgs ?? {}) };
+        delete clean.__agySession;
+        const payload = runMemoryModelAction(clean) as unknown as Record<string, unknown>;
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(payload) }],
+          structuredContent: payload,
+        };
       }
       if (name === "cowork_app_snapshot" || name === "cowork_app_branches" || name === "cowork_app_action" || name === "cowork_app_poll_resume") {
         return await this.handleAppOnlyTool(name, rawArgs);

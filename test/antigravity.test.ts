@@ -74,7 +74,9 @@ test("MCP server and hooks stay completely inert on disabled repositories and pr
     const appOnlyTools = tools.filter((t: any) => JSON.stringify(t._meta?.ui?.visibility) === '["app"]');
     const modelTools = tools.filter((t: any) => !t._meta?.ui?.visibility);
     assert.equal(modelTools.length, 29);
-    assert.equal(appOnlyTools.length, 4);
+    assert.equal(appOnlyTools.length, 5);
+    assert(appOnlyTools.some((t) => t.name === "cowork_app_memory_config"));
+    assert(!modelTools.some((t) => t.name === "cowork_app_memory_config"));
     assert(modelTools.some((t) => t.name === "cowork_init_rules"));
     const boardTool: any = modelTools.find((t) => t.name === "cowork_board");
     assert.equal(boardTool?._meta?.ui?.resourceUri, "ui://cowork/board.html");
