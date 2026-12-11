@@ -1,14 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { resolveChannel } from "../channel.ts";
+import { findExistingChannel } from "../channel.ts";
 import { HandoffStore } from "../store.ts";
 import { formatResumeMessage } from "../resume.ts";
 import { isCoworkEnabled, resolveSideIdentity, runWorkspaceAudit } from "../tools.ts";
-import { buildAgyAnchorMessage, buildAgySessionStartupMessage } from "./instructions-agy.ts";
+import { buildAgyAnchorMessage, buildAgySessionStartupMessage, buildAgyUnboundStartupMessage } from "./instructions-agy.ts";
 import { hasInstalledCoworkRules } from "../instructions.ts";
 import { toWslPath } from "./paths.ts";
-import { checkPreInvocationInjection, markInjectedSession, recordAgyConversationHint, saveAgyLastContext } from "./board-state.ts";
+import {
+  checkPreInvocationInjection,
+  hasInjectedSession,
+  markInjectedSession,
+  recordAgyConversationHint,
+  saveAgyConversationWorkspace,
+  saveAgyLastContext,
+} from "./board-state.ts";
 
 export interface AgyHookPayload {
   hookEventName?: string;
@@ -102,27 +109,81 @@ export async function handleAgyHook(payload: AgyHookPayload): Promise<Record<str
     return defaultResponse(event);
   }
 
-  const channel = resolveChannel(cwd);
-  const store = new HandoffStore(channel.rootDir);
+  const channel = findExistingChannel(cwd);
+  let store: HandoffStore | undefined;
   try {
-    const side = resolveSideIdentity({
-      board: store,
-      cwd,
-      sessionId: conversationId,
-      defaultName: process.env.PI_COWORK_AGY_DEFAULT_NAME?.trim() || "Antigravity",
-      seedPrefix: "agy:",
-    });
-    saveAgyLastContext({ conversationId, sideId: side.id, cwd, channelId: channel.id, channelRootDir: channel.rootDir });
-    if (payload.lastUserInput) {
-      recordAgyConversationHint(conversationId, payload.lastUserInput);
+    let boundSide = undefined;
+    if (channel) {
+      store = new HandoffStore(channel.rootDir);
+      try {
+        boundSide = store.sessionSide(conversationId);
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("replaced by a CoWork takeover")) {
+          if (event === "SessionStart" || event === "PreInvocation") {
+            const scopeKey = "replaced";
+            if (event === "PreInvocation" && hasInjectedSession(conversationId, channel.id, scopeKey)) return {};
+            markInjectedSession(conversationId, channel.id, scopeKey);
+            return {
+              injectSteps: [
+                {
+                  systemMessage: {
+                    systemMessage: "[Pi CoWork] 当前会话原关联侧已被其他会话接管，本会话不再参与 CoWork。",
+                  },
+                },
+              ],
+            };
+          }
+          return defaultResponse(event);
+        }
+        throw error;
+      }
+    }
+
+    // Ordinary unbound sessions never auto-register a side or create a channel database.
+    if (!boundSide || !channel || !store) {
+      if (event === "SessionStart" || event === "PreInvocation") {
+        saveAgyConversationWorkspace(conversationId, cwd, channel?.id);
+        const scopeChannel = channel?.id ?? cwd;
+        if (event === "PreInvocation" && hasInjectedSession(conversationId, scopeChannel, "unbound")) {
+          return {};
+        }
+        markInjectedSession(conversationId, scopeChannel, "unbound");
+        return {
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage: buildAgyUnboundStartupMessage(),
+              },
+            },
+          ],
+        };
+      }
+      return defaultResponse(event);
+    }
+
+    const side = boundSide.removedAt || store.isSideArchived(boundSide.id)
+      ? boundSide
+      : resolveSideIdentity({
+          board: store,
+          cwd,
+          sessionId: conversationId,
+          defaultName: process.env.PI_COWORK_AGY_DEFAULT_NAME?.trim() || "Antigravity",
+          seedPrefix: "agy:",
+        });
+    saveAgyConversationWorkspace(conversationId, cwd, channel.id);
+    if (!side.removedAt && !store.isSideArchived(side.id)) {
+      saveAgyLastContext({ conversationId, sideId: side.id, cwd, channelId: channel.id, channelRootDir: channel.rootDir });
+      if (payload.lastUserInput) {
+        recordAgyConversationHint(conversationId, payload.lastUserInput);
+      }
     }
 
     if (event === "SessionStart" || event === "PreInvocation") {
       if (side.removedAt || store.isSideArchived(side.id)) {
-        if (event === "PreInvocation" && checkPreInvocationInjection(conversationId, channel.id) === "skip") {
+        if (event === "PreInvocation" && checkPreInvocationInjection(conversationId, channel.id, { scope: "archived" }) === "skip") {
           return {};
         }
-        if (event === "SessionStart") markInjectedSession(conversationId, channel.id);
+        if (event === "SessionStart") markInjectedSession(conversationId, channel.id, "archived");
         return {
           injectSteps: [
             {
@@ -201,7 +262,7 @@ export async function handleAgyHook(payload: AgyHookPayload): Promise<Record<str
       }
 
       store.recordTurnSuccess(side.id);
-      await runWorkspaceAudit({ cwd, self: side, board: () => store });
+      await runWorkspaceAudit({ cwd, self: side, board: () => store! });
 
       store.maybeRecoverTransientPause(side.id);
       if (!store.resumeStatus(side.id).enabled) {
@@ -262,7 +323,7 @@ export async function handleAgyHook(payload: AgyHookPayload): Promise<Record<str
 
     return defaultResponse(event);
   } finally {
-    store.close();
+    store?.close();
   }
 }
 

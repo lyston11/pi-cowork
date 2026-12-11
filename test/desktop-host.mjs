@@ -60,8 +60,8 @@ try {
   await a.runner.load(); await b.runner.load();
   assert(a.publications[0].some(command => command.name === "cowork"), "command was not published before session_start");
   assert(a.runner.getLoadReports()[0].toolNames.includes("cowork_list"));
-  const self = (await a.execute("cowork_identity")).details.self;
-  const peer = (await b.execute("cowork_identity")).details.self;
+  const self = (await a.execute("cowork_identity", { bind: true })).details.self;
+  const peer = (await b.execute("cowork_identity", { bind: true })).details.self;
   assert.equal(self.sessionId, "desktop:host-a");
   assert.notEqual(self.id, peer.id);
   const task = (await a.execute("cowork_create", { to: peer.id, subject: "Host handoff", body: "Real runner", items: ["verified"], requiresIntegration: false })).details.task;
@@ -76,7 +76,7 @@ try {
   assert.deepEqual(b.queued[0].options, { deliverAs: "followUp" });
   const prompt = await a.runner.emitBeforeAgentStart("Inspect tasks", "BASE / previous extension");
   assert(prompt.startsWith("BASE / previous extension\n\n"));
-  assert(prompt.includes("PI-Desktop 宿主限制"));
+  assert(prompt.includes("PI-Desktop 宿主约定"));
   await a.runner.runCommand("cowork", "status");
   await a.runner.runCommand("cowork", "");
   assert(a.notifications.some(request => request.kind === "select"));
@@ -85,7 +85,7 @@ try {
   assert.deepEqual(a.queued, [{ content: namingRequest, options: { deliverAs: "followUp" } }]);
   await a.runner.runCommand("cowork", "name 视频转译侧");
   assert.equal((await a.execute("cowork_identity")).details.self.name, "视频转译侧");
-  assert.equal((await a.execute("cowork_auto", { enabled: true })).details.autoResume.supported, false);
+  assert.equal((await a.execute("cowork_auto", { enabled: true })).details.autoResume.supported, true);
   assert.deepEqual(a.runner.getDiagnostics(), []);
   assert.deepEqual(b.runner.getDiagnostics(), []);
   await a.runner.dispose();
@@ -94,7 +94,7 @@ try {
   finally { board.close(); }
   const remote = host("remote", true);
   await remote.runner.load();
-  assert.equal(remote.runner.getAgentTools().length, 12);
+  assert.equal(remote.runner.getAgentTools().length, 20);
   const ssh = (await remote.execute("cowork_list")).details;
   assert.equal(ssh.prepared, true);
   const ticket = JSON.parse(ssh.command.match(/'([^']+)'$/)[1]);

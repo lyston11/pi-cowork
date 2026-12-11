@@ -40,7 +40,17 @@ export function initializeIntegration(db: DatabaseSync): void {
         SELECT NEW.actor,NEW.task_id,'integration','integration:'||NEW.seq FROM handoff_tasks WHERE id=NEW.task_id; END;
   `);
   const jobColumns = db.prepare('PRAGMA table_info(handoff_integrations)').all();
-  for (const name of ['target_key','delivery_id','policy_revision','approved_json','source_job_id','direct_release_json']) if (!jobColumns.some(c => c.name === name)) db.exec(`ALTER TABLE handoff_integrations ADD COLUMN ${name} TEXT`);
+  for (const name of ['target_key','delivery_id','policy_revision','approved_json','source_job_id','direct_release_json','extra_checks_json']) if (!jobColumns.some(c => c.name === name)) db.exec(`ALTER TABLE handoff_integrations ADD COLUMN ${name} TEXT`);
+}
+
+function validateCheckList(checks: IntegrationCheck[], max: number, label: string): void {
+  if (!Array.isArray(checks) || !checks.length || checks.length > max) throw new Error(`Provide 1-${max} ${label} commands`);
+  for (const check of checks) {
+    if (!check || typeof check !== "object" || typeof check.command !== "string" || !check.command || /[\x00\r\n]/.test(check.command) || check.command.length > 512
+      || !Array.isArray(check.args) || check.args.length > 100 || check.args.some(arg => typeof arg !== "string" || arg.includes("\0") || arg.length > 4096)) {
+      throw new Error(`Invalid ${label} command/arguments`);
+    }
+  }
 }
 
 export function executionChecks(policy: IntegrationCheck[], release?: DirectRelease): IntegrationCheck[] {
@@ -88,12 +98,19 @@ export class IntegrationQueue {
       ...(row.policy_revision ? { policyRevision: String(row.policy_revision) } : {}),
       ...(row.direct_release_json ? { directRelease: JSON.parse(String(row.direct_release_json)) } : {}),
       ...(row.approved_json ? { approvedCommits: JSON.parse(String(row.approved_json)) } : {}),
+      ...(row.extra_checks_json ? { extraChecks: JSON.parse(String(row.extra_checks_json)) } : {}),
       note: String(row.note), ...(row.main_commit ? { mainCommit: String(row.main_commit) } : {}) };
   }
   private event(job: IntegrationJob): void {
-    const { jobId, state, commit, mainCommit, note, deliveryId, reviewMode, sourceJobId } = job;
+    const { jobId, state, commit, mainCommit, note, deliveryId, reviewMode, sourceJobId, extraChecks } = job;
     this.db.prepare("INSERT INTO handoff_task_events(task_id,actor,kind,data_json,at) VALUES(?,?,'integration',?,?)")
-      .run(job.taskId, job.creator, JSON.stringify({ jobId, state, commit, mainCommit, note, deliveryId, reviewMode, ...(job.directRelease ? { directRelease: job.directRelease, policyRevision: job.policyRevision } : {}), ...(sourceJobId ? { sourceJobId } : {}), ...(state === "pushed" ? { checks: job.checks } : {}) }), new Date().toISOString());
+      .run(job.taskId, job.creator, JSON.stringify({
+        jobId, state, commit, mainCommit, note, deliveryId, reviewMode,
+        ...(job.directRelease ? { directRelease: job.directRelease, policyRevision: job.policyRevision } : {}),
+        ...(sourceJobId ? { sourceJobId } : {}),
+        ...(extraChecks?.length ? { extraChecks } : {}),
+        ...(state === "pushed" ? { checks: job.checks } : {}),
+      }), new Date().toISOString());
   }
   read(id: string): IntegrationJob {
     const row = this.db.prepare("SELECT * FROM handoff_integrations WHERE id=?").get(id);
@@ -101,13 +118,14 @@ export class IntegrationQueue {
     return this.job(row);
   }
   enqueue(input: { taskId: number; actor: string; commit: string; repo: string; remoteFingerprint: string;
-    reviewedBase: string; checks: IntegrationCheck[]; directRelease?: DirectRelease; note: string; retry?: boolean; targetKey?: string; deliveryId?: string; approvedCommits?: string[]; policyRevision?: string }): IntegrationJob {
+    reviewedBase: string; checks: IntegrationCheck[]; extraChecks?: IntegrationCheck[]; directRelease?: DirectRelease; note: string; retry?: boolean; targetKey?: string; deliveryId?: string; approvedCommits?: string[]; policyRevision?: string }): IntegrationJob {
     if (!/^[a-f0-9]{40}([a-f0-9]{24})?$/.test(input.commit) || !/^[a-f0-9]{40}([a-f0-9]{24})?$/.test(input.reviewedBase)) throw new Error("Full commit hashes required");
     if (!input.note.trim() || input.note.length > 4000) throw new Error("Record the actual review result (1-4000 characters)");
-    if (!Array.isArray(input.checks) || !input.checks.length || input.checks.length > 10) throw new Error("Provide 1-10 integration check commands");
-    for (const check of input.checks) {
-      if (!check.command || /[\x00\r\n]/.test(check.command) || check.command.length > 512
-        || !Array.isArray(check.args) || check.args.length > 100 || check.args.some(arg => typeof arg !== "string" || arg.includes("\0") || arg.length > 4096)) throw new Error("Invalid integration check command/arguments");
+    validateCheckList(input.checks, 10, "integration check");
+    let extraChecks: IntegrationCheck[] | undefined;
+    if (input.extraChecks !== undefined) {
+      validateCheckList(input.extraChecks, 5, "extra integration check");
+      extraChecks = input.extraChecks.map(({ command, args }) => ({ command, args }));
     }
     return this.transaction(() => {
       if (this.store.isSideArchived(input.actor)) throw new Error('Archived sides cannot queue new integrations');
@@ -132,8 +150,8 @@ export class IntegrationQueue {
         creator=excluded.creator,repo=excluded.repo,remote_fingerprint=excluded.remote_fingerprint,reviewed_base=excluded.reviewed_base,
         checks_json=excluded.checks_json,state='queued',note=excluded.note,main_commit=NULL,attempts=0,owner=NULL`)
         .run(id, task.id, input.actor, input.commit, input.repo, input.remoteFingerprint, input.reviewedBase, JSON.stringify(checks), input.note);
-      this.db.prepare('UPDATE handoff_integrations SET target_key=?,delivery_id=?,policy_revision=?,approved_json=?,direct_release_json=? WHERE id=?')
-        .run(input.targetKey ?? null, input.deliveryId ?? null, input.policyRevision ?? null, input.approvedCommits ? JSON.stringify(input.approvedCommits) : null, input.directRelease ? JSON.stringify(input.directRelease) : null, id);
+      this.db.prepare('UPDATE handoff_integrations SET target_key=?,delivery_id=?,policy_revision=?,approved_json=?,direct_release_json=?,extra_checks_json=? WHERE id=?')
+        .run(input.targetKey ?? null, input.deliveryId ?? null, input.policyRevision ?? null, input.approvedCommits ? JSON.stringify(input.approvedCommits) : null, input.directRelease ? JSON.stringify(input.directRelease) : null, extraChecks ? JSON.stringify(extraChecks) : null, id);
       const job = this.read(id); this.event(job); return job;
     });
   }
@@ -155,11 +173,11 @@ export class IntegrationQueue {
       if (task.deliveryId && (!delivery || delivery.tip !== commit)) throw new Error('Delivery snapshot must match the completed commit');
       const id = randomUUID();
       this.db.prepare(`INSERT INTO handoff_integrations(id,task_id,creator,commit_hash,repo,remote_fingerprint,
-        reviewed_base,checks_json,state,note,main_commit,target_key,delivery_id,policy_revision,approved_json,source_job_id)
-        VALUES(?,?,?,?,?,?,?,?,'pushed',?,?,?,?,?,?,?)`)
+        reviewed_base,checks_json,state,note,main_commit,target_key,delivery_id,policy_revision,approved_json,source_job_id,extra_checks_json)
+        VALUES(?,?,?,?,?,?,?,?,'pushed',?,?,?,?,?,?,?,?)`)
         .run(id, taskId, actor, commit, current.repo, current.remoteFingerprint, String(delivery?.base ?? current.reviewedBase),
           JSON.stringify(current.checks), note, current.mainCommit!, current.targetKey ?? null, task.deliveryId ?? null,
-          current.policyRevision ?? null, delivery?.commits_json ?? null, current.jobId);
+          current.policyRevision ?? null, delivery?.commits_json ?? null, current.jobId, current.extraChecks ? JSON.stringify(current.extraChecks) : null);
       const job = this.read(id); this.event(job); return job;
     });
   }

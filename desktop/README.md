@@ -19,7 +19,7 @@ npm run build:desktop
 ```
 
 在 **PI-Desktop → 插件市场 → 更多操作 → 加载本地插件** 中选择本目录 `desktop/`，确认
-`agent.extension`、`ui.view` 和 `fs.read` 权限。文件读取范围仅为项目根目录下的 `.pi-cowork-board.json`。
+`agent.extension`、`ui.view`、`fs.read`、`background.service` 和 `desktop.control` 权限。文件读取范围仅为项目根目录下的 `.pi-cowork-board.json`。
 
 Windows 上的 Desktop 可以通过文件选择器访问 WSL 中的构建目录。在 WSL 仓库根目录运行
 `wslpath -w "$PWD/desktop"` 即可取得供文件选择器使用的路径。
@@ -46,7 +46,7 @@ Desktop 的机器，再从本地加载和校验。
 
 进入项目会话，展开右侧工作面板，在 **＋** 菜单中选择 **CoWork 看板**。也可在全局搜索里运行 **打开 CoWork 看板**。
 看板跟随 Desktop 当前项目和会话切换。任务看板可切换全项目或本侧视图，按待处理、已验收或编号查看已载入任务，卡片显示承接侧、验收清单进度与阻塞原因。
-在当前会话执行 `/cowork name 视频转译侧` 可以设置侧名。`/cowork` 后面跟未识别的文字时，正文会作为用户消息送入当前 Agent。例如 `/cowork 绑定本会话为 视频转译侧` 会发送「绑定本会话为 视频转译侧」。新会话首次发消息可直接发送正文，待宿主加载扩展后再使用斜杠命令。
+在当前会话执行 `/cowork bind`、`/cowork bind 视频转译侧` 或 `/cowork name 视频转译侧` 可以显式绑定/注册当前会话为 CoWork 侧；新会话默认作为普通会话运行，不自动注册侧。`/cowork` 后面跟未识别的文字时，正文会作为用户消息送入当前 Agent。例如 `/cowork 绑定本会话为 视频转译侧` 会发送「绑定本会话为 视频转译侧」。新会话首次发消息可直接发送正文，待宿主加载扩展后再使用斜杠命令。
 项目侧分为当前绑定和历史登记，可查看接单、续跑与归档状态。分支收口分为活动、归档和远端，默认基于本地 Git 引用与缓存的 `origin/main` 展示合并情况。
 在「项目侧」可以将其他侧设为任务筛选视角，也可以随时恢复跟随当前会话。绑定当前会话后，可以重命名、暂停或恢复接单、归档及取消归档。支持勾选后批量归档，也支持从未搜索的历史登记视图归档所有未绑定的历史侧。对支持自动续跑的侧，可以恢复其续跑状态。归档保留原有任务和提交历史。
 绑定当前会话后，在「分支」点击「对账并预览清理」，获取远端状态与清理资格。勾选可清理项，核对确认框里的分支名后提交。清理时会复查提交、任务与工作树，先保全原提交，再清理符合条件的本地分支及工作树。远端分支会保留，预览有效期为 5 分钟。「同步本地 main」单独执行，仅在满足安全快进条件时更新本地主线。
@@ -54,7 +54,18 @@ Desktop 的机器，再从本地加载和校验。
 
 ### SSH 项目
 
-在远端构建一次插件，然后以使用 CoWork 数据库的同一用户为目标仓库启动快照发布器：
+首次使用无需在远端另开 Pi/IDE 或手动激活项目。已安装 SSH 客户端的主机，在更新源码后运行 `npm run build:desktop`，构建脚本会同步客户端及其运行时位置。然后在 Desktop 当前 SSH 聊天发送 `/cowork bind 名称`，或在缺失/过期快照的看板点击「在当前聊天绑定并连接」。按钮只在明确点击时向当前聊天发送绑定请求，不会在打开看板时自动唤醒模型。
+
+SSH 客户端会校验签名和当前仓库，首次明确绑定时启用该仓库的 CoWork，并按需启动交互发布器；已启用仓库的发布器停止后，下次工具调用也会自动恢复。普通查询不会启用尚未加入的仓库。若选中 `/home/user/projects` 之类的父目录，客户端会明确要求在 Desktop 选择具体 Git 仓库，不会自动 `git init` 或猜测子项目。
+
+远端首次安装仍需要构建一次运行时并安装命令客户端（这是插件安装，不是每个项目的激活步骤）：
+
+```bash
+install -Dm755 /path/to/pi-cowork/desktop-ssh-call.cjs "$HOME/.local/bin/pi-cowork-ssh"
+cd /path/to/pi-cowork && npm run build:desktop
+```
+
+以下手动发布命令保留给需要只读快照或由 systemd 托管服务的部署，并非 Desktop 绑定的前置步骤：
 
 ```bash
 node /path/to/pi-cowork/desktop-remote-board.mjs --watch /absolute/repo
@@ -68,8 +79,8 @@ install -Dm755 /path/to/pi-cowork/desktop-ssh-call.cjs "$HOME/.local/bin/pi-cowo
 node /path/to/pi-cowork/desktop-remote-board.mjs --interact --watch /absolute/repo
 ```
 
-在 SSH 聊天输入 `/cowork name 设计侧` 即可绑定并命名当前会话。也可以直接说「列出本侧任务」。远端 Pi 用 `cowork_sides` 查找该侧并派单。Desktop 在同一聊天里可以派单、回复、勾选清单、提交、退回和验收。刷新看板后选择「本侧任务」即可查看已载入的交接；完整列表可用 `cowork_list` 分页。`/cowork resume` 在 SSH 聊天里读取当前活动任务。
-侧管理与分支收口需要新版 Desktop 插件和新版远端发布器。打开操作对话框生成一次性签名命令，在同一 SSH 项目终端执行。核对终端结果后，等待约十秒再刷新看板。分支对账预览只在发起对账的会话里显示，可在该页勾选目标并生成清理命令。只用 `--watch` 的项目继续提供只读快照。
+在 SSH 聊天输入 `/cowork bind` 或 `/cowork name 设计侧`（或明确要求 Agent 绑定/注册为侧，或在看板点击「生成绑定命令」）即可绑定并命名当前会话；新会话默认作为普通会话运行，不自动注册侧。远端 Pi 用 `cowork_sides` 查找该侧并派单。Desktop 在同一聊天里可以派单、回复、勾选清单、提交、退回、审查集成（`cowork_integration_policy` / `cowork_integrate`）和验收关单。刷新看板后选择「本侧任务」即可查看已载入的交接；完整列表可用 `cowork_list` 分页。`/cowork resume` 在 SSH 聊天里读取当前活动任务。
+侧管理与分支收口需要新版 Desktop 插件和新版远端发布器。在 WSL 或已配置本机环回直连的 SSH 项目中，点击看板的绑定、重命名、暂停/继续执行、归档/取消归档、分支对账同步与清理会通过本机 `127.0.0.1` Ed25519 签名通道**一键直接执行**并立即刷新看板；仅当远端主机无法直连本机环回端口时，才自动回退为生成一次性终端命令。只用 `--watch` 的项目继续提供只读快照。
 
 Desktop 的 `cowork_*` 工具为宿主当前会话和项目签发一次性命令，由内置 Bash 在配对主机上执行。收到 `ok: true` 后操作才完成。签名密钥保存在 Desktop 的插件私有目录。每个会话有独立身份，同一会话重载后可恢复。远端服务持有收件侧，仓库禁用后拒绝任务操作。操作超时后先读任务状态再决定是否重试。
 
@@ -78,7 +89,7 @@ Desktop 的 `cowork_*` 工具为宿主当前会话和项目签发一次性命令
 在远端源码目录执行 `npm run build:desktop`：
 
 - 构建脚本会自动重新打包 `desktop/runtime/`；
-- 如果已安装 `$HOME/.local/bin/pi-cowork-ssh`，会自动同步更新；
+- 如果已安装 `$HOME/.local/bin/pi-cowork-ssh`，会自动同步更新，并记录其 `.runtime.json` 运行时位置供按需启动使用；
 - 自动向所有运行中的 `pi-cowork-board-*.service` 发送 `SIGHUP` 做**保活热重载**并立即拉起新版进程（新进程自动接管原 Desktop SSH 会话绑定，**不再丢「本侧」也无需逐个手敲 `systemctl --user restart`**）。如仅构建不重载服务，可传 `node ./desktop/build.mjs --no-reload`。
 - 此外，由 systemd 托管的发布器在检测到 `desktop-remote-board.mjs` / `desktop/runtime/board.cjs` / `desktop-ssh-service.ts` 等代码文件变化时，也会在下一轮刷新自动触发保活重载。
 
@@ -101,16 +112,12 @@ Desktop 的 `cowork_*` 工具为宿主当前会话和项目签发一次性命令
 
 ## 明确限制
 
-1. **空闲自动唤醒暂不支持。** Desktop 尚未实现 `sendMessage`/transcript 读取，且
-   事件回调结束后 SDK 操作信号失效。这里不使用失效上下文定时调度、不伪造投递回执。
-   需要继续时可在本侧执行 `/cowork resume`。宿主确认入队后，插件才推进事件游标。
-   确认失败时可重试。如果入队后进程在保存游标前退出，重试可能再次提示同一交接。
-   `cowork_auto` 始终返回 `supported=false`、`enabled=false`；
-   `participationEnabled` 表示共享数据库中的参与状态（关闭后对侧看到 paused），
-   不是自动唤醒已可用。`/cowork auto on` 只恢复参与状态并提示此限制。
-   需要完整自动续跑时继续使用 CLI/RPC 入口。
+1. **空闲自动唤醒由插件后台服务 `cowork-resume` 驱动**（需授权 `background.service` 与 `desktop.control`）。
+   - 本地会话可跨项目检测 SQLite 待消费事件并在会话空闲时通过 `agent/prompt` 自动启动新回合，投递后原子推进游标。
+   - SSH 会话通过读取当前选中 SSH 项目的 `.pi-cowork-board.json`（含 `pendingEvents` 与不透明 `pendingToken`）在空闲时自动唤醒，执行 `cowork_list(activeOnly=true)` 后推进远端游标。
+   - 受 PI-Desktop `readRemotePluginFiles` 限制，未处于当前活动工作区的后台 SSH 项目在切回前不会自动轮询；也可随时用 `/cowork resume` 手动投递，或用 `cowork_auto` / 看板按钮暂停或恢复。
 2. SSH 看板读取需要配对主机支持 `workspacePluginFiles`。只启动 `--watch` 时提供项目总览，启用 `--interact` 后支持本侧任务交接。
-3. SSH 聊天支持任务操作。看板的 SSH 写操作通过一次性终端命令执行。Git 合并和推送继续使用拥有相应权限的远端 Pi。Antigravity 的「跳转会话」仍需在对应客户端手动操作。
+3. SSH 聊天支持任务协作、独立工作树管理与串行集成推送（`cowork_integration_policy` / `cowork_integrate` 由远端交互发布器内的隔离 `IntegrationWorker` 串行执行）。看板的 SSH 写操作通过一次性终端命令执行。Antigravity 的「跳转会话」仍需在对应客户端手动操作。
 4. CLI、Desktop、Antigravity 要互通，必须在同一机器、同一用户和同一状态目录下。
    Windows Desktop 与 WSL CLI 不会因为 origin 相同就自动共享数据库。
    默认仍为 `~/.pi/agent/state/pi-handoff`；不要让两端分别创建不同的历史库。

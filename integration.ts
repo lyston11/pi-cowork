@@ -6,8 +6,18 @@ import { gitSync, integrationRepository } from "./repository.ts";
 export { integrationRepository } from "./repository.ts";
 import { executionChecks, IntegrationQueue } from "./integration-store.ts";
 import type { HandoffStore } from "./store.ts";
-import type { IntegrationJob } from "./types.ts";
+import type { IntegrationCheck, IntegrationJob } from "./types.ts";
 import { WorkspaceLedger } from "./workspaces.ts";
+
+function formatCheckCommand(check: IntegrationCheck): string {
+  const raw = [check.command, ...check.args].join(" ").replace(/\s+/g, " ").trim().replace(/(https?:\/\/)[^\s/]*@/g, "$1[redacted]@");
+  return raw.length > 72 ? `${raw.slice(0, 71)}…` : raw;
+}
+
+function formatCheckSummary(checks: IntegrationCheck[]): string {
+  const joined = checks.map(formatCheckCommand).join("; ");
+  return joined.length > 420 ? `${joined.slice(0, 419)}…` : joined;
+}
 
 export function verifyPushedIntegration(cwd: string, job: IntegrationJob): void {
   const current = integrationRepository(cwd);
@@ -179,7 +189,7 @@ export class IntegrationWorker {
         await this.git(["worktree", "add", "--detach", worktree, target]);
         if (!included) await this.git(["-c", "user.name=Pi CoWork", "-c", "user.email=pi-cowork@localhost", "merge", "--no-ff", "--no-edit", "-m", `Merge CoWork #${job.taskId}: ${task.subject.replace(/[\r\n]/g, ' ')} (${job.deliveryId ?? job.commit.slice(0, 12)})`, job.commit], worktree);
         const merged = await this.git(["rev-parse", "HEAD"], worktree);
-        for (const check of job.checks) await this.command(worktree, check.command, check.args, 600000);
+        for (const check of [...job.checks, ...(job.extraChecks ?? [])]) await this.command(worktree, check.command, check.args, 600000);
         if (await this.git(["rev-parse", "HEAD"], worktree) !== merged || await this.git(["status", "--porcelain", "--untracked-files=no"], worktree)) throw new Error("Integration checks changed HEAD or tracked files; nothing was pushed");
         if (integrationRepository(dirname(this.repo)).fingerprint !== job.remoteFingerprint) throw new Error("origin changed during checks; nothing was pushed");
         await this.git(["update-ref", `${ref}/candidate`, merged]);
@@ -202,7 +212,12 @@ export class IntegrationWorker {
         const confirmed = await this.git(["rev-parse", `${ref}/confirmed`]);
         if (!await this.ancestor(pushed, confirmed)) throw new Error("Remote main no longer contains the integration; recheck before closure");
       }
-      const results = job.directRelease ? `按用户直发指令跳过 ${job.directRelease.skipTests.length} 项测试（未运行），其余 ${job.checks.length} 项检查已执行。` : `通过 ${job.checks.length} 项合并后检查。`;
+      const extraCount = job.extraChecks?.length ?? 0;
+      const baseSummary = job.checks.length ? `（${formatCheckSummary(job.checks)}）` : "";
+      const extraSummary = extraCount ? `（${formatCheckSummary(job.extraChecks!)}）` : "";
+      const results = job.directRelease
+        ? `按用户直发指令跳过 ${job.directRelease.skipTests.length} 项测试（未运行），其余 ${job.checks.length} 项项目门禁检查已执行${baseSummary}${extraCount ? `，另通过 ${extraCount} 项任务定向检查${extraSummary}` : ""}。`
+        : `通过 ${job.checks.length} 项项目门禁检查${baseSummary}${extraCount ? `与 ${extraCount} 项任务定向合并后检查${extraSummary}` : ""}。`;
       this.queue.finish(job.jobId, "pushed", `已核实 origin/main 包含交付提交，${results}集成提交 ${pushed}；本地 main 独立同步，其结果不阻塞本交付或后续集成，可用 cowork_reconcile 查看。${job.note}`, pushed);
     } catch (error) {
       if (job) this.queue.finish(job.jobId, this.stopped ? "queued" : "blocked", `${error instanceof Error ? error.message : String(error)}${worktree ? `\n隔离工作树保留于 ${worktree}` : ""}`.replace(/(https?:\/\/)[^\s/]*@/g, "$1[redacted]@"), pushed);

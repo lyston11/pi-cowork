@@ -195,3 +195,47 @@ test('local branch actions preview the remote, guard the active session and clea
     rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test('local panel can explicitly bind an unbound Desktop session via cowork.board.bind', async () => {
+  const temp = mkdtempSync(join(tmpdir(), 'pi-panel-bind-local-'));
+  const repo = join(temp, 'repo');
+  const previous = process.env.PI_COWORK_STATE_DIR;
+  process.env.PI_COWORK_STATE_DIR = join(temp, 'state');
+  let active = 'fresh-session';
+  globalThis.pi = {
+    workspace: { get: async () => ({ path: repo }) },
+    session: { getActive: async () => ({ projectPath: repo, sessionId: active }) },
+  };
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+    execFileSync('git', ['-C', repo, 'config', '--local', 'pi-cowork.enabled', 'true']);
+    // Before binding: snapshot is waiting with canBind=true and zero SQLite files created.
+    const before = await host.onPanelInvoke('cowork.board.snapshot');
+    assert.equal(before.status, 'waiting');
+    assert.equal(before.canBind, true);
+    assert(!existsSync(process.env.PI_COWORK_STATE_DIR!));
+
+    // Explicit bind from board panel registers the current Desktop session.
+    const bound = await host.onPanelInvoke('cowork.board.bind', { name: '执行侧' });
+    assert.equal(bound.ok, true);
+    assert.equal(bound.self.sessionId, 'desktop:fresh-session');
+    assert.equal(bound.self.name, '执行侧');
+
+    // Subsequent snapshot recognizes selfId and enables management; another unbound session still sees canBind=true.
+    const after = await host.onPanelInvoke('cowork.board.snapshot');
+    assert.equal(after.status, 'ready');
+    assert.equal(after.selfId, bound.self.id);
+    assert.equal(after.manageSides, true);
+
+    active = 'other-ordinary';
+    const otherSnap = await host.onPanelInvoke('cowork.board.snapshot');
+    assert.equal(otherSnap.selfId, undefined);
+    assert.equal(otherSnap.canBind, true);
+    assert.equal(otherSnap.sides.length, 1, 'viewing board from ordinary session must not register a second side');
+  } finally {
+    delete globalThis.pi;
+    if (previous === undefined) delete process.env.PI_COWORK_STATE_DIR;
+    else process.env.PI_COWORK_STATE_DIR = previous;
+    rmSync(temp, { recursive: true, force: true });
+  }
+});

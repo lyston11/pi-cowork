@@ -139,6 +139,7 @@ export interface TaskIntegration {
   policyRevision?: string;
   directRelease?: DirectRelease;
   approvedCommits?: string[];
+  extraChecks?: IntegrationCheck[];
   jobId: string;
   state: "queued" | "running" | "blocked" | "pushed";
   commit: string;

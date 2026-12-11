@@ -5,13 +5,24 @@ import { HandoffStore, type HumanTaskSnapshot } from "./store.ts";
 import { actionLines, loadWithStatus, taskLines } from "./ui.ts";
 import { showSides } from "./side-panel.ts";
 import { showBranches } from "./branch-panel.ts";
-import { buildCoworkRuntimeRules, hasInstalledCoworkRules, installCoworkRules } from "./instructions.ts";
+import { buildCoworkRuntimeRules, buildCoworkUnboundNotice, hasInstalledCoworkRules, installCoworkRules } from "./instructions.ts";
 import type { BlockerAction, HandoffTask, Side } from "./types.ts";
-import { resolveChannel } from "./channel.ts";
+import { findExistingChannel, resolveChannel, type ChannelInfo } from "./channel.ts";
 import { WorkspaceLedger } from "./workspaces.ts";
 import { IntegrationWorker, integrationRepository } from "./integration.ts";
 import { EventResume } from "./resume.ts";
-import { COWORK_WARNING as warning, createCoworkTools, isCoworkEnabled, requireActiveSide as assertActiveSide, resolveSideIdentity, runGit, runWorkspaceAudit } from "./tools.ts";
+import {
+  buildSideDraft,
+  COWORK_WARNING as warning,
+  createCoworkTools,
+  findBoundSide,
+  isCoworkEnabled,
+  requireActiveSide as assertActiveSide,
+  resolveSideIdentity,
+  runGit,
+  runWorkspaceAudit,
+  UNBOUND_SIDE_ERROR,
+} from "./tools.ts";
 export { resolveChannel } from "./channel.ts";
 
 export default function piCowork(pi: ExtensionAPI): void {
@@ -19,14 +30,23 @@ export default function piCowork(pi: ExtensionAPI): void {
   // Installation is global; collaboration requires an explicit repository opt-in.
   // Check before resolving a channel, registering tools or starting resources.
   if (!isCoworkEnabled(cwd)) return;
-  const channel = resolveChannel(cwd);
+  let channel: ChannelInfo | undefined;
   let store: HandoffStore | undefined;
   let resume: EventResume | undefined;
   let activeSide: Side | undefined;
   let integrationWorker: IntegrationWorker | undefined;
   let auditRun: Promise<void> | undefined;
   let auditTimer: ReturnType<typeof setInterval> | undefined;
-  const board = () => store ??= new HandoffStore(channel.rootDir);
+  const existingChannel = () => channel ?? (channel = findExistingChannel(cwd));
+  const ensureChannel = () => channel ??= resolveChannel(cwd);
+  const peekBoard = (): HandoffStore | undefined => {
+    if (store) return store;
+    const existing = existingChannel();
+    if (!existing) return undefined;
+    store = new HandoffStore(existing.rootDir);
+    return store;
+  };
+  const board = () => store ??= new HandoffStore(ensureChannel().rootDir);
   const startIntegration = () => {
     if (integrationWorker) return integrationWorker;
     const { repo } = integrationRepository(cwd);
@@ -35,59 +55,138 @@ export default function piCowork(pi: ExtensionAPI): void {
     return integrationWorker;
   };
 
-  const identity = (ctx: ExtensionContext): Side => {
-    const side = resolveSideIdentity({
-      board: board(),
-      cwd,
-      sessionId: ctx.sessionManager.getSessionId(),
-      sessionName: ctx.sessionManager.getSessionName(),
-    });
-    if (!side.removedAt) activeSide = side;
-    return side;
+  const peekIdentity = (ctx: ExtensionContext, options?: { allowReattachReleased?: boolean }): Side | undefined => {
+    const db = peekBoard();
+    if (!db) return undefined;
+    const found = findBoundSide(db, ctx.sessionManager.getSessionId(), options);
+    if (found && !found.removedAt) activeSide = found;
+    return found;
   };
+
+  const draftIdentity = (ctx: ExtensionContext): Side => buildSideDraft({
+    board: peekBoard(),
+    cwd,
+    sessionId: ctx.sessionManager.getSessionId(),
+    sessionName: ctx.sessionManager.getSessionName(),
+  });
 
   const requireActiveSide = (self: Side): Side => assertActiveSide(board(), self);
 
-  const audit = (ctx: ExtensionContext) => {
-    if (auditRun || ctx.mode !== 'tui' && ctx.mode !== 'rpc') return;
+  const audit = (ctx: ExtensionContext, self?: Side) => {
+    if (auditRun || (ctx.mode !== 'tui' && ctx.mode !== 'rpc')) return;
+    let target = self;
+    if (!target) {
+      try { target = peekIdentity(ctx); } catch { return; }
+    }
+    if (!target || target.removedAt) return;
     auditRun = runWorkspaceAudit({
       cwd,
-      self: identity(ctx),
+      self: target,
       board,
       notify: (msg, level) => ctx.ui.notify(msg, level),
     }).finally(() => { auditRun = undefined; });
   };
 
-  const startResume = (ctx: ExtensionContext, self = identity(ctx)) => {
+  const ensureAuditTimer = (ctx: ExtensionContext) => {
+    if (auditTimer || (ctx.mode !== 'tui' && ctx.mode !== 'rpc') || typeof ctx.isIdle !== 'function') return;
+    // Closing a task on another side or releasing a worktree must not require
+    // a new model turn. Reuse the serialized audit; never wake a paused Agent.
+    auditTimer = setInterval(() => {
+      if (ctx.isIdle() && activeSide && !activeSide.removedAt && board().resumeStatus(activeSide.id).enabled) {
+        audit(ctx, activeSide);
+      }
+    }, 60_000);
+    auditTimer.unref();
+  };
+
+  const startResume = (ctx: ExtensionContext, self: Side) => {
     activeSide = self;
     if (self.removedAt) { resume?.stop(); resume = undefined; return; }
     if (resume?.self.id === self.id && resume.self.sessionId === self.sessionId) return;
     resume?.stop();
     resume = undefined;
-    if (ctx.mode === "tui" || ctx.mode === "rpc") {
+    if ((ctx.mode === "tui" || ctx.mode === "rpc") && typeof ctx.sessionManager?.getEntries === "function") {
       resume = new EventResume(pi, board(), self, ctx);
       resume.start();
     }
   };
+
+  const activateBoundSide = (ctx: ExtensionContext, self: Side) => {
+    activeSide = self;
+    if (self.removedAt) return;
+    if (ctx.mode === "tui" || ctx.mode === "rpc") {
+      startResume(ctx, self);
+      try { startIntegration(); } catch { /* No origin: handoffs still work without integration. */ }
+      ensureAuditTimer(ctx);
+    }
+  };
+
+  const bindIdentity = (ctx: ExtensionContext, options?: { name?: string }): Side => {
+    const side = resolveSideIdentity({
+      board: board(),
+      cwd,
+      sessionId: ctx.sessionManager.getSessionId(),
+      sessionName: options?.name ?? ctx.sessionManager.getSessionName(),
+    });
+    if (!side.removedAt) activateBoundSide(ctx, side);
+    else activeSide = side;
+    return side;
+  };
+
+  const identity = (ctx: ExtensionContext): Side => {
+    const found = peekIdentity(ctx);
+    if (!found) throw new Error(UNBOUND_SIDE_ERROR);
+    if (found.removedAt) {
+      activeSide = found;
+      return found;
+    }
+    return bindIdentity(ctx);
+  };
+
   pi.on("session_start", (_event, ctx) => {
     if (ctx.mode !== "tui" && ctx.mode !== "rpc") return;
-    startResume(ctx); try { startIntegration(); } catch { /* No origin: handoffs still work without integration. */ }
-    audit(ctx);
-    if (auditTimer) clearInterval(auditTimer);
-    if (ctx.mode === 'tui' || ctx.mode === 'rpc') {
-      // Closing a task on another side or releasing a worktree must not require
-      // a new model turn. Reuse the serialized audit; never wake a paused Agent.
-      auditTimer = setInterval(() => { if (ctx.isIdle() && activeSide && board().resumeStatus(activeSide.id).enabled) audit(ctx); }, 60_000);
-      auditTimer.unref();
+    // Only re-attach if this exact Pi session was previously bound and not archived.
+    let existing: Side | undefined;
+    try { existing = peekIdentity(ctx, { allowReattachReleased: true }); }
+    catch { existing = undefined; }
+    if (existing && !existing.removedAt) {
+      const bound = bindIdentity(ctx);
+      audit(ctx, bound);
     }
   });
   pi.on("session_shutdown", async () => { if (auditTimer) clearInterval(auditTimer); auditTimer = undefined; const self = activeSide; resume?.stop(); resume = undefined; if (self) store?.release(self); activeSide = undefined; await integrationWorker?.stop(); integrationWorker = undefined; await auditRun; store?.close(); store = undefined; });
   pi.on("agent_start", () => { resume?.runStarted(); });
   pi.on("message_end", (event) => { resume?.observeMessage(event.message); });
-  pi.on("agent_settled", (event, ctx) => { resume?.settled(event.aborted); audit(ctx); });
+  pi.on("agent_settled", (event, ctx) => {
+    resume?.settled(event.aborted);
+    let found: Side | undefined;
+    try { found = peekIdentity(ctx); } catch { found = undefined; }
+    if (found && !found.removedAt) audit(ctx, found);
+  });
   pi.on("ui_prompt_start", () => { resume?.uiWaiting(true); });
   pi.on("ui_prompt_end", () => { resume?.uiWaiting(false); });
-  pi.on("before_agent_start", (event) => {
+  pi.on("before_agent_start", (event, ctx) => {
+    let found: Side | undefined;
+    if (ctx?.sessionManager) {
+      try { found = peekIdentity(ctx); }
+      catch (error) {
+        if (error instanceof Error && error.message.includes("replaced by a CoWork takeover")) {
+          event.systemPromptOptions.sections.pi_cowork = "[Pi CoWork] 当前会话原关联侧已被其他会话接管，本会话不再参与 CoWork。";
+          return;
+        }
+        found = undefined;
+      }
+    } else {
+      found = activeSide;
+    }
+    if (!found) {
+      event.systemPromptOptions.sections.pi_cowork = buildCoworkUnboundNotice("pi");
+      return;
+    }
+    if (found.removedAt) {
+      event.systemPromptOptions.sections.pi_cowork = `[Pi CoWork] 当前会话关联侧 ${found.id} 已归档，仅可查看历史记录。`;
+      return;
+    }
     event.systemPromptOptions.sections.pi_cowork = buildCoworkRuntimeRules("pi", {
       hasAgentsRules: hasInstalledCoworkRules(cwd),
     });
@@ -113,13 +212,17 @@ export default function piCowork(pi: ExtensionAPI): void {
       async execute(_id, input, _signal, _update, ctx) {
         return spec.execute(input, {
           cwd,
-          channel,
+          getChannel: () => existingChannel(),
           board,
+          peekBoard,
           identity: () => identity(ctx),
+          peekIdentity: () => peekIdentity(ctx),
+          bindIdentity: (opts) => bindIdentity(ctx, opts),
+          draftIdentity: () => draftIdentity(ctx),
           mode: ctx.mode,
           sessionId: ctx.sessionManager.getSessionId(),
           notify: (msg, level) => ctx.ui.notify(msg, level),
-          onResumeStart: (self) => startResume(ctx, self),
+          onResumeStart: (self) => activateBoundSide(ctx, self),
           onResumeStop: () => { resume?.stop(); resume = undefined; },
           onIntegrationStart: () => { startIntegration(); },
         });
@@ -129,19 +232,37 @@ export default function piCowork(pi: ExtensionAPI): void {
   }
 
   pi.registerCommand("cowork", {
-    description: "Open the task board; m manages sides, b opens branch cleanup. /cowork branches separates active branches, archives and remotes; c previews cleanup. /cowork [sides|branches|audit|init|status|auto [on|off]|name <name>|read <id>|cancel <id> <reason>|remove [side-id]|takeover <side-id>]",
+    description: "Open the task board; m manages sides, b opens branch cleanup. /cowork [bind [name]|name <name>|sides|branches|audit|init|status|auto [on|off]|read <id>|cancel <id> <reason>|remove [side-id]|takeover <side-id>]",
     handler: async (args, ctx) => {
-      const self = identity(ctx);
       const command = args.trim();
       const manageSides = async (query = '') => {
-        const removed = await showSides(ctx, board(), self, query);
+        const db = peekBoard();
+        if (!db) {
+          ctx.ui.notify('当前项目暂无已登记侧。运行 /cowork bind [名称] 可将当前会话绑定为 CoWork 侧。', 'info');
+          return false;
+        }
+        const currentSelf = peekIdentity(ctx);
+        const removed = await showSides(ctx, db, currentSelf, query);
         if (removed) {
           resume?.stop(); resume = undefined;
           ctx.ui.notify('已归档当前侧。原任务、交付和会话已保留。', 'info');
         }
         return removed;
       };
+      if (command === "bind" || command.startsWith("bind ")) {
+        const name = command.slice(4).trim();
+        if (name && (name.length > 80 || /[\x00-\x1f\x7f]/.test(name))) throw new Error("Invalid side name");
+        const bound = bindIdentity(ctx, name ? { name } : undefined);
+        requireActiveSide(bound);
+        if (name && bound.name !== name) {
+          bound.name = name;
+          board().register(bound);
+        }
+        ctx.ui.notify(`已绑定当前会话为 CoWork 侧：${bound.name} (${bound.id})`, "info");
+        return;
+      }
       if (command === "cancel" || command.startsWith("cancel ")) {
+        const self = identity(ctx);
         const match = /^cancel\s+(\d+)\s+([\s\S]+)$/.exec(command);
         if (!match) throw new Error("Usage: /cowork cancel <id> <reason>");
         const task = board().cancel(Number(match[1]), self.id, match[2]);
@@ -149,6 +270,7 @@ export default function piCowork(pi: ExtensionAPI): void {
         return;
       }
       const manageBranches = async () => {
+        const self = identity(ctx);
         requireActiveSide(self);
         const ledger = new WorkspaceLedger(board());
         try { await showBranches(ctx, ledger, cwd, self.id); } finally { ledger.close(); }
@@ -156,7 +278,12 @@ export default function piCowork(pi: ExtensionAPI): void {
       if (command === 'branches') { await manageBranches(); return; }
       if (command === 'sides' || command.startsWith('sides ')) { await manageSides(command.slice(5).trim()); return; }
       if (command === 'audit') {
-        const ledger = new WorkspaceLedger(board());
+        const db = peekBoard();
+        if (!db) {
+          ctx.ui.notify('当前项目尚未建立 CoWork 频道。运行 /cowork bind [名称] 可绑定当前会话。', 'info');
+          return;
+        }
+        const ledger = new WorkspaceLedger(db);
         let report;
         try { report = await loadWithStatus(ctx, 'CoWork：正在加载对账，核对远端与本地…', () => ledger.reconcile(cwd)); } finally { ledger.close(); }
         const lines = [
@@ -221,9 +348,20 @@ export default function piCowork(pi: ExtensionAPI): void {
         return;
       }
       if (command === "status") {
-        ctx.ui.notify(JSON.stringify({ ...board().status(self.id), self, channel }, null, 2), "info"); return;
+        const self = peekIdentity(ctx);
+        if (!self) {
+          ctx.ui.notify(JSON.stringify({
+            bound: false,
+            self: null,
+            channel: existingChannel() ?? null,
+            hint: "当前会话尚未绑定 CoWork 侧。运行 /cowork bind [名称] 或 /cowork name <名称> 绑定。",
+          }, null, 2), "info");
+          return;
+        }
+        ctx.ui.notify(JSON.stringify({ ...board().status(self.id), bound: !self.removedAt, self, channel: existingChannel() }, null, 2), "info"); return;
       }
       if (command === 'remove' || command.startsWith('remove ')) {
+        const self = identity(ctx);
         const targetId = command.slice(6).trim() || self.id;
         const target = board().sideForHumanUi(targetId).side;
         const removed = board().removeSide(self, target.id, target.sessionId, 'User invoked /cowork remove');
@@ -232,11 +370,12 @@ export default function piCowork(pi: ExtensionAPI): void {
         return;
       }
       if (command === "auto" || command.startsWith("auto ")) {
+        const self = identity(ctx);
         const arg = command.slice(4).trim();
         if (arg && arg !== "on" && arg !== "off") throw new Error("Usage: /cowork auto [on|off]");
         if (arg) {
           board().setResumeEnabled(self.id, arg === "on", arg === "on" ? null : "用户暂停自动续跑", true);
-          if (arg === 'on') startResume(ctx, self);
+          if (arg === 'on') activateBoundSide(ctx, self);
           else { resume?.stop(); resume = undefined; }
         }
         ctx.ui.notify(JSON.stringify(board().resumeStatus(self.id), null, 2), "info");
@@ -244,29 +383,51 @@ export default function piCowork(pi: ExtensionAPI): void {
       }
       if (command.startsWith("takeover ")) {
         const targetId = command.slice(9).trim();
-        const target = board().sides().find((side) => side.id === targetId);
-        if (!target) throw new Error("Target side not found; use an exact id from cowork_sides");
-        const inherited = board().takeover(self, target.id, target.sessionId, "User invoked /cowork takeover");
-        startResume(ctx, inherited);
+        const db = peekBoard();
+        const target = db?.sides().find((side) => side.id === targetId);
+        if (!db || !target) throw new Error("Target side not found; use an exact id from cowork_sides");
+        const existing = peekIdentity(ctx);
+        const actor = existing ?? draftIdentity(ctx);
+        const inherited = db.takeover(actor, target.id, target.sessionId, "User invoked /cowork takeover", {
+          autoRegisterTempActor: !existing,
+        });
+        activateBoundSide(ctx, inherited);
         ctx.ui.notify(`已接管 ${inherited.name} (${inherited.id})。旧任务与历史已保留，旧会话不能再操作该侧。`, "info");
         return;
       }
       if (command.startsWith("name ")) {
         const name = command.slice(5).trim();
         if (!name || name.length > 80 || /[\x00-\x1f\x7f]/.test(name)) throw new Error("Invalid side name");
-        board().register({ ...self, name }); ctx.ui.notify(`CoWork side: ${name}`, "info"); return;
+        const self = bindIdentity(ctx, { name });
+        requireActiveSide(self);
+        if (self.name !== name) {
+          self.name = name;
+          board().register(self);
+        }
+        ctx.ui.notify(`CoWork side: ${name}`, "info"); return;
       }
       if (command.startsWith("read ")) {
+        const self = identity(ctx);
         const task = board().read(Number(command.slice(5)), self.id);
         ctx.ui.notify(JSON.stringify({ warning, task }, null, 2), "info"); return;
       }
-      if (command && command !== "list") throw new Error("Usage: /cowork [sides [query]|branches|audit|init|status|auto [on|off]|name <name>|read <id>|cancel <id> <reason>|remove [side-id]|takeover <side-id>]");
+      if (command && command !== "list") throw new Error("Usage: /cowork [bind [name]|sides [query]|branches|audit|init|status|auto [on|off]|name <name>|read <id>|cancel <id> <reason>|remove [side-id]|takeover <side-id>]");
+      const self = peekIdentity(ctx);
       if (ctx.mode !== "tui") {
+        if (!self) {
+          ctx.ui.notify(JSON.stringify({ bound: false, self: null, hint: UNBOUND_SIDE_ERROR }, null, 2), "info");
+          return;
+        }
         ctx.ui.notify(JSON.stringify({ warning, actions: board().blockerActions(self.id), ...board().list(self.id) }, null, 2), "info"); return;
+      }
+      const db = peekBoard();
+      if (!db) {
+        ctx.ui.notify("当前项目暂无 CoWork 记录，且当前会话未绑定侧。运行 /cowork bind [名称] 可绑定当前会话。", "info");
+        return;
       }
       await ctx.ui.custom<void>((tui, theme, _keys, done) => {
         let tasks: HandoffTask[] = [];
-        let sideCount = board().sidePage({ limit: 1 }).total, managingSides = false;
+        let sideCount = db.sidePage({ limit: 1 }).total, managingSides = false;
         let nextAfter: number | null = null;
         let snapshot: HumanTaskSnapshot | undefined;
         let selected = 0;
@@ -290,17 +451,18 @@ export default function piCowork(pi: ExtensionAPI): void {
         const entryLines = (entry: HandoffTask | BlockerAction, expanded: boolean, width: number) =>
           'taskId' in entry ? actionLines(entry, expanded, theme, width) : taskLines(entry, expanded, theme, width);
         let detailScroll = 0;
-        let projectView = false;
+        let projectView = !self;
         const sorts = ["pending", "reviewed", "id"] as const;
         const sortLabels = ["待处理优先", "已验收优先", "编号升序"];
         let sortIndex = 0;
         let followSelection = true;
         const load = (more = false) => {
-          const page = board().listForHumanUi({ actor: projectView ? undefined : self.id, after: more ? nextAfter ?? undefined : undefined, sort: sorts[sortIndex], snapshot: more ? snapshot : undefined });
+          const effectiveActor = projectView || !self ? undefined : self.id;
+          const page = db.listForHumanUi({ actor: effectiveActor, after: more ? nextAfter ?? undefined : undefined, sort: sorts[sortIndex], snapshot: more ? snapshot : undefined });
           tasks = more ? [...tasks, ...page.tasks] : page.tasks;
           nextAfter = page.nextAfter;
           snapshot = page.snapshot;
-          if (!more) actions = board().blockerActions(projectView ? undefined : self.id);
+          if (!more) actions = db.blockerActions(effectiveActor);
           const firstRegular = tasks.findIndex(task => !task.block?.userRequest || task.block.userRequestNeedsReview);
           const split = firstRegular < 0 ? tasks.length : firstRegular;
           entries = [...tasks.slice(0, split), ...actions, ...tasks.slice(split)];
@@ -367,7 +529,7 @@ export default function piCowork(pi: ExtensionAPI): void {
             const footer = keys.map((keys) => `${position} │ ${keys}`).find((text) => visibleWidth(text) <= innerWidth) ?? (detailTask ? "Esc返回" : "Esc退出");
             const userRequests = snapshot?.userRequestCount ?? 0;
             const title = detailTask ? 'taskId' in detailTask ? `前置动作 · A${detailTask.id} · #${detailTask.taskId}` : `任务详情 · #${detailTask.id} · ${detailTask.subject}`
-              : `交接任务 · ${projectView ? "全项目" : "本侧"} · ${sortLabels[sortIndex]} · ${userRequests ? `需要你配合 ${userRequests} 项 · ` : ""}${actions.length ? `前置 ${actions.length} 项 · ` : ''}${sideCount}侧 · ${self.name}`;
+              : `交接任务 · ${projectView ? "全项目" : "本侧"} · ${sortLabels[sortIndex]} · ${userRequests ? `需要你配合 ${userRequests} 项 · ` : ""}${actions.length ? `前置 ${actions.length} 项 · ` : ''}${sideCount}侧 · ${self ? self.name : "未绑定本侧 (/cowork bind)"}`;
             return [
               rule("╭", "╮"),
               row(theme.fg("accent", title.replace(/[\x00-\x1f\x7f]/g, " "))),
@@ -407,7 +569,10 @@ export default function piCowork(pi: ExtensionAPI): void {
               }).catch(error => ctx.ui.notify(String(error), 'error')).finally(() => { managingSides = false; });
               return;
             }
-            if (matchesKey(data, Key.tab)) { projectView = !projectView; load(); }
+            if (matchesKey(data, Key.tab)) {
+              if (!self) { ctx.ui.notify("当前会话尚未绑定侧，请运行 /cowork bind [名称] 后查看本侧任务。", "info"); return; }
+              projectView = !projectView; load();
+            }
             else if (matchesKey(data, Key.up)) { selected = Math.max(0, selected - 1); followSelection = true; }
             else if (matchesKey(data, Key.down)) {
               if (nextAfter !== null && selected + 1 >= entries.length) load(true);

@@ -1,15 +1,18 @@
+import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { resolveChannel } from "./channel.ts";
 import { HandoffStore } from "./store.ts";
-import { describeSideClient, isCoworkEnabled } from "./tools.ts";
+import { describeSideClient, isCoworkEnabled, resolveSideIdentity } from "./tools.ts";
 import { readBranchBoard } from "./desktop-branch-board.ts";
 import type { Side } from "./types.ts";
 import { boardSideVersion, parseDesktopSideAction, runDesktopSideAction } from "./board-side-actions.ts";
 import { listActiveAgySides, loadAgyConversationMeta } from "./agy/board-state.ts";
 import { parseDesktopBranchAction, runDesktopBranchAction } from "./board-branch-actions.ts";
+import { formatResumeMessage } from "./resume.ts";
 import ssh from "./desktop-ssh-session.cjs";
 export { parseDesktopBranchAction, parseDesktopSideAction };
 
@@ -46,10 +49,11 @@ function projectSide(store: HandoffStore, side: Side, current: boolean, conversa
     alive, current, archived: !!side.removedAt, openTasks, totalTasks, workspaces,
     ...(bound && current && side.sessionId.startsWith("desktop:ssh:") && { sshBinding: ssh.sshBoardBinding(side.sessionId) }),
     version: boardSideVersion(side, autoResume, bound),
-    autoResumeEnabled: clientKind !== "desktop" && current && !!autoResume.enabled,
+    autoResumeEnabled: current && !!autoResume.enabled,
     transientCooldown: Boolean(autoResume.transientCooldown),
     ...(autoResume.retryAfter ? { retryAfter: String(autoResume.retryAfter) } : {}),
     routingPaused: current && !!autoResume.routingPaused, pendingEvents: Number(autoResume.pendingEvents),
+    ...(typeof autoResume.pendingToken === "string" && { pendingToken: autoResume.pendingToken }),
     ...(autoResume.reason && { reason: String(autoResume.reason) }) };
 }
 
@@ -60,8 +64,8 @@ export function readBoard(cwd: string, sessionId: string) {
   const channel = boundChannel(cwd);
   const refs = readBranchBoard(cwd);
   if (!channel) {
-    if (!refs.branches.length) return { status: "waiting" };
-    return { status: "ready", tasks: [], sides: [], historySides: [], ...refs,
+    if (!refs.branches.length) return { status: "waiting", ...(sessionId ? { canBind: true } : {}) };
+    return { status: "ready", ...(sessionId ? { canBind: true } : {}), tasks: [], sides: [], historySides: [], ...refs,
       sideCounts: { currentTotal: 0, historyTotal: 0, historyArchivedCount: 0, historyUnarchivedCount: 0 } };
   }
   const store = new HandoffStore(channel, { readOnly: true });
@@ -70,14 +74,20 @@ export function readBoard(cwd: string, sessionId: string) {
     const directory = store.sidePage({ scope: "current", limit: 100 });
     const history = store.historyPageForHumanUi({ limit: 100 });
     let active: Side | undefined;
+    let replaced = false;
     if (sessionId) {
       // A replaced session can still inspect the project board.
       try { active = store.sessionSide(`desktop:${sessionId}`); }
-      catch (err) { if (!(err instanceof Error) || !err.message.includes("replaced by a CoWork takeover")) throw err; }
+      catch (err) {
+        if (err instanceof Error && err.message.includes("replaced by a CoWork takeover")) replaced = true;
+        else throw err;
+      }
     }
     const conversationMeta = loadAgyConversationMeta();
+    const canBind = Boolean(sessionId && !active && !replaced);
     return {
       status: "ready", selfId: active && !active.removedAt ? active.id : undefined,
+      ...(canBind ? { canBind: true } : {}),
       tasks: page.tasks.map(({ id, subject, body, state, priority, creator, assignee, items, block, kind, commit, artifactRef, integration }) => ({
         id, subject, body, state, priority, kind, items, commit,
         ...(artifactRef ? { artifactRef } : {}),
@@ -93,6 +103,40 @@ export function readBoard(cwd: string, sessionId: string) {
         historyArchivedCount: history.archivedTotal, historyUnarchivedCount: history.unarchivedTotal },
       ...refs, truncated: !!(page.nextAfter || directory.nextAfter || history.hasMore || refs.truncated),
     };
+  } finally { store.close(); }
+}
+
+export function bindLocalSession(cwd: string, sessionId: string, name?: string) {
+  if (!isCoworkEnabled(cwd)) throw new Error("当前项目未启用 CoWork");
+  const trimmedSession = typeof sessionId === "string" ? sessionId.trim() : "";
+  if (!trimmedSession) throw new Error("缺少当前 Desktop 会话 ID");
+  let trimmedName: string | undefined;
+  if (name !== undefined) {
+    trimmedName = String(name).trim();
+    if (!trimmedName || trimmedName.length > 80 || /[\x00-\x1f\x7f]/.test(trimmedName)) {
+      throw new Error("侧名无效（1-80 字符且不含控制字符）");
+    }
+  }
+  const root = resolve(cwd);
+  const channel = resolveChannel(root);
+  const store = new HandoffStore(channel.rootDir);
+  try {
+    const desktopSessionId = `desktop:${trimmedSession}`;
+    const existing = store.sessionSide(desktopSessionId) ?? store.historicalSessionSide(desktopSessionId);
+    if (existing?.removedAt || (existing && store.isSideArchived(existing.id))) {
+      throw new Error("当前会话关联侧已归档，如需恢复请在历史登记中点击「取消归档」");
+    }
+    const side = resolveSideIdentity({
+      board: store,
+      cwd: root,
+      sessionId: desktopSessionId,
+      defaultName: trimmedName || "PI-Desktop",
+    });
+    if (trimmedName && side.name !== trimmedName) {
+      side.name = trimmedName;
+      store.register(side);
+    }
+    return { ok: true as const, self: side };
   } finally { store.close(); }
 }
 
@@ -126,5 +170,65 @@ export async function manageBranch(cwd: string, sessionId: string, input: unknow
     const actor = store.sessionSide(`desktop:${sessionId}`);
     if (!actor || actor.removedAt || realpathSync(actor.worktree) !== root) throw new Error("请先绑定当前 Desktop 会话");
     return await runDesktopBranchAction(store, root, actor, operation, validate, stillSelected);
+  } finally { store.close(); }
+}
+
+export function claimLocalResume(cwd: string, sessionId: string): { sideId: string; consumer: string; throughSeq: number; prompt: string; eventCount: number } | null {
+  if (!cwd || !sessionId || !existsSync(cwd) || !isCoworkEnabled(cwd)) return null;
+  const channel = boundChannel(cwd);
+  if (!channel) return null;
+  const store = new HandoffStore(channel);
+  try {
+    let actor: Side | undefined;
+    try { actor = store.sessionSide(`desktop:${sessionId}`); }
+    catch { return null; }
+    if (!actor || actor.removedAt) return null;
+    const consumer = randomUUID();
+    if (!store.acquireResume(actor.id, actor.sessionId, consumer)) return null;
+    try {
+      store.discoverBackgroundResults(actor.id, consumer);
+      let batch = store.pendingResume(actor.id, consumer);
+      while (batch && batch.events.length === 0) {
+        store.acknowledgeResume(actor.id, consumer, batch.throughSeq);
+        batch = store.pendingResume(actor.id, consumer);
+      }
+      if (!batch) {
+        store.releaseResume(actor.id, consumer);
+        return null;
+      }
+      return {
+        sideId: actor.id,
+        consumer,
+        throughSeq: batch.throughSeq,
+        prompt: formatResumeMessage(batch.events, store, actor.id),
+        eventCount: batch.events.length,
+      };
+    } catch (error) {
+      store.releaseResume(actor.id, consumer);
+      throw error;
+    }
+  } finally { store.close(); }
+}
+
+export function ackLocalResume(cwd: string, sessionId: string, consumer: string, throughSeq: number): void {
+  const channel = boundChannel(cwd);
+  if (!channel) return;
+  const store = new HandoffStore(channel);
+  try {
+    const actor = store.sessionSide(`desktop:${sessionId}`);
+    if (!actor) return;
+    try { store.acknowledgeResume(actor.id, consumer, throughSeq); }
+    finally { store.releaseResume(actor.id, consumer); }
+  } finally { store.close(); }
+}
+
+export function releaseLocalResume(cwd: string, sessionId: string, consumer: string): void {
+  const channel = boundChannel(cwd);
+  if (!channel) return;
+  const store = new HandoffStore(channel);
+  try {
+    const actor = store.sessionSide(`desktop:${sessionId}`);
+    if (!actor) return;
+    store.releaseResume(actor.id, consumer);
   } finally { store.close(); }
 }

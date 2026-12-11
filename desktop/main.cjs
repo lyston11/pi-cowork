@@ -4,7 +4,30 @@ const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { readRemoteBoard } = require("./remote-board.cjs");
-const { sessionKey, requestTicket, remoteCommand } = require("./runtime/desktop-ssh-session.cjs");
+const { createAutoResumeService } = require("./auto-resume.cjs");
+const {
+  sessionKey,
+  requestTicket,
+  remoteCommand,
+  setSshSessionBound,
+  syncSshBoardBindings,
+  pingRemoteRpc,
+  callRemoteRpc,
+} = require("./runtime/desktop-ssh-session.cjs");
+
+const rpcProbeCache = new Map(); // rpc.id -> { reachable: boolean, checkedAt: number }
+const RPC_PROBE_TTL_MS = 30_000;
+
+async function isRpcReachable(rpc) {
+  if (!rpc || !Number.isSafeInteger(rpc.port) || typeof rpc.id !== "string") return false;
+  const now = Date.now();
+  const cached = rpcProbeCache.get(rpc.id);
+  if (cached && now - cached.checkedAt < RPC_PROBE_TTL_MS) return cached.reachable;
+  const reachable = await pingRemoteRpc(rpc);
+  rpcProbeCache.set(rpc.id, { reachable, checkedAt: now });
+  if (rpcProbeCache.size > 32) rpcProbeCache.delete(rpcProbeCache.keys().next().value);
+  return reachable;
+}
 
 function currentUiVersion() {
   try {
@@ -30,10 +53,14 @@ async function onPanelInvoke(channel, payload) {
   const branch = channel === "cowork.board.branchAction";
   const manage = branch || channel === "cowork.board.sideAction";
   const deadline = Date.now() + 28_000; // The Desktop panel bridge times out at 30 seconds.
+  const bindPayloadValid = bind && (payload == null || (typeof payload === "object" && !Array.isArray(payload) &&
+    Object.keys(payload).every(k => k === "name") && (payload.name === undefined || typeof payload.name === "string")));
   if (manage ? (!payload || Object.keys(payload).length !== 2 || typeof payload.context !== "string" || !Object.hasOwn(payload, "operation")) :
-    ((!bind && channel !== "cowork.board.snapshot") || (payload != null && Object.keys(payload).length))) {
+    bind ? !bindPayloadValid :
+    (channel !== "cowork.board.snapshot" || (payload != null && Object.keys(payload).length))) {
     throw new Error("Unsupported CoWork board request");
   }
+  const bindName = bind && typeof payload?.name === "string" && payload.name.trim() ? payload.name.trim() : undefined;
   const selection = () => Promise.all([pi.workspace.get(), pi.session.getActive()]);
   const [workspace, session] = await selection();
   const context = boardContext(workspace, session);
@@ -44,10 +71,31 @@ async function onPanelInvoke(channel, payload) {
   if (remote) {
     if (!workspace.path.startsWith("remote-project:") || session.projectPath !== workspace.path) return { status: "no-workspace" };
     snapshot = await readRemoteBoard(pi, workspace);
+    // A missing publisher must not prevent the explicit action that starts it.
+    // The host exposes remote reads, not arbitrary SSH exec: use the selected
+    // chat's native Bash through an explicit user-initiated bind request.
+    const needsConnection = ["remote-missing", "remote-stale", "disabled", "waiting"].includes(snapshot.status);
+    if (needsConnection && typeof pi.desktop?.invoke === "function") {
+      snapshot.canBind = true;
+      if (bind) {
+        if (!(await stillSelected())) return { status: "no-workspace" };
+        const input = { bind: true, ...(bindName ? { name: bindName } : {}) };
+        await pi.desktop.invoke({ operation: "agent/prompt", args: [{ sessionId: session.sessionId,
+          content: `请调用 cowork_identity，参数 ${JSON.stringify(input)}，并用本会话内置 Bash 原样执行返回的签名命令。SSH 客户端会按需启动 CoWork 服务，无需远程打开或激活。若当前目录不是 Git 仓库根目录，报告具体目录并停止，不要 git init 或猜测其他项目。执行后显示真实结果。` }] });
+        return { ok: true, queued: true };
+      }
+    }
     if ((bind || manage) && snapshot.remoteMode === "legacy") throw new Error("请更新并重启 SSH 项目的 CoWork 看板发布器，再刷新看板");
-    if (bind || manage || (snapshot.interactive && snapshot.sides.some(side => side.clientKind === "desktop"))) {
+    if (bind || manage || (snapshot.interactive && snapshot.status === "ready")) {
       if ((bind || manage) && (!snapshot.interactive || snapshot.status !== "ready")) throw new Error("SSH 项目尚未启用双向交接");
-      const key = sessionKey(await pi.plugin.getDataPath(), workspace.remote?.path, session.sessionId, bind);
+      const dataDir = await pi.plugin.getDataPath();
+      const rpc = snapshot.rpc;
+      delete snapshot.rpc;
+      if (!bind && !manage && snapshot.interactive && snapshot.status === "ready" && workspace.remote?.path) {
+        syncSshBoardBindings(dataDir, workspace.remote.path, [session.sessionId], snapshot);
+        if (rpc) snapshot.directSsh = await isRpcReachable(rpc);
+      }
+      const key = sessionKey(dataDir, workspace.remote?.path, session.sessionId, bind);
       const self = key && snapshot.sides.find(side => side.clientKind === "desktop" && !side.archived && side.sshBinding === key.id);
       if (self) snapshot.selfId = self.id;
       const preview = self && snapshot.branchPreviews?.find(entry => entry.binding === key.id && entry.sideId === self.id);
@@ -56,20 +104,46 @@ async function onPanelInvoke(channel, payload) {
       if (bind || manage) {
         if (!(await stillSelected())) return { status: "no-workspace" };
         if (!key || (manage && !snapshot.selfId)) throw new Error("请先绑定当前 Desktop SSH 会话");
-        if (bind) return { command: remoteCommand(requestTicket(key, workspace.remote.path, "cowork_identity", {})) };
-        if (branch && !snapshot.manageBranches) throw new Error("请升级并重启远端 CoWork 看板发布器");
-        const board = require("./runtime/board.cjs");
-        const operation = branch ? board.parseDesktopBranchAction(payload.operation) : board.parseDesktopSideAction(payload.operation);
-        return { command: remoteCommand(requestTicket(key, workspace.remote.path,
-          branch ? "cowork_desktop_branch_action" : "cowork_desktop_board_action", operation)) };
+        let tool, toolInput;
+        if (bind) {
+          tool = "cowork_identity";
+          toolInput = { bind: true, ...(bindName ? { name: bindName } : {}) };
+        } else {
+          if (branch && !snapshot.manageBranches) throw new Error("请升级并重启远端 CoWork 看板发布器");
+          const board = require("./runtime/board.cjs");
+          tool = branch ? "cowork_desktop_branch_action" : "cowork_desktop_board_action";
+          toolInput = branch ? board.parseDesktopBranchAction(payload.operation) : board.parseDesktopSideAction(payload.operation);
+        }
+        if (rpc && await isRpcReachable(rpc)) {
+          const directTicket = requestTicket(key, workspace.remote.path, tool, toolInput, { serviceId: rpc.id });
+          const reply = await callRemoteRpc(rpc, directTicket, Math.max(5_000, deadline - Date.now()));
+          if (reply.ok) {
+            if (bind) {
+              setSshSessionBound(dataDir, key.id, true);
+              return { ok: true, self: reply.result?.self };
+            }
+            if (!branch && toolInput.action === "archive_side" && toolInput.target?.id === snapshot.selfId) {
+              setSshSessionBound(dataDir, key.id, false);
+            }
+            return reply.result;
+          }
+          if (!reply.transportError) {
+            throw new Error(reply.error);
+          }
+          rpcProbeCache.delete(rpc.id);
+        }
+        return { command: remoteCommand(requestTicket(key, workspace.remote.path, tool, toolInput)) };
       }
     }
   } else {
-    if (bind) throw new Error("此操作仅适用于 SSH 项目");
     if (!path.isAbsolute(workspace.path) || !path.isAbsolute(session.projectPath) || path.relative(workspace.path, session.projectPath) !== "") {
       return { status: "no-workspace" };
     }
     const board = require("./runtime/board.cjs");
+    if (bind) {
+      if (!(await stillSelected())) return { status: "no-workspace" };
+      return board.bindLocalSession(session.projectPath, session.sessionId, bindName);
+    }
     if (branch) {
       if (!(await stillSelected())) return { status: "no-workspace" };
       const result = await board.manageBranch(session.projectPath, session.sessionId, payload.operation, async () => {
@@ -91,6 +165,7 @@ async function onPanelInvoke(channel, payload) {
     }
   }
   delete snapshot.branchPreviews;
+  delete snapshot.rpc;
   if (!(await stillSelected())) return { status: "no-workspace" };
   const uiVersion = currentUiVersion();
   return { ...snapshot, context, project: workspace.name || path.basename(workspace.path), ...(uiVersion && { uiVersion }) };
@@ -101,5 +176,19 @@ module.exports = {
   async onLoad() {
     await pi.commands.register({ id: "pi.cowork.openBoard", title: "打开 CoWork 看板", keywords: ["cowork", "board", "看板"],
       run: () => pi.ui.revealView({ viewId: "board" }) });
+    if (typeof pi.services?.register === "function") {
+      const autoResume = createAutoResumeService({
+        pi,
+        boardLoader: () => require("./runtime/board.cjs"),
+        readRemoteBoard,
+        sessionKey,
+        syncSshBoardBindings,
+      });
+      pi.services.register({
+        id: "cowork-resume",
+        start: ctx => autoResume.start(ctx),
+        stop: () => autoResume.stop(),
+      });
+    }
   },
 };

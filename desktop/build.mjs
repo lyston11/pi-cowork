@@ -35,12 +35,13 @@ function syncInstalledSshCli(source) {
   const src = join(source, "desktop-ssh-call.cjs");
   if (!existsSync(installed) || !existsSync(src)) return false;
   const next = readFileSync(src);
-  try {
-    if (readFileSync(installed).equals(next)) return false;
-  } catch {}
-  cpSync(src, installed);
-  chmodSync(installed, 0o755);
-  return true;
+  const config = `${installed}.runtime.json`;
+  const metadata = JSON.stringify({ source }, null, 2) + "\n";
+  const cliChanged = !readFileSync(installed).equals(next);
+  const configChanged = !existsSync(config) || readFileSync(config, "utf8") !== metadata;
+  if (cliChanged) { cpSync(src, installed); chmodSync(installed, 0o755); }
+  if (configChanged) writeFileSync(config, metadata, { mode: 0o600 });
+  return cliChanged || configChanged;
 }
 
 function isPidAlive(pid) {
@@ -53,14 +54,14 @@ async function reloadSystemdPublishers() {
   if (process.platform !== "linux") return [];
   const listed = spawnSync(
     "systemctl",
-    ["--user", "list-units", "--type=service", "--state=active", "--plain", "--no-legend", "pi-cowork-board-*.service"],
+    ["--user", "list-units", "--type=service", "--state=active", "--plain", "--no-legend", "pi-cowork-board*.service"],
     { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
   );
   if (listed.status !== 0) return [];
   const units = listed.stdout
     .split(/\r?\n/)
     .map((line) => line.trim().split(/\s+/)[0])
-    .filter((name) => name && /^pi-cowork-board-.+\.service$/.test(name));
+    .filter((name) => name && /^pi-cowork-board(?:-[^.]+)?\.service$/.test(name));
   const reloaded = [];
   for (const unit of units) {
     const pidOut = spawnSync("systemctl", ["--user", "show", "-p", "MainPID", "--value", unit], {

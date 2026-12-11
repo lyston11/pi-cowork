@@ -329,3 +329,75 @@ test('receipt reuse refuses unrelated, pending or withdrawn pushes and never fak
     assert.equal(f.queue.read(job.jobId).state, 'pushed', 'preserve historical receipt, but do not accept it against changed remote');
   } finally { f.cleanup(); }
 });
+
+test('extraChecks runs task-specific post-merge checks after policy checks, blocks failures, survives directRelease, and reports executed commands', async () => {
+  const f = fixture(), ledger = new WorkspaceLedger(f.store);
+  try {
+    const policyChecks = [
+      { command: process.execPath, args: ['-e', 'process.exit(0)'], testOnly: true },
+      { command: 'git', args: ['diff', '--check'] },
+    ];
+    await ledger.configure(f.repo, 'a', f.base, policyChecks, 'Configure baseline policy');
+    const tools = new Map(createCoworkTools().map(t => [t.name, t]));
+    const rtA = { cwd: f.repo, board: () => f.store, identity: () => f.store.sideById('a')!, channel: {} as any };
+
+    // Create a frozen delivery for a backend-like file.
+    const commit = f.code('extra-checks', 'backend.py', 'VALUE = 42\n');
+    const wt = join(f.root, 'extra-checks');
+    const task = f.store.create({ to: 'b', subject: 'Backend fix', body: 'Add backend.py', items: ['done'], requiresIntegration: true }, 'a');
+    f.store.check(task.id, 'b', 1, true);
+    const snapshot = await ledger.snapshot(wt, 'b', task.id, commit);
+    f.store.complete(task.id, 'b', commit, 'Backend tests passed locally', snapshot.id);
+
+    // 1. extraChecks cannot weaken policy checks, and rejects invalid/oversized lists.
+    await assert.rejects(
+      tools.get('cowork_integrate')!.execute({
+        id: task.id, commit, reviewedBase: f.base,
+        checks: [policyChecks[1]],
+        extraChecks: [{ command: process.execPath, args: ['-e', 'process.exit(0)'] }],
+        note: 'Attempt to weaken policy',
+      }, rtA),
+      /without weakening/,
+    );
+    assert.throws(() => f.queue.enqueue({
+      taskId: task.id, actor: 'a', commit, repo: f.target.repo, remoteFingerprint: f.target.fingerprint,
+      reviewedBase: f.base, targetKey: f.target.targetKey, deliveryId: snapshot.id,
+      policyRevision: ledger.policy(f.target.targetKey)!.revision, approvedCommits: snapshot.commits,
+      checks: policyChecks,
+      extraChecks: Array.from({ length: 6 }, () => ({ command: process.execPath, args: ['-e', 'process.exit(0)'] })),
+      note: 'Too many extra checks',
+    }), /1-5 extra integration check/);
+
+    // 2. Failing extraCheck blocks push even when all policy checks pass.
+    const queuedFail = await tools.get('cowork_integrate')!.execute({
+      id: task.id, commit, reviewedBase: f.base,
+      checks: policyChecks,
+      extraChecks: [{ command: process.execPath, args: ['-e', 'if (!require("node:fs").readFileSync("backend.py","utf8").includes("999")) process.exit(3)'] }],
+      note: 'Run targeted backend post-merge check',
+    }, rtA);
+    assert.deepEqual(queuedFail.details.deliveryFiles, ['backend.py']);
+    assert.equal(queuedFail.details.deliveryFileCount, 1);
+    await consume(f);
+    const blocked = f.queue.read((queuedFail.details.job as any).jobId);
+    assert.equal(blocked.state, 'blocked');
+    assert.equal(f.git(f.repo, 'ls-remote', 'origin', 'refs/heads/main').split(/\s/)[0], f.base);
+
+    // 3. Explicit retry with passing extraCheck + directRelease: skips only testOnly policy check, STILL executes extraCheck, and lists commands in receipt!
+    const passingExtra = [{ command: process.execPath, args: ['-e', 'const fs=require("node:fs"); if(!fs.readFileSync("backend.py","utf8").includes("42")) process.exit(4);'] }];
+    const queuedOk = await tools.get('cowork_integrate')!.execute({
+      id: task.id, commit, reviewedBase: f.base,
+      checks: policyChecks,
+      extraChecks: passingExtra,
+      directRelease: { userRequest: '直接上线跳过基础单测但保留定向核验', skipTests: [1] },
+      note: 'Retry with corrected targeted backend assertion',
+      retry: true,
+    }, rtA);
+    await consume(f);
+    const pushed = f.queue.read((queuedOk.details.job as any).jobId);
+    assert.equal(pushed.state, 'pushed', pushed.note);
+    assert.deepEqual(pushed.extraChecks, passingExtra);
+    assert.match(pushed.note, /git diff --check/);
+    assert.match(pushed.note, /另通过 1 项任务定向检查/);
+    assert.equal(f.store.read(task.id, 'a').integration?.extraChecks?.length, 1);
+  } finally { ledger.close(); f.cleanup(); }
+});

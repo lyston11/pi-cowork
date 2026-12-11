@@ -122,6 +122,8 @@ Connects this Antigravity conversation as a first-class **Side** sharing the rep
 
 ## Opt-In & Identity
 - Only active in repos with \`git config --local pi-cowork.enabled true\`.
+- New conversations start as ordinary unbound sessions and do **not** auto-register as a CoWork side. Do not call \`cowork_list\` or other \`cowork_*\` workflow tools unless the session is already bound or the user explicitly asks to bind/register it.
+- When the user explicitly asks to bind/register this conversation as a side, call \`cowork_identity({ bind: true, name })\` (or check \`cowork_sides\` and call \`cowork_takeover\` to inherit a stopped side).
 - \`PreToolUse\` hook auto-injects \`__agySession\`; omit it on all \`cowork_*\` calls.
 - Name this side with \`cowork_identity({ name })\`. Check peers and \`supportsAutoResume\` via \`cowork_sides\`.
 

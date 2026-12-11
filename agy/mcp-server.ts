@@ -1,8 +1,8 @@
 import { Type } from "typebox";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { resolveChannel, type ChannelInfo } from "../channel.ts";
+import { basename, join, resolve } from "node:path";
+import { findExistingChannel, resolveChannel, type ChannelInfo } from "../channel.ts";
 import { HandoffStore } from "../store.ts";
 import { runBoardSideAction } from "../board-side-actions.ts";
 import { readBoardBranchPlan } from "../board-branch-actions.ts";
@@ -12,6 +12,7 @@ import { installCoworkRules } from "../instructions.ts";
 import { formatResumeMessage } from "../resume.ts";
 import { HANDOFF_EXTENSION_VERSION, type Side } from "../types.ts";
 import {
+  buildSideDraft,
   createCoworkTools,
   describeSideClient,
   inferSideClientKind,
@@ -20,6 +21,7 @@ import {
   runGit,
   runWorkspaceAudit,
   toolResult,
+  UNBOUND_SIDE_ERROR,
   type CoworkToolSpec,
 } from "../tools.ts";
 import { toWslPath } from "./paths.ts";
@@ -27,7 +29,9 @@ import {
   listActiveAgySides,
   listKnownChannels,
   loadAgyConversationMeta,
+  loadAgyConversationWorkspace,
   loadAgyLastContext,
+  saveAgyConversationWorkspace,
   saveAgyLastContext,
   type AgyLastContext,
 } from "./board-state.ts";
@@ -139,7 +143,8 @@ export class CoworkMcpServer {
         let root = rt.cwd;
         try { root = runGit(rt.cwd, ["rev-parse", "--show-toplevel"]); } catch {}
         const result = installCoworkRules(root);
-        return toolResult({ ...result, self: rt.identity(), channel: rt.channel });
+        const self = rt.peekIdentity ? rt.peekIdentity() : rt.identity();
+        return toolResult({ ...result, bound: Boolean(self && !self.removedAt), self: self ?? null, channel: rt.getChannel?.() ?? rt.channel ?? null });
       },
     });
   }
@@ -230,6 +235,7 @@ export class CoworkMcpServer {
             sideId: Type.Optional(Type.String()),
             conversationId: Type.Optional(Type.String()),
             action: Type.Union([
+              Type.Literal("bind_self"),
               Type.Literal("toggle_auto"),
               Type.Literal("rename_side"),
               Type.Literal("archive_side"),
@@ -418,6 +424,14 @@ export class CoworkMcpServer {
           channels,
         };
       }
+      // Unbound conversation: resolve its workspace without creating a channel DB or side.
+      const wsHint = explicitCwd ? { cwd: explicitCwd } : loadAgyConversationWorkspace(explicitConvId);
+      if (wsHint?.cwd && isCoworkEnabled(wsHint.cwd)) {
+        const existingCh = findExistingChannel(wsHint.cwd);
+        const managed = existingCh ? this.ensureManagedChannel(existingCh, wsHint.cwd) : null;
+        const self = managed ? lookupSide(managed, explicitConvId) : null;
+        return { managed, cwd: wsHint.cwd, conversationId: explicitConvId, self, channels };
+      }
     }
 
     if (input.channelId && !explicitCwd) {
@@ -443,7 +457,11 @@ export class CoworkMcpServer {
 
     const candidateCwd = explicitCwd || persisted?.cwd || "";
     if (candidateCwd && isCoworkEnabled(candidateCwd)) {
-      const managed = this.ensureChannel(candidateCwd);
+      const existingCh = findExistingChannel(candidateCwd);
+      if (!existingCh) {
+        return { managed: null, cwd: candidateCwd, conversationId: explicitConvId, self: null, channels };
+      }
+      const managed = this.ensureManagedChannel(existingCh, candidateCwd);
       const conversationId = explicitConvId || (persisted?.channelId === managed.channel.id || !persisted?.channelId ? (persisted?.conversationId ?? "") : "");
       const self = lookupSide(managed, conversationId);
       const resolvedConvId = explicitConvId || self?.sessionId || conversationId;
@@ -481,16 +499,41 @@ export class CoworkMcpServer {
           structuredContent: structured,
         };
       }
-      const managed = this.ensureChannel(session.cwd);
-      const self = resolveSideIdentity({
-        board: managed.store,
-        cwd: session.cwd,
-        sessionId: session.conversationId,
-        sessionName: session.sessionName,
-        defaultName: this.defaultSideName,
-        seedPrefix: "agy:",
-      });
-      if (!self.removedAt) managed.sides.set(self.id, { side: self, cwd: session.cwd });
+      const existingCh = findExistingChannel(session.cwd);
+      const managed = existingCh ? this.ensureManagedChannel(existingCh, session.cwd) : null;
+      let self: Side | null = null;
+      if (managed) {
+        try { self = managed.store.sessionSide(session.conversationId) ?? null; }
+        catch (err) { if (!(err instanceof Error) || !err.message.includes("replaced by a CoWork takeover")) throw err; }
+      }
+      saveAgyConversationWorkspace(session.conversationId, session.cwd, managed?.channel.id);
+
+      if (!managed || !self || self.removedAt) {
+        const structured = {
+          opened: true,
+          view,
+          bound: false,
+          cwd: session.cwd,
+          channelId: managed?.channel.id ?? "",
+          sideId: "",
+          enabled: true,
+        };
+        return {
+          content: [{
+            type: "text" as const,
+            text: JSON.stringify({
+              opened: true,
+              view,
+              bound: false,
+              self: null,
+              channel: managed ? { id: managed.channel.id, name: managed.channel.name } : null,
+            }),
+          }],
+          structuredContent: structured,
+        };
+      }
+
+      managed.sides.set(self.id, { side: self, cwd: session.cwd });
       this.recordContext({
         conversationId: session.conversationId,
         sideId: self.id,
@@ -506,6 +549,7 @@ export class CoworkMcpServer {
       const structured = {
         opened: true,
         view,
+        bound: true,
         cwd: session.cwd,
         channelId: managed.channel.id,
         sideId: self.id,
@@ -517,6 +561,7 @@ export class CoworkMcpServer {
           text: JSON.stringify({
             opened: true,
             view,
+            bound: true,
             self: { id: self.id, name: self.name },
             channel: { id: managed.channel.id, name: managed.channel.name },
             ownActiveTasks,
@@ -546,15 +591,92 @@ export class CoworkMcpServer {
 
   private async handleAppOnlyTool(name: string, rawArgs: Record<string, unknown> | undefined) {
     const input = rawArgs ?? {};
+    const explicitConvId = typeof input.conversationId === "string" ? input.conversationId.trim() : "";
     const uiCtx = this.resolveUiContext({
       cwd: typeof input.cwd === "string" ? input.cwd : undefined,
       channelId: typeof input.channelId === "string" ? input.channelId : undefined,
       sideId: typeof input.sideId === "string" ? input.sideId : undefined,
-      conversationId: typeof input.conversationId === "string" ? input.conversationId : undefined,
+      conversationId: explicitConvId || undefined,
       rememberChannel: input.rememberChannel === true,
     });
 
+    if (name === "cowork_app_action" && String(input.action ?? "") === "bind_self") {
+      const convId = explicitConvId || uiCtx.conversationId;
+      if (!convId) throw new Error("缺少当前会话 ID，请在目标 Antigravity 对话中执行绑定。");
+      const targetCwd = uiCtx.cwd || loadAgyConversationWorkspace(convId)?.cwd || "";
+      if (!targetCwd || !isCoworkEnabled(targetCwd)) {
+        throw new Error("当前项目未启用 pi-cowork，无法绑定会话。");
+      }
+      const requestedName = typeof input.name === "string" ? input.name.trim() : "";
+      if (requestedName && (requestedName.length > 80 || /[\x00-\x1f\x7f]/.test(requestedName))) {
+        throw new Error("侧名无效（1-80 字符且不含控制字符）");
+      }
+      const managed = this.ensureChannel(targetCwd);
+      const existing = managed.store.sessionSide(convId);
+      if (existing?.removedAt || (existing && managed.store.isSideArchived(existing.id))) {
+        throw new Error("当前会话关联侧已归档，如需恢复请在历史登记中点击「取消归档」。");
+      }
+      const bound = resolveSideIdentity({
+        board: managed.store,
+        cwd: targetCwd,
+        sessionId: convId,
+        defaultName: requestedName || this.defaultSideName,
+        seedPrefix: "agy:",
+      });
+      if (requestedName && bound.name !== requestedName) {
+        bound.name = requestedName;
+        managed.store.register(bound);
+      }
+      managed.sides.set(bound.id, { side: bound, cwd: targetCwd });
+      saveAgyConversationWorkspace(convId, targetCwd, managed.channel.id);
+      this.recordContext({
+        conversationId: convId,
+        sideId: bound.id,
+        cwd: targetCwd,
+        channelId: managed.channel.id,
+        channelRootDir: managed.channel.rootDir,
+      });
+      const payload = { ok: true, self: bound, channel: managed.channel };
+      return { content: [{ type: "text" as const, text: JSON.stringify(payload) }], structuredContent: payload };
+    }
+
     if (!uiCtx.managed) {
+      if (name === "cowork_app_snapshot" && uiCtx.cwd && isCoworkEnabled(uiCtx.cwd)) {
+        const requestedScope = input.scope === "own" ? "own" : "project";
+        const sort = input.sort === "reviewed" || input.sort === "id" ? input.sort : "pending";
+        const sideScope = input.sideScope === "history" ? "history" : "current";
+        const historyFilter = input.historyFilter === "unarchived" || input.historyFilter === "archived" ? input.historyFilter : "all";
+        const sideQuery = typeof input.sideQuery === "string" ? input.sideQuery.trim() : "";
+        const payload = {
+          cwd: uiCtx.cwd,
+          channel: { id: "", name: basename(uiCtx.cwd), rootDir: "", source: "git" as const },
+          channels: uiCtx.channels,
+          self: null,
+          canBindSelf: Boolean(explicitConvId),
+          scope: requestedScope,
+          sort,
+          sideScope,
+          historyFilter,
+          sideQuery,
+          sideCounts: {
+            currentTotal: 0, liveCount: 0, availableCount: 0, autoPausedCount: 0,
+            routingPausedCount: 0, pausedCount: 0, offlineCount: 0,
+            historyTotal: 0, historyUnarchivedCount: 0, historyArchivedCount: 0,
+          },
+          boundSides: [],
+          historyMatched: 0,
+          historyHasMore: false,
+          tasks: [],
+          userRequestCount: 0,
+          actions: [],
+          sides: [],
+          autoResume: null,
+        };
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify({ tasks: 0, currentSides: 0, sides: 0 }) }],
+          structuredContent: payload,
+        };
+      }
       throw new Error("当前没有检测到已启用 pi-cowork 的项目频道。请先在目标仓库开启 pi-cowork.enabled=true 后刷新。");
     }
 
@@ -604,7 +726,7 @@ export class CoworkMcpServer {
         const alive = isCurrent && !info.side.removedAt && isPidAlive(info.side.pid);
         const routingPaused = isCurrent && !info.side.removedAt && Boolean(info.autoResume?.routingPaused);
         const client = describeSideClient(info.side);
-        const supportsAutoResume = client.clientKind !== "desktop";
+        const supportsAutoResume = client.supportsAutoResume;
         const conversationTitle = client.clientKind === "antigravity" ? resolveConversationTitle(info.side.sessionId) : undefined;
         const conversationRunState = client.clientKind === "antigravity" ? convMeta[info.side.sessionId]?.runState : undefined;
         return {
@@ -711,6 +833,7 @@ export class CoworkMcpServer {
         channel: managed.channel,
         channels,
         self,
+        canBindSelf: Boolean(explicitConvId && (!self || self.removedAt) && cwd && isCoworkEnabled(cwd) && !(self && self.removedAt)),
         ...(selfConversationTitle ? { selfConversationTitle } : {}),
         scope: requestedScope,
         sort,
@@ -848,43 +971,94 @@ export class CoworkMcpServer {
         );
       }
 
-      const managed = this.ensureChannel(session.cwd);
+      let managedCache: ManagedChannel | undefined;
+      const peekManaged = (): ManagedChannel | undefined => {
+        if (managedCache) return managedCache;
+        const existing = findExistingChannel(session.cwd);
+        if (!existing) return undefined;
+        managedCache = this.ensureManagedChannel(existing, session.cwd);
+        return managedCache;
+      };
+      const ensureManaged = (): ManagedChannel => {
+        if (managedCache) return managedCache;
+        managedCache = this.ensureChannel(session.cwd);
+        return managedCache;
+      };
       const notices: string[] = [];
-      const getIdentity = (): Side => {
+      const peekIdentity = (): Side | undefined => {
+        const m = peekManaged();
+        if (!m) return undefined;
+        return m.store.sessionSide(session.conversationId);
+      };
+      const bindIdentity = (options?: { name?: string }): Side => {
+        const m = ensureManaged();
         const side = resolveSideIdentity({
-          board: managed.store,
+          board: m.store,
           cwd: session.cwd,
           sessionId: session.conversationId,
-          sessionName: session.sessionName,
+          sessionName: options?.name ?? session.sessionName,
           defaultName: this.defaultSideName,
           seedPrefix: "agy:",
         });
+        saveAgyConversationWorkspace(session.conversationId, session.cwd, m.channel.id);
         if (!side.removedAt) {
-          managed.sides.set(side.id, { side, cwd: session.cwd });
+          m.sides.set(side.id, { side, cwd: session.cwd });
           this.recordContext({
             conversationId: session.conversationId,
             sideId: side.id,
             cwd: session.cwd,
-            channelId: managed.channel.id,
-            channelRootDir: managed.channel.rootDir,
+            channelId: m.channel.id,
+            channelRootDir: m.channel.rootDir,
           });
         } else {
-          managed.sides.delete(side.id);
+          m.sides.delete(side.id);
         }
         return side;
+      };
+      const draftIdentity = (): Side => buildSideDraft({
+        board: peekManaged()?.store,
+        cwd: session.cwd,
+        sessionId: session.conversationId,
+        sessionName: session.sessionName,
+        defaultName: this.defaultSideName,
+        seedPrefix: "agy:",
+      });
+      const getIdentity = (): Side => {
+        const existing = peekIdentity();
+        if (!existing) throw new Error(UNBOUND_SIDE_ERROR);
+        if (existing.removedAt) return existing;
+        return bindIdentity();
       };
 
       const result = await spec.execute(cleanArgs, {
         cwd: session.cwd,
-        channel: managed.channel,
-        board: () => managed.store,
+        getChannel: () => peekManaged()?.channel,
+        board: () => ensureManaged().store,
+        peekBoard: () => peekManaged()?.store,
         identity: getIdentity,
+        peekIdentity,
+        bindIdentity,
+        draftIdentity,
         mode: "mcp",
         sessionId: session.conversationId,
         notify: (msg, level) => notices.push(`[${level}] ${msg}`),
-        onResumeStart: (side) => { managed.sides.set(side.id, { side, cwd: session.cwd }); },
+        onResumeStart: (side) => {
+          const m = ensureManaged();
+          m.sides.set(side.id, { side, cwd: session.cwd });
+          saveAgyConversationWorkspace(session.conversationId, session.cwd, m.channel.id);
+          this.recordContext({
+            conversationId: session.conversationId,
+            sideId: side.id,
+            cwd: session.cwd,
+            channelId: m.channel.id,
+            channelRootDir: m.channel.rootDir,
+          });
+        },
         onResumeStop: () => {},
-        onIntegrationStart: () => this.ensureIntegrationWorker(managed, session.cwd),
+        onIntegrationStart: () => {
+          const m = peekManaged();
+          if (m) this.ensureIntegrationWorker(m, session.cwd);
+        },
       });
 
       if (notices.length && result.content[0]) {

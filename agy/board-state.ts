@@ -36,6 +36,52 @@ function conversationMetaPath(): string {
   return join(stateBaseDir(), "agy-conversation-meta.json");
 }
 
+function conversationWorkspacesPath(): string {
+  return join(stateBaseDir(), "agy-conversation-workspaces.json");
+}
+
+export interface AgyConversationWorkspace {
+  cwd: string;
+  channelId?: string;
+  updatedAt: string;
+}
+
+export function saveAgyConversationWorkspace(conversationId: string, cwd: string, channelId?: string): void {
+  try {
+    const id = (conversationId ?? "").trim();
+    const dirPath = (cwd ?? "").trim();
+    if (!id || !dirPath) return;
+    const dir = stateBaseDir();
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const path = conversationWorkspacesPath();
+    let map: Record<string, AgyConversationWorkspace> = {};
+    try {
+      if (existsSync(path)) map = JSON.parse(readFileSync(path, "utf8")) as Record<string, AgyConversationWorkspace>;
+    } catch {}
+    map[id] = { cwd: dirPath, ...(channelId ? { channelId } : {}), updatedAt: new Date().toISOString() };
+    const entries = Object.entries(map).sort((a, b) => (b[1].updatedAt || "").localeCompare(a[1].updatedAt || ""));
+    const trimmed = entries.length > 500 ? Object.fromEntries(entries.slice(0, 400)) : map;
+    writeFileSync(path, `${JSON.stringify(trimmed, null, 2)}\n`, { mode: 0o600 });
+  } catch {
+    /* Advisory UI workspace hint; never fail hook or tool execution. */
+  }
+}
+
+export function loadAgyConversationWorkspace(conversationId: string): AgyConversationWorkspace | null {
+  try {
+    const id = (conversationId ?? "").trim();
+    if (!id) return null;
+    const path = conversationWorkspacesPath();
+    if (!existsSync(path)) return null;
+    const map = JSON.parse(readFileSync(path, "utf8")) as Record<string, AgyConversationWorkspace>;
+    const entry = map?.[id];
+    if (!entry || typeof entry.cwd !== "string" || !entry.cwd.trim()) return null;
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
 export interface AgyConversationMeta {
   title?: string;
   summary?: string;
@@ -245,15 +291,21 @@ function writeInjectedSessions(data: Record<string, string | InjectedSessionEntr
   } catch {}
 }
 
-export function hasInjectedSession(conversationId: string, channelId: string): boolean {
-  const data = readInjectedSessions();
-  return data[`${conversationId}:${channelId}:${INJECTION_SCHEMA_VERSION}`] !== undefined;
+function injectionKey(conversationId: string, channelId: string, scope = "bound"): string {
+  return scope === "bound"
+    ? `${conversationId}:${channelId}:${INJECTION_SCHEMA_VERSION}`
+    : `${conversationId}:${channelId}:${scope}:${INJECTION_SCHEMA_VERSION}`;
 }
 
-export function markInjectedSession(conversationId: string, channelId: string): void {
+export function hasInjectedSession(conversationId: string, channelId: string, scope = "bound"): boolean {
+  const data = readInjectedSessions();
+  return data[injectionKey(conversationId, channelId, scope)] !== undefined;
+}
+
+export function markInjectedSession(conversationId: string, channelId: string, scope = "bound"): void {
   const data = readInjectedSessions();
   const now = new Date().toISOString();
-  data[`${conversationId}:${channelId}:${INJECTION_SCHEMA_VERSION}`] = {
+  data[injectionKey(conversationId, channelId, scope)] = {
     at: now,
     lastAnchorAt: now,
     turnsSinceAnchor: 0,
@@ -264,9 +316,9 @@ export function markInjectedSession(conversationId: string, channelId: string): 
 export function checkPreInvocationInjection(
   conversationId: string,
   channelId: string,
-  options?: { hasPendingWork?: boolean; now?: number },
+  options?: { hasPendingWork?: boolean; now?: number; scope?: string },
 ): "full" | "anchor" | "skip" {
-  const key = `${conversationId}:${channelId}:${INJECTION_SCHEMA_VERSION}`;
+  const key = injectionKey(conversationId, channelId, options?.scope ?? "bound");
   const data = readInjectedSessions();
   const raw = data[key];
   const nowMs = options?.now ?? Date.now();

@@ -11,7 +11,7 @@ function processStatus(side: Side): string {
 }
 
 // Human UI only: task counts and side details never enter model tool results.
-export async function showSides(ctx: ExtensionContext, store: HandoffStore, self: Side, initialQuery = ''): Promise<boolean> {
+export async function showSides(ctx: ExtensionContext, store: HandoffStore, self: Side | undefined, initialQuery = ''): Promise<boolean> {
   if (ctx.mode !== 'tui') {
     ctx.ui.notify(JSON.stringify(store.sidePage({ query: initialQuery || undefined }), null, 2), 'info');
     return false;
@@ -73,7 +73,7 @@ export async function showSides(ctx: ExtensionContext, store: HandoffStore, self
             const i = start + n;
             const client = describeSideClient(side);
             return [
-            `${i === selected ? '> ' : '  '}[${client.clientShortTag}] ${plain(side.name)}${side.id === self.id ? ' [本侧]' : ''} · ${side.removedAt ? '已归档' : side.availability === 'paused' ? '已暂停' : processStatus(side)}`,
+            `${i === selected ? '> ' : '  '}[${client.clientShortTag}] ${plain(side.name)}${side.id === self?.id ? ' [本侧]' : ''} · ${side.removedAt ? '已归档' : side.availability === 'paused' ? '已暂停' : processStatus(side)}`,
             `  ${plain(side.id)} · ${plain(client.sessionTag)} · ${plain(side.branch)}`,
           ]; });
           lines = [...prefix, ...(entries.length ? entries.slice(listOffset % 2, listOffset % 2 + visibleCount) : ['没有匹配的侧'])];
@@ -87,7 +87,7 @@ export async function showSides(ctx: ExtensionContext, store: HandoffStore, self
               '立即停用续跑和新交接。原任务、交付、工作区和 Pi 会话全部保留。',
               '按 y 确认，Esc 或 n 取消。',
             ] : [
-              `名称: ${side!.name}${side!.id === self.id ? ' [本侧]' : ''}`,
+              `名称: ${side!.name}${side!.id === self?.id ? ' [本侧]' : ''}`,
               `客户端: ${client!.clientLabel}`,
               `侧 ID: ${side!.id}`, `${client!.sessionLabel}: ${client!.sessionTag}`,
               side!.removedAt ? `已归档 · ${side!.removedAt}` : `PID: ${side!.pid} · ${processStatus(side!)}`,
@@ -114,6 +114,7 @@ export async function showSides(ctx: ExtensionContext, store: HandoffStore, self
         try {
           if (editing) { input.handleInput(data); }
           else if (view === 'confirm' && data === 'y') {
+            if (!self) throw new Error('当前会话尚未绑定 CoWork 侧，请先运行 /cowork bind 绑定后再执行归档');
             const target = detail!.side;
             store.removeSide(self, target.id, target.sessionId, 'User confirmed deletion in /cowork sides');
             if (target.id === self.id) { done(true); return; }

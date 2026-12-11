@@ -367,9 +367,13 @@ function renderTasksTab(): string {
   }).join("");
 
   if (state.scope === "own" && !snap.self) {
+    const bindBtn = snap.canBindSelf
+      ? `<div style="margin-top:10px;"><button class="btn btn-primary" data-action="bind-self">绑定当前会话为 CoWork 侧</button></div>`
+      : "";
     return `<div class="empty">
       <div><strong>当前 Antigravity 会话尚未在 ${esc(snap.channel?.name ?? "本项目")} 注册为协作侧</strong></div>
-      <div class="muted" style="margin-top:6px;">因此暂无「本侧任务」。在该项目对话中发送任意消息或调用 <code>cowork_*</code> 工具后会自动注册；也可点击上方「全项目总览」查看全部 Pi 侧任务。</div>
+      <div class="muted" style="margin-top:6px;">新会话默认作为普通会话运行，不自动注册侧。点击下方按钮或在对话中明确要求绑定/注册侧后，才参与 CoWork 协作；也可切换「全项目总览」只读查看。</div>
+      ${bindBtn}
     </div>`;
   }
 
@@ -569,8 +573,18 @@ function renderSidesTab(): string {
     ? `<div class="banner banner-danger"><strong>检测到后端 MCP Server 仍是旧进程</strong>：请打开左侧 Customizations → Pi CoWork 重启/刷新 MCP Server，或重启窗口后再点击右上角「刷新」，即可显示正确的当前绑定侧。</div>`
     : "";
 
+  const bindSelfBanner = !snap.self && snap.canBindSelf
+    ? `<div class="banner banner-info">
+        <div class="row">
+          <span><strong>当前会话未绑定 CoWork 侧</strong>（普通会话默认不参与协作）</span>
+          <button class="btn btn-primary" data-action="bind-self">绑定当前会话</button>
+        </div>
+      </div>`
+    : "";
+
   return `
     ${staleServerBanner}
+    ${bindSelfBanner}
     <div class="banner banner-info">
       <div><strong>当前共绑定 ${counts.currentTotal} 侧 · 进程运行中 ${counts.liveCount ?? counts.availableCount} 侧</strong>（正常接单 ${counts.availableCount} · 运行中但续跑停 ${counts.autoPausedCount ?? 0} · 手动停单 ${counts.routingPausedCount ?? 0} · 已离线 ${counts.offlineCount}）· 历史登记 ${counts.historyTotal} 侧（未归档 ${unarchivedHistoryCount}）</div>
       ${rosterHtml}
@@ -691,6 +705,7 @@ function render(resetScroll = false): void {
       </div>
       <div class="toolbar">
         ${channels.length > 1 ? `<select class="select" id="channel-select">${channels.map((c) => `<option value="${esc(c.id)}" ${c.id === state.channelId ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select>` : ""}
+        ${snap?.canBindSelf && !snap?.self ? `<button class="btn btn-primary" data-action="bind-self">绑定本会话</button>` : ""}
         ${state.canSendMessage ? `<button class="btn ${state.autoPush ? "btn-active" : ""}" data-action="toggle-push" ${!state.sideId ? 'disabled title="当前会话尚未在该项目注册为协作侧"' : ""}>${state.autoPush ? "自动唤醒: 开" : "自动唤醒: 关"}</button>` : ""}
         <button class="btn" data-action="refresh" ${state.loading ? "disabled" : ""}>${state.loading ? "刷新中…" : "刷新"}</button>
       </div>
@@ -858,6 +873,21 @@ function bindEvents(root: HTMLElement): void {
       if (action === "refresh") {
         if (state.tab === "branches") await refreshBranches();
         else await refreshSnapshot(false, !state.pinnedSide);
+      } else if (action === "bind-self") {
+        try {
+          const hostConvId = getHostConversationId();
+          const res = await callAppTool("cowork_app_action", {
+            ...(state.cwd ? { cwd: state.cwd } : {}),
+            ...(state.channelId ? { channelId: state.channelId } : {}),
+            ...(hostConvId ? { conversationId: hostConvId } : {}),
+            action: "bind_self",
+          });
+          state.pinnedSide = false;
+          if (res?.self?.id) state.sideId = res.self.id;
+          if (res?.channel?.id) state.channelId = res.channel.id;
+          setToast(`已将当前会话绑定为 CoWork 侧「${res?.self?.name || res?.self?.id || "Antigravity"}」`);
+          await refreshSnapshot(false, true);
+        } catch (err) { setToast(String(err), "danger"); }
       } else if (action === "jump-conv") {
         const convId = el.dataset.convId || "";
         if (convId) getSidecarBridge()?.ui?.toggleConversation?.(convId);

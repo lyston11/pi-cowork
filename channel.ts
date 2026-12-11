@@ -69,6 +69,44 @@ function legacyDatabase(stateBase: string, id: string, commonDir?: string): { id
   } finally { db.close(); }
 }
 
+export function findExistingChannel(cwd: string, stateBase = process.env.PI_COWORK_STATE_DIR || join(homedir(), ".pi", "agent", "state", "pi-handoff")): ChannelInfo | undefined {
+  const registryPath = join(stateBase, "channels.sqlite");
+  if (!existsSync(registryPath)) return undefined;
+  const directory = realPath(cwd);
+  let repoRoot: string | undefined;
+  let commonDir: string | undefined;
+  try {
+    repoRoot = git(directory, ["rev-parse", "--show-toplevel"]);
+    commonDir = realPath(git(directory, ["rev-parse", "--path-format=absolute", "--git-common-dir"]));
+  } catch {}
+  let remote: ReturnType<typeof remoteInfo> | undefined;
+  if (repoRoot) {
+    let raw: string | undefined;
+    try { raw = git(directory, ["remote", "get-url", "origin"]); } catch {}
+    if (raw) remote = remoteInfo(raw, repoRoot);
+  }
+  const repoKey = commonDir ? `git:${commonDir}` : `cwd:${directory}`;
+  const source = remote ? "remote" : commonDir ? "git" : "cwd";
+  const registry = new DatabaseSync(registryPath, { readOnly: true });
+  try {
+    registry.exec("PRAGMA busy_timeout=1500;");
+    const bound = registry.prepare("SELECT channel FROM project_bindings WHERE project=?").get(repoKey) as { channel?: unknown } | undefined;
+    const alias = !bound && remote
+      ? registry.prepare("SELECT channel FROM remote_aliases WHERE alias=?").get(remote.alias) as { channel?: unknown } | undefined
+      : undefined;
+    const rawId = bound?.channel ?? alias?.channel;
+    const id = typeof rawId === "string" && /^[a-f0-9]{20}$/.test(rawId) ? rawId : "";
+    if (!id) return undefined;
+    const rootDir = join(stateBase, id);
+    if (!existsSync(join(rootDir, "pi-handoff", "handoff.sqlite"))) return undefined;
+    return { id, name: basename(repoRoot ?? directory), rootDir, source };
+  } catch {
+    return undefined;
+  } finally {
+    registry.close();
+  }
+}
+
 export function resolveChannel(cwd: string, stateBase = process.env.PI_COWORK_STATE_DIR || join(homedir(), ".pi", "agent", "state", "pi-handoff")): ChannelInfo {
   const directory = realPath(cwd);
   let repoRoot: string | undefined;

@@ -37,17 +37,18 @@
   const unavailable = {
     loading: ['…', '正在读取看板', '正在获取当前工作区的快照。'],
     remote: ['↗', '远程主机需要更新', '请更新 PI-Desktop 和配对的 pi-host，以启用远程项目文件读取。'],
-    'remote-missing': ['…', '等待远程看板快照', '请在该远程仓库启用 CoWork 并启动看板发布器，然后刷新。'],
-    'remote-stale': ['↻', '远程快照已过期', '请检查远端看板发布器和系统时间，然后刷新。'],
-    disabled: ['–', '当前项目未启用 CoWork', '在项目仓库启用 Pi CoWork 后刷新看板。'],
+    'remote-missing': ['…', 'SSH 看板尚未连接', '无需另开远端程序。可在当前聊天绑定并连接，服务会按需启动。若工作区是多个项目的父目录，请先在 Desktop 选择具体 Git 项目。'],
+    'remote-stale': ['↻', 'SSH 看板连接已中断', '可在当前聊天重新连接，服务会按需恢复；无需远程打开或激活项目。'],
+    disabled: ['–', '当前项目尚未加入 CoWork', '请在当前 Desktop 聊天明确要求绑定协作侧；无需另开远端程序。'],
     'no-workspace': ['⌂', '尚无可用工作区', '请打开项目并切换到对应会话。'],
-    waiting: ['…', '等待协作数据', '请在当前项目的会话中发送一条消息。回合结束后，看板会重新读取数据。'],
+    waiting: ['…', '尚未绑定协作侧', '新会话默认不自动注册侧。点击下方按钮或在聊天中要求绑定/注册侧，即可加入本项目 CoWork 协作。'],
     disconnected: ['⌁', '未连接到 PI-Desktop', '请从 PI-Desktop 的插件面板打开协作看板。'],
     error: ['!', '读取看板失败', '请检查当前工作区与插件状态，再点击「刷新」重试。'],
   };
 
   let data = null;
   let status = 'loading';
+  let canBindWaiting = false;
   let busy = false;
   let lastRead = '';
   let generation = 0;
@@ -71,10 +72,12 @@
   const selectedBranches = new Map();
   const previewLifetime = 5 * 60_000;
   function freshPreview() {
-    const preview = data?.interactive ? data.branchPreview : branchPreview;
+    const candidates = [branchPreview, data?.interactive ? data.branchPreview : null].filter(Boolean);
+    const preview = candidates.sort((a, b) => (b.observedAt || 0) - (a.observedAt || 0))[0] || null;
     return data?.manageBranches && data.selfId && preview && Date.now() - preview.observedAt < previewLifetime ? preview : null;
   }
   const visibleCloseout = () => freshPreview() || data?.closeout;
+  const needsCommandFallback = () => Boolean(data?.interactive && !data?.directSsh);
 
   function canManageSides() {
     return !!(data?.context && data.selfId && data.manageSides);
@@ -94,7 +97,7 @@
     byId('side-command').value = '';
     byId('side-submit').hidden = false;
     byId('side-submit').disabled = false;
-    byId('side-submit').textContent = data.interactive ? '生成命令' : name !== undefined ? '保存' : '确认';
+    byId('side-submit').textContent = needsCommandFallback() ? '生成命令' : name !== undefined ? '保存' : '确认';
     byId('side-cancel').textContent = '取消';
     byId('side-cancel').disabled = false;
     sideDialog.showModal();
@@ -168,7 +171,7 @@
         error.hidden = false;
         submit.disabled = false;
         byId('side-cancel').disabled = false;
-        submit.textContent = data.interactive ? '生成命令' : operation.action === 'rename_side' ? '保存' : '确认';
+        submit.textContent = needsCommandFallback() ? '生成命令' : operation.action === 'rename_side' ? '保存' : '确认';
       }
     }
   });
@@ -333,8 +336,70 @@
     if (side.current === false) return ['历史未归档', ''];
     if (side.routingPaused) return ['已暂停接单', 'warm'];
     if (side.alive === false) return ['离线', ''];
-    if (side.alive === true && side.autoResumeEnabled === false && side.clientKind !== 'desktop') return ['续跑已停', 'warm'];
+    if (side.alive === true && side.autoResumeEnabled === false) return ['续跑已停', 'warm'];
     return label(sideStates, side.status);
+  }
+
+  function bindDirectButton(container, labelText = '绑定当前会话') {
+    const btn = button('outline-button', labelText, async () => {
+      btn.disabled = true;
+      btn.textContent = '绑定中…';
+      const request = generation;
+      try {
+        const result = await bridge.invoke('cowork.board.bind');
+        if (request !== generation || !btn.isConnected) return;
+        if (result?.command) {
+          const field = el('textarea');
+          field.setAttribute('aria-label', '一次性绑定命令');
+          field.readOnly = true;
+          field.value = result.command;
+          btn.replaceWith(field);
+          if (container) container.append(el('p', 'muted', '直连通道暂不可用，请复制并在同一 SSH 项目终端运行。等待约十秒后刷新看板。'));
+          field.focus();
+          field.select();
+          return;
+        }
+        if (result?.ok !== true) throw new Error('会话已切换');
+        if (result.queued) {
+          btn.textContent = '已发送到当前聊天，请查看执行结果后刷新';
+          return;
+        }
+        sideMessage = '已绑定当前会话为 CoWork 侧';
+        await refresh();
+      } catch {
+        if (btn.isConnected) {
+          btn.textContent = '重试绑定当前会话';
+          btn.disabled = false;
+        }
+      }
+    });
+    return btn;
+  }
+
+  function bindSshButton(container, labelText = '生成绑定命令') {
+    const bind = button('outline-button', labelText, async () => {
+      bind.disabled = true;
+      const request = generation;
+      try {
+        const result = await bridge.invoke('cowork.board.bind');
+        if (request !== generation || !container.isConnected) return;
+        if (!result?.command) throw new Error('会话已切换');
+        const field = el('textarea');
+        field.setAttribute('aria-label', '一次性绑定命令');
+        field.readOnly = true;
+        field.value = result.command;
+        bind.replaceWith(field);
+        container.append(el('p', 'muted', '请复制并在同一 SSH 项目终端运行。等待约十秒后刷新看板。'));
+        field.focus();
+        field.select();
+      } catch {
+        if (container.isConnected) {
+          bind.textContent = '重新生成绑定命令';
+          bind.disabled = false;
+        }
+      }
+    });
+    return bind;
   }
 
   function sideSummary() {
@@ -354,6 +419,15 @@
       const stats = [...counts].map(([state, count]) => `${state} ${count}`);
       if (current.every(side => typeof side.alive === 'boolean')) stats.unshift(`运行中 ${current.filter(side => side.alive).length}`);
       box.append(el('p', 'muted', `已载入侧：${stats.join(' · ')}`));
+    }
+    if (!data.selfId && data.remoteMode !== 'legacy' && data.remoteMode !== 'read-only' && (data.interactive || data.canBind)) {
+      const commandOnly = needsCommandFallback();
+      box.append(el('p', 'muted', commandOnly
+        ? '当前会话为普通会话（未绑定协作侧）。在聊天输入 /cowork bind [名称] 或生成绑定命令后才参与 CoWork。'
+        : '当前会话为普通会话（未绑定协作侧）。点击绑定或在聊天输入 /cowork bind [名称] 后才参与 CoWork。'));
+      const actions = el('div', 'side-actions');
+      actions.append(commandOnly ? bindSshButton(box, '生成绑定命令') : bindDirectButton(box, '绑定当前会话'));
+      box.append(actions);
     }
     return box;
   }
@@ -472,10 +546,9 @@
     if (target && !side.archived) {
       if (side.current !== false) {
         add('重命名', () => editSide({ action: 'rename_side', target }, `重命名「${name}」`, '', name));
-        const desktop = side.clientKind === 'desktop';
-        const enabled = side.routingPaused || (!desktop && side.autoResumeEnabled === false);
-        const label = enabled ? desktop ? '恢复接单' : side.routingPaused ? '继续执行' : '恢复自动续跑' : desktop ? '暂停接单' : '暂停执行';
-        const note = enabled ? desktop ? '恢复接单。待处理事件可在对应会话用 /cowork resume 投递。' : '开启该侧的自动续跑状态并恢复接单。' : '停止接收新任务，并通知相关等待侧。';
+        const enabled = side.routingPaused || side.autoResumeEnabled === false;
+        const label = enabled ? (side.routingPaused ? '继续执行' : '恢复自动续跑') : '暂停执行';
+        const note = enabled ? '开启该侧的自动续跑状态并恢复接单。' : '停止接收新任务，并通知相关等待侧。';
         add(label, () => editSide({ action: 'toggle_auto', target, enabled }, `${label}「${name}」`, note));
       }
       add('归档', () => editSide({ action: 'archive_side', target }, `归档「${name}」`, '归档后该侧停止接单，原任务与提交历史会保留。'));
@@ -488,8 +561,7 @@
     const facts = [];
     if (typeof side.alive === 'boolean') facts.push(side.alive ? '进程运行中' : '进程未运行');
     if (typeof side.routingPaused === 'boolean') facts.push(side.routingPaused ? '接单已暂停' : '接单未暂停');
-    if (side.clientKind === 'desktop') facts.push('手动续跑');
-    else if (typeof side.autoResumeEnabled === 'boolean') facts.push(side.autoResumeEnabled ? '自动续跑已开启' : '自动续跑已停');
+    if (typeof side.autoResumeEnabled === 'boolean') facts.push(side.autoResumeEnabled ? '自动续跑已开启' : '自动续跑已停');
     if (facts.length) card.append(el('p', 'muted', facts.join(' · ')));
     const metrics = [['未关任务', side.openTasks], ['参与任务', side.totalTasks], ['活动工作树', side.workspaces], ['待消费事件', side.pendingEvents]];
     const metricsText = metrics.filter(([, value]) => Number.isInteger(value)).map(([name, value]) => `${name} ${value}`);
@@ -616,29 +688,17 @@
       if (data.remoteMode === 'read-only') {
         return empty('○', 'SSH 看板处于只读模式', '用 --interact --watch 启动发布器以启用会话绑定。', button('outline-button', '查看全项目', showProject));
       }
-      if (data.interactive) {
-        const box = empty('○', '绑定当前 SSH 会话', '在聊天输入 /cowork status，或在远端项目终端运行一次性绑定命令。');
-        const bind = button('outline-button', '生成绑定命令', async () => {
-          bind.disabled = true;
-          const request = generation;
-          try {
-            const result = await bridge.invoke('cowork.board.bind');
-            if (request !== generation || !box.isConnected) return;
-            if (!result?.command) throw new Error('会话已切换');
-            const field = el('textarea');
-            field.setAttribute('aria-label', '一次性绑定命令');
-            field.readOnly = true;
-            field.value = result.command;
-            bind.replaceWith(field);
-            box.append(el('p', '', '请复制并立即运行。等待约十秒后刷新看板。'));
-            field.focus();
-            field.select();
-          } catch { if (box.isConnected) { bind.textContent = '重新生成绑定命令'; bind.disabled = false; } }
-        });
-        box.append(bind);
+      if (data.interactive && !data.directSsh) {
+        const box = empty('○', '绑定当前 SSH 会话', '新会话默认不自动注册侧。在聊天输入 /cowork bind [名称] 或 /cowork name <名称>，或在远端项目终端运行一次性绑定命令。');
+        box.append(bindSshButton(box, '生成绑定命令'));
         return box;
       }
-      return empty('○', '当前会话尚未绑定协作侧', '绑定身份后，此处会显示本侧创建或承接的任务。', button('outline-button', '查看全项目', showProject));
+      const box = empty('○', '当前会话尚未绑定协作侧', '新会话默认作为普通会话运行，不参与 CoWork。绑定身份后，此处会显示本侧创建或承接的任务。');
+      const actions = el('div', 'side-actions');
+      if (data.canBind || data.directSsh) actions.append(bindDirectButton(box, '绑定当前会话'));
+      actions.append(button('outline-button', '查看全项目', showProject));
+      box.append(actions);
+      return box;
     }
     const scoped = own ? all.filter(task => [task.creator?.id, task.assignee?.id].some(id => txt(id) === ownSideId)) : all;
     const q = queries[activeTab].trim().toLowerCase();
@@ -697,7 +757,9 @@
     byId('self').title = data?.selfId || '';
     byId('publisher-notice').hidden = data?.remoteMode !== 'legacy';
     renderStatus();
-    byId('board-mode').textContent = canManageSides() ? data.interactive ? 'SSH 侧管理' : '侧管理' : '只读';
+    byId('board-mode').textContent = canManageSides()
+      ? (data.interactive ? (data.directSsh ? 'SSH 直连管理' : 'SSH 命令管理') : '侧管理')
+      : '只读';
     byId('side-message').textContent = sideMessage;
     byId('side-message').hidden = !sideMessage || activeTab !== 'sides';
     for (const tab of tabs) {
@@ -733,7 +795,7 @@
     byId('clear-search').hidden = !search.value;
     byId('slash').hidden = !!search.value;
     content.classList.toggle('enter', enter);
-    content.replaceChildren(data ? detail ? taskDetail(detail) : listView() : empty(...unavailable[status]));
+    content.replaceChildren(data ? detail ? taskDetail(detail) : listView() : empty(...unavailable[status], ['waiting', 'disabled', 'remote-missing', 'remote-stale'].includes(status) && canBindWaiting ? bindDirectButton(null, status === 'waiting' ? '绑定当前会话' : '在当前聊天绑定并连接') : undefined));
     if (restoreFocus) {
       const taskControl = [...content.querySelectorAll('[data-task]')].find(node => node.dataset.task === focus.dataset.task);
       const sideControl = focus.dataset.sideControl && [...content.querySelectorAll('[data-side-control]')]
@@ -883,8 +945,11 @@
       if (!ready || (data && (data.context !== txt(result.context) || data.selfId !== txt(result.selfId)))) resetView();
       if (result.interactive && data?.branchPreview?.observedAt !== result.branchPreview?.observedAt) selectedBranches.clear();
       status = result.status;
+      canBindWaiting = !ready && result.canBind === true;
       const closeout = result.closeout;
       data = ready ? { project: txt(result.project), context: txt(result.context), selfId: txt(result.selfId),
+        canBind: result.canBind === true,
+        directSsh: result.directSsh === true,
         remoteMode: result.remoteMode,
         manageSides: result.manageSides === true, interactive: result.interactive === true, tasks: records(result.tasks),
         manageBranches: result.manageBranches === true, branchPreview: result.branchPreview,

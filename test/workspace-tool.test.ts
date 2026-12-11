@@ -30,6 +30,7 @@ test('a Pi started on main freezes the explicitly registered implementation work
       sessionManager: { getSessionId: () => session, getSessionName: () => session }, ui: { notify() {} },
     });
     const owner = (await execute('owner', 'cowork_identity', { name: 'implementation' })).details.self;
+    await execute('creator', 'cowork_identity', { bind: true, name: 'creator' });
     const task = (await execute('creator', 'cowork_create', { to: owner.id, subject: 'Implement', body: 'Use the task worktree', items: ['implementation'], requiresIntegration: true })).details.task;
     const first = (await execute('owner', 'cowork_workspace', { action: 'select', tasks: [task.id] })).details;
     assert.equal(first.decision, 'new'); assert.equal(first.startCommit, git(main, 'rev-parse', 'HEAD'));

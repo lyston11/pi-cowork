@@ -272,7 +272,11 @@ test("end-to-end collaboration between a Pi side and an Antigravity MCP stdio si
     assert.equal(wakeResult.status, "events");
     assert.match(wakeResult.message!, new RegExp(`#${created.id} created：承接方读取任务`));
 
-    // 4. Multi-conversation isolation: another Antigravity conversation cannot read or list the task.
+    // 4. Multi-conversation isolation: unbound conversation is refused without registering; after explicit bind, it cannot read or list the task.
+    const otherUnbound = await agyCall("agy-conv-other", agyRoot, "cowork_list", { activeOnly: true });
+    assert.equal(otherUnbound.isError, true);
+    assert.match(otherUnbound.body, /尚未绑定\/注册/);
+    await agyCall("agy-conv-other", agyRoot, "cowork_identity", { bind: true });
     const otherList = await agyCall("agy-conv-other", agyRoot, "cowork_list", { activeOnly: true });
     assert.deepEqual(otherList.body.tasks, []);
     const otherRead = await agyCall("agy-conv-other", agyRoot, "cowork_read", { id: created.id });
@@ -362,17 +366,42 @@ test("SessionStart and Stop hooks inject rules, continue on peer events, dedupli
       return JSON.parse(out.stdout);
     };
 
-    // 1. SessionStart injects startup message + runtime rules.
+    // 1. SessionStart on an unbound conversation injects lightweight unbound notice and creates ZERO sides.
     const sessionStart = runBridge({
       hookEventName: "SessionStart",
       conversationId: "agy-hook-conv",
       workspacePaths: [agyRoot],
     });
-    const sysMsg = sessionStart.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+    const unboundMsg = sessionStart.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+    assert.match(unboundMsg, /\[Pi CoWork · 普通会话（未绑定协作侧）\]/);
+    assert.match(unboundMsg, /cowork_identity\(\{ bind: true/);
+
+    // Read-only cowork_identity({}) and cowork_list on an unbound conversation never auto-register a side.
+    const unboundInspect = JSON.parse((await server.callTool("cowork_identity", { __agySession: { conversationId: "agy-hook-conv", cwd: agyRoot } })).content[0].text);
+    assert.equal(unboundInspect.bound, false);
+    assert.equal(unboundInspect.self, null);
+    const unboundList = await server.callTool("cowork_list", { activeOnly: true, __agySession: { conversationId: "agy-hook-conv", cwd: agyRoot } });
+    assert.equal(unboundList.isError, true);
+    assert.match(unboundList.content[0].text, /尚未绑定\/注册/);
+    assert.deepEqual(runBridge({
+      hookEventName: "Stop",
+      conversationId: "agy-hook-conv",
+      cwd: agyRoot,
+      terminationReason: "NO_TOOL_CALL",
+    }), { decision: "stop" });
+
+    // Explicitly bind both sides; next PreInvocation immediately injects full CoWork startup rules.
+    const agySide = JSON.parse((await server.callTool("cowork_identity", { bind: true, __agySession: { conversationId: "agy-hook-conv", cwd: agyRoot } })).content[0].text).self;
+    const boundPre = runBridge({
+      hookEventName: "PreInvocation",
+      conversationId: "agy-hook-conv",
+      cwd: agyRoot,
+    });
+    const sysMsg = boundPre.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
     assert.match(sysMsg, /\[Pi CoWork · Antigravity 侧已就绪\]/);
     assert.match(sysMsg, /agentapi send-message/);
 
-    const agySide = JSON.parse((await server.callTool("cowork_identity", { __agySession: { conversationId: "agy-hook-conv", cwd: agyRoot } })).content[0].text).self;
+    await server.callTool("cowork_identity", { bind: true, name: "Peer Pi", __agySession: { conversationId: "peer-pi-conv", cwd: piRoot } });
     await server.callTool("cowork_create", {
       to: agySide.id,
       subject: "Hook resume verification",
@@ -458,7 +487,8 @@ test("Phase 2 MCP App serves board.html resource, keeps project-wide data app-on
     assert.match(html, /^<!doctype html>/i);
     assert(Buffer.byteLength(html, "utf8") < 10 * 1024 * 1024);
 
-    // 2. Create private task between side A and side B; side C opens cowork_board.
+    // 2. Create private task between side A and side B; side C opens cowork_board (unbound first, then explicitly bound).
+    await server.callTool("cowork_identity", { name: "Lead Side", __agySession: { conversationId: "conv-a", cwd: piRoot } });
     const sideB = JSON.parse((await server.callTool("cowork_identity", { name: "Data Side", __agySession: { conversationId: "conv-b", cwd: agyRoot } })).content[0].text).self;
     await server.callTool("cowork_create", {
       to: sideB.id,
@@ -469,6 +499,13 @@ test("Phase 2 MCP App serves board.html resource, keeps project-wide data app-on
       __agySession: { conversationId: "conv-a", cwd: piRoot },
     });
 
+    const boardForUnboundC = await server.callTool("cowork_board", { view: "tasks", __agySession: { conversationId: "conv-c", cwd: agyRoot } });
+    assert.equal(boardForUnboundC.isError, undefined);
+    assert.equal(JSON.parse(boardForUnboundC.content[0].text).bound, false);
+    assert.equal(JSON.parse(boardForUnboundC.content[0].text).self, null);
+    // Explicitly bind side C via board UI action bind_self, then reopen cowork_board.
+    const boundViaUi = await server.callTool("cowork_app_action", { cwd: agyRoot, conversationId: "conv-c", action: "bind_self" });
+    assert.equal(boundViaUi.structuredContent?.ok, true);
     const boardForC = await server.callTool("cowork_board", { view: "tasks", __agySession: { conversationId: "conv-c", cwd: agyRoot } });
     assert.equal(boardForC.isError, undefined);
     assert.doesNotMatch(boardForC.content[0].text, /Secret Migration|TOP-SECRET-BODY/, "model-visible cowork_board output must never leak unrelated tasks");
@@ -515,7 +552,12 @@ test("Phase 2 MCP App serves board.html resource, keeps project-wide data app-on
     const polledAgain = await server.callTool("cowork_app_poll_resume", { cwd: agyRoot, sideId: sideC.id });
     assert.equal(polledAgain.structuredContent?.hasEvents, false);
 
-    // 7. PreInvocation on an existing conversation injects rules once and updates last context; channelId lookup resolves repoPath.
+    // 7. PreInvocation on an unbound conversation injects unbound notice once; after explicit bind, injects full bound rules once.
+    const firstUnboundPre = await handleAgyHook({ hookEventName: "PreInvocation", conversationId: "legacy-conv-1", cwd: agyRoot });
+    assert.match(String((firstUnboundPre as any).injectSteps?.[0]?.systemMessage?.systemMessage ?? ""), /\[Pi CoWork · 普通会话（未绑定协作侧）\]/);
+    const secondUnboundPre = await handleAgyHook({ hookEventName: "PreInvocation", conversationId: "legacy-conv-1", cwd: agyRoot });
+    assert.deepEqual(secondUnboundPre, {});
+    await server.callTool("cowork_identity", { bind: true, __agySession: { conversationId: "legacy-conv-1", cwd: agyRoot } });
     const firstPre = await handleAgyHook({ hookEventName: "PreInvocation", conversationId: "legacy-conv-1", cwd: agyRoot });
     assert.match(String((firstPre as any).injectSteps?.[0]?.systemMessage?.systemMessage ?? ""), /\[Pi CoWork · Antigravity 侧已就绪\]/);
     const secondPre = await handleAgyHook({ hookEventName: "PreInvocation", conversationId: "legacy-conv-1", cwd: agyRoot });
@@ -572,6 +614,7 @@ test("ResumeDaemon discovers Antigravity sides, defers while busy, advances curs
   try {
     const { piRoot, agyRoot } = initGitPair(temp);
     const agySide = JSON.parse((await server.callTool("cowork_identity", { name: "AGY Sidecar Target", __agySession: { conversationId: "conv-sidecar-1", cwd: agyRoot } })).content[0].text).self;
+    await server.callTool("cowork_identity", { name: "Peer Pi", __agySession: { conversationId: "conv-peer-pi", cwd: piRoot } });
     await server.callTool("cowork_create", {
       to: agySide.id,
       subject: "Push via sidecar",
@@ -874,7 +917,7 @@ test("Antigravity subagent hooks never register phantom sides and bind cowork_* 
     const subId1 = "conv-sub-1";
     const subId2 = "conv-sub-2";
 
-    // 1. Root conversation (rootConversationId === conversationId) registers normally.
+    // 1. Root conversation starts unbound on SessionStart, then explicitly binds; subagents stay inert.
     const rootStart = await handleAgyHook({
       hookEventName: "SessionStart",
       conversationId: rootId,
@@ -882,6 +925,14 @@ test("Antigravity subagent hooks never register phantom sides and bind cowork_* 
       cwd: agyRoot,
     });
     assert.ok(Array.isArray(rootStart.injectSteps) && rootStart.injectSteps.length === 1);
+    assert.match(String((rootStart.injectSteps[0] as any).systemMessage.systemMessage), /未绑定协作侧/);
+    const bindServer = new CoworkMcpServer();
+    try {
+      const boundRoot = await bindServer.callTool("cowork_identity", { bind: true, __agySession: { conversationId: rootId, cwd: agyRoot } });
+      assert.equal(boundRoot.isError, undefined);
+    } finally {
+      await bindServer.shutdown();
+    }
 
     // 2. Subagents (rootConversationId !== conversationId or parentConversationId !== conversationId)
     //    must stay completely inert on SessionStart, PreInvocation, and Stop.
@@ -1050,6 +1101,11 @@ test("Antigravity subagent hooks never register phantom sides and bind cowork_* 
         rootConversationId: rootId2,
         cwd: agyRoot,
       });
+      // Unbound rootId2 sees project board with self=null and canBindSelf=true before binding!
+      const snap2Unbound: any = (await server.callTool("cowork_app_snapshot", { conversationId: rootId2 })).structuredContent;
+      assert.equal(snap2Unbound.self, null);
+      assert.equal(snap2Unbound.canBindSelf, true);
+      await server.callTool("cowork_identity", { bind: true, __agySession: { conversationId: rootId2, cwd: agyRoot } });
       const snap1: any = (await server.callTool("cowork_app_snapshot", { conversationId: rootId })).structuredContent;
       const snap2: any = (await server.callTool("cowork_app_snapshot", { conversationId: rootId2 })).structuredContent;
       assert.equal(snap1.self.sessionId, rootId);
@@ -1082,8 +1138,8 @@ test("Antigravity subagent hooks never register phantom sides and bind cowork_* 
       assert.equal((byName.get("Pi CLI") as any).clientKind, "pi");
       assert.equal((byName.get("Pi CLI") as any).clientLabel, "Pi CLI");
       assert.equal((byName.get("Pi CLI") as any).sessionTag, "pi:pi-cli-sess-1");
-      assert.equal((byName.get("Desktop SSH") as any).supportsAutoResume, false);
-      assert.equal((byName.get("Desktop SSH") as any).autoResume.enabled, false);
+      assert.equal((byName.get("Desktop SSH") as any).supportsAutoResume, true);
+      assert.equal((byName.get("Desktop SSH") as any).autoResume.enabled, true);
       assert.equal((byName.get("前端demo") as any).supportsAutoResume, true);
     } finally {
       await server.shutdown();
@@ -1199,7 +1255,9 @@ test("Sidecar releases idle lease for Stop checkpoint, claims user alerts only o
       daemon.tick();
       assert(dispatched.length > beforeRecover, "Sidecar tick must auto-recover transient error cooldown and deliver pending task");
 
-      // 6. Compaction-resilient PreInvocation anchor fires periodically after initial SessionStart.
+      // 6. First PreInvocation after explicit bind injects full rules; subsequent turns trigger lightweight compaction anchor.
+      const boundPre = await handleAgyHook({ hookEventName: "PreInvocation", conversationId: convA, cwd: agyRoot });
+      assert.match(String((boundPre as any)?.injectSteps?.[0]?.systemMessage?.systemMessage ?? ""), /\[Pi CoWork · Antigravity 侧已就绪\]/);
       let anchorHit = "";
       for (let i = 0; i < 12; i++) {
         const pre = await handleAgyHook({ hookEventName: "PreInvocation", conversationId: convA, cwd: agyRoot });

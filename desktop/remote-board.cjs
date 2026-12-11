@@ -42,9 +42,14 @@ async function readRemoteBoard(api, workspace) {
   }
   const remoteMode = board.interactive !== true ? "read-only"
     : board.manageSides === true ? "interactive" : "legacy";
+  const rpc = remoteMode === "interactive" && board.rpc && typeof board.rpc === "object"
+    && Number.isSafeInteger(board.rpc.port) && board.rpc.port >= 1 && board.rpc.port <= 65535
+    && typeof board.rpc.id === "string" && /^[a-f0-9]{32}$/.test(board.rpc.id)
+    ? { port: board.rpc.port, id: board.rpc.id }
+    : undefined;
   return { status: "ready", generatedAt, remoteMode, tasks: board.tasks, sides: board.sides, branches: board.branches,
     ...(remoteMode === "interactive" && { interactive: true, manageSides: true,
-      manageBranches: board.manageBranches === true, branchPreviews }),
+      manageBranches: board.manageBranches === true, branchPreviews, ...(rpc && { rpc }) }),
     historySides, sideCounts, closeout, truncated: board.truncated === true };
 }
 

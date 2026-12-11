@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { once } from 'node:events';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -109,7 +109,17 @@ test('signed Desktop mailboxes and Pi exchange and review tasks through the same
   assert.equal((await call('cowork_complete', { id, commit, summary: 'Verified the note' })).task.state, 'completed');
   assert.equal(piBoard.closeTask(id, cli.id, commit, 'Reviewed and accepted').state, 'closed');
 
-  const other = success(await rpc(f.path, stranger.ticket())).self;
+  // Unbound stranger stays unregistered on read-only identity/sides and is rejected on cowork_list.
+  const strangerUnbound = success(await rpc(f.path, stranger.ticket('cowork_identity', {})));
+  assert.equal(strangerUnbound.bound, false);
+  assert.equal(strangerUnbound.self, null);
+  const strangerSides = success(await rpc(f.path, stranger.ticket('cowork_sides', {})));
+  assert.equal(strangerSides.bound, false);
+  assert.equal(strangerSides.self, null);
+  failure(await rpc(f.path, stranger.ticket('cowork_list')), /尚未绑定\/注册/);
+  assert.equal(piBoard.sessionSide(`desktop:ssh:${stranger.key}`), undefined);
+
+  const other = success(await rpc(f.path, stranger.ticket('cowork_identity', { bind: true }))).self;
   assert.notEqual(other.id, self.id);
   assert.deepEqual(success(await rpc(f.path, stranger.ticket('cowork_list'))).tasks, []);
   for (const [tool, input] of [['cowork_read', { id }], ['cowork_reply', { id, message: 'spoof', idempotencyKey: 'x' }]] as const) {
@@ -121,7 +131,7 @@ test('signed Desktop mailboxes and Pi exchange and review tasks through the same
   assert.equal(piBoard.sessionSide(other.sessionId), undefined);
   assert.equal(piBoard.sessionSide(cli.sessionId)?.id, cli.id);
   await f.start();
-  assert.equal((await call('cowork_identity')).self.id, self.id);
+  assert.equal((await call('cowork_identity', { bind: true })).self.id, self.id);
 });
 
 test('signed panel actions require an existing SSH binding and update the shared side directory', unix, async t => {
@@ -142,7 +152,7 @@ test('signed panel actions require an existing SSH binding and update the shared
   const call = (operation: object) => rpc(f.path, desktop.ticket('cowork_desktop_board_action', operation));
   const rename = { action: 'rename_side', target: target(), name: '前端' };
   failure(await call(rename), /Bind the current/);
-  success(await rpc(f.path, desktop.ticket()));
+  success(await rpc(f.path, desktop.ticket('cowork_identity', { bind: true })));
   failure(await call({ ...rename, cwd: f.dir }), /无效/);
   assert.deepEqual(success(await call(rename)), { ok: true });
   assert.equal(board.sessionSide(worker.sessionId)?.name, '前端');
@@ -164,7 +174,7 @@ test('signed SSH branch actions publish an actor-specific preview and preserve t
   const service = await f.start(), board = f.board(), desktop = signer(f.repo);
   const call = (operation: object) => rpc(f.path, desktop.ticket('cowork_desktop_branch_action', operation));
   failure(await call({ action: 'preview' }), /Bind the current/);
-  const { self } = success(await rpc(f.path, desktop.ticket()));
+  const { self } = success(await rpc(f.path, desktop.ticket('cowork_identity', { bind: true })));
   f.git('worktree', 'add', '-b', 'task/accepted', tree);
   const ledger = new WorkspaceLedger(board);
   try { await ledger.register(tree, self.id); } finally { ledger.close(); }
@@ -205,7 +215,7 @@ test('signature, canonical encoding, repository, TTL, schema and replay protecti
   failure(await rpc(f.path, desktop.ticket(undefined, {}, { exp: Date.now() + 130_000 })), /120-second/);
   failure(await rpc(f.path, desktop.ticket(undefined, {}, { cwd: f.dir })), /worktree/);
   failure(await rpc(f.path, desktop.ticket(undefined, {}, { nonce: 'z'.repeat(32) })), /nonce/);
-  for (const tool of ['cowork_takeover', 'cowork_remove_side', 'cowork_integrate', 'cowork_workspace']) {
+  for (const tool of ['cowork_takeover', 'cowork_remove_side']) {
     failure(await rpc(f.path, desktop.ticket(tool)), /not allowed/);
   }
   failure(await rpc(f.path, desktop.ticket('cowork_identity', { actor: 'real-pi', sessionId: 'real-pi' })), /parameters/);
@@ -244,10 +254,10 @@ test('refuses foreign sockets and files and preserves changed bindings on shutdo
   const service = await f.start();
   await assert.rejects(f.start(), /already listening/);
   const desktop = signer(f.repo);
-  const self = success(await rpc(f.path, desktop.ticket())).self;
+  const self = success(await rpc(f.path, desktop.ticket('cowork_identity', { bind: true }))).self;
   const board = f.board();
   board.register({ ...self, pid: process.ppid });
-  failure(await rpc(f.path, desktop.ticket()), /binding changed/);
+  failure(await rpc(f.path, desktop.ticket('cowork_identity', { bind: true })), /binding changed/);
   unlinkSync(f.path);
   writeFileSync(f.path, 'replacement');
   await service.close();
@@ -265,7 +275,10 @@ test('interactive watcher recovers its own socket after SIGKILL and releases the
     symlinkSync(resolve(import.meta.dirname, '../desktop-ssh-service.ts'), join(f.dir, 'desktop-ssh-service.ts'));
   }
   async function watch() {
-    const child = spawn(process.execPath, [entry, '--interact', '--watch', f.repo], { stdio: 'pipe' });
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.INVOCATION_ID;
+    delete cleanEnv.PI_COWORK_PRESERVE_BINDINGS;
+    const child = spawn(process.execPath, [entry, '--interact', '--watch', f.repo], { stdio: 'pipe', env: cleanEnv });
     const exited = once(child, 'exit');
     let stderr = '';
     child.stderr.on('data', b => { stderr += b; });
@@ -273,7 +286,7 @@ test('interactive watcher recovers its own socket after SIGKILL and releases the
     const deadline = Date.now() + 8000;
     while (Date.now() < deadline && child.exitCode === null) {
       try {
-        const reply = await rpc(f.path, desktop.ticket());
+        const reply = await rpc(f.path, desktop.ticket('cowork_identity', { bind: true }));
         return { child, exited, self: success(reply).self };
       } catch (err) {
         if (!['ENOENT', 'ECONNREFUSED'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err;
@@ -311,9 +324,9 @@ test('SIGHUP graceful reload preserves SSH bindings and restarted watcher immedi
   symlinkSync(resolve(import.meta.dirname, '../agy'), join(f.dir, 'agy'));
   symlinkSync(resolve(import.meta.dirname, '../node_modules'), join(f.dir, 'node_modules'));
 
-  const env = { ...process.env, PI_COWORK_BOARD_REFRESH_MS: '150', PI_COWORK_RELOAD_ON_CHANGE: '1' };
-  const spawnWatcher = () => {
-    const child = spawn(process.execPath, [entry, '--interact', '--watch', f.repo], { stdio: 'pipe', env });
+  const baseEnv = { ...process.env, PI_COWORK_BOARD_REFRESH_MS: '150', PI_COWORK_RELOAD_ON_CHANGE: '1' };
+  const spawnWatcher = (extraEnv: Record<string, string> = {}) => {
+    const child = spawn(process.execPath, [entry, '--interact', '--watch', f.repo], { stdio: 'pipe', env: { ...baseEnv, ...extraEnv } });
     const exited = once(child, 'exit');
     let stderr = '';
     child.stderr.on('data', b => { stderr += b; });
@@ -334,6 +347,8 @@ test('SIGHUP graceful reload preserves SSH bindings and restarted watcher immedi
   await waitReady(one);
   const bound = success(await rpc(f.path, desktop.ticket('cowork_identity', { name: '视频转译侧' }))).self;
   assert.match(bound.id, /^desk_[0-9a-f]{16}$/);
+  const snap1 = JSON.parse(readFileSync(join(f.repo, '.pi-cowork-board.json'), 'utf8')).board;
+  assert.equal(snap1.sides.find((s: any) => s.id === bound.id)?.name, '视频转译侧', 'bind should immediately publish board snapshot');
 
   // 2. SIGHUP closes socket cleanly with exit 75 WITHOUT releasing the binding.
   one.child.kill('SIGHUP');
@@ -353,6 +368,10 @@ test('SIGHUP graceful reload preserves SSH bindings and restarted watcher immedi
   const snapDeadline = Date.now() + 5000;
   while (Date.now() < snapDeadline) {
     const snap = JSON.parse(readFileSync(join(f.repo, '.pi-cowork-board.json'), 'utf8')).board;
+    if (!snap.rpc?.id || snap.rpc.id === snap1.rpc?.id) {
+      await delay(30);
+      continue;
+    }
     sideRow = snap.sides.find((s: any) => s.id === bound.id);
     if (sideRow) break;
     await delay(30);
@@ -370,6 +389,22 @@ test('SIGHUP graceful reload preserves SSH bindings and restarted watcher immedi
   writeFileSync(join(f.dir, 'desktop/runtime/board.cjs'), readFileSync(join(f.dir, 'desktop/runtime/board.cjs')));
   assert.deepEqual(await two.exited, [75, null]);
   assert.equal(f.board().sessionSide(bound.sessionId)?.name, '视频转译侧v2');
+
+  // 5. Under systemd (INVOCATION_ID set), SIGTERM (e.g. WSL/OS reboot) ALSO preserves SSH bindings,
+  //    and the restarted watcher adopts them even if the previous PID is reused by another process (like PID 1).
+  const three = spawnWatcher({ INVOCATION_ID: 'systemd-reboot-test-1' });
+  await waitReady(three);
+  assert.equal(f.board().sessionSide(bound.sessionId)?.pid, three.child.pid);
+  three.child.kill('SIGTERM');
+  assert.deepEqual(await three.exited, [0, null]);
+  assert.equal(f.board().sessionSide(bound.sessionId)?.id, bound.id, 'systemd SIGTERM must preserve SSH bindings across reboot');
+  // Simulate reboot PID reuse (PID 1 is alive, owned by init/systemd, not a board publisher).
+  f.board().register({ ...f.board().sessionSide(bound.sessionId)!, pid: 1 });
+  const four = spawnWatcher({ INVOCATION_ID: 'systemd-reboot-test-2' });
+  await waitReady(four);
+  assert.equal(f.board().sessionSide(bound.sessionId)?.pid, four.child.pid, 'restarted watcher must adopt binding despite reboot PID reuse');
+  four.child.kill('SIGTERM');
+  await four.exited;
 });
 
 test('SSH supports block/unblock/action/reconcile, commit-less non-code completion, and exposes client capabilities', unix, async t => {
@@ -385,23 +420,26 @@ test('SSH supports block/unblock/action/reconcile, commit-less non-code completi
   const call = async (tool: string, input = {}) => success(await rpc(f.path, desktop.ticket(tool, input)));
 
   const self = (await call('cowork_identity', { name: 'Bench SSH' })).self;
-  assert.equal(self.supportsAutoResume, false);
-  assert.equal(self.wakeMode, 'manual');
+  assert.equal(self.supportsAutoResume, true);
+  assert.equal(self.wakeMode, 'auto');
+  assert.equal(self.capabilities.autoResume, true);
   assert.equal(self.capabilities.sshBridge, true);
+  assert.equal(self.capabilities.worktrees, true);
   assert.equal(self.capabilities.blocking, true);
-  assert.equal(self.capabilities.integration, false);
+  assert.equal(self.capabilities.integration, true);
 
   const sides = (await call('cowork_sides')).sides;
   const cliRow = sides.find((s: any) => s.id === cli.id);
   const sshRow = sides.find((s: any) => s.id === self.id);
   assert.equal(cliRow.supportsAutoResume, true);
-  assert.equal(sshRow.supportsAutoResume, false);
+  assert.equal(sshRow.supportsAutoResume, true);
 
-  // Omitting requiresIntegration over SSH defaults to false so self-owned non-code tasks self-close cleanly.
+  // Explicit requiresIntegration=false allows self-owned non-code tasks to close without Git commits.
   const research = (await call('cowork_create', {
     subject: '5060 Ti ASR benchmark',
     body: 'Compare INT8 vs BF16 CER',
     items: ['Run eval script and record CER'],
+    requiresIntegration: false,
   })).task;
   assert.equal(research.requiresIntegration, false);
 
@@ -432,13 +470,13 @@ test('SSH supports block/unblock/action/reconcile, commit-less non-code completi
   assert.equal(closedRes.task.state, 'closed');
   assert.equal(closedRes.closeoutHint.remainingActiveCount, 0);
 
-  // Code tasks (explicit requiresIntegration=true) still strictly require a real Git commit.
+  // Omitting requiresIntegration defaults to true (consistent with Pi/Antigravity/Desktop-local), requiring a real Git commit.
   const codeTask = (await call('cowork_create', {
     subject: 'Real code fix',
     body: 'Fix parser',
     items: ['Patch code'],
-    requiresIntegration: true,
   })).task;
+  assert.equal(codeTask.requiresIntegration, true);
   await call('cowork_check', { id: codeTask.id, item: 1, checked: true });
   failure(await rpc(f.path, desktop.ticket('cowork_complete', { id: codeTask.id, summary: 'Forgot commit' })), /real Git commit/);
 
@@ -454,4 +492,304 @@ test('SSH supports block/unblock/action/reconcile, commit-less non-code completi
   assert.equal(actionRead.action.id, actionId);
   const reconciled = await call('cowork_reconcile', {});
   assert.ok(reconciled.reconciliation);
+});
+
+test('--interact --watch-all --scan auto-discovers newly enabled repos and detaches disabled repos dynamically', unix, async t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pi-ssh-all-')));
+  const workspace = join(dir, 'projects');
+  const repoA = join(workspace, 'alpha');
+  const repoB = join(workspace, 'beta');
+  mkdirSync(workspace, { recursive: true });
+  for (const repo of [repoA, repoB]) {
+    execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+    execFileSync('git', ['-c', 'user.email=pi@example.invalid', '-c', 'user.name=Pi', 'commit', '--allow-empty', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+  }
+  execFileSync('git', ['config', '--local', 'pi-cowork.enabled', 'true'], { cwd: repoA });
+  const stateDir = join(dir, 'state');
+  mkdirSync(stateDir, { recursive: true });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const sockA = join(repoA, '.git', 'pi-cowork-desktop.sock');
+  const sockB = join(repoB, '.git', 'pi-cowork-desktop.sock');
+  const boardA = join(repoA, '.pi-cowork-board.json');
+  const boardB = join(repoB, '.pi-cowork-board.json');
+
+  const child = spawn(process.execPath, [publisher, '--interact', '--watch-all', '--scan', workspace], {
+    stdio: 'pipe',
+    env: { ...process.env, PI_COWORK_STATE_DIR: stateDir, PI_COWORK_BOARD_REFRESH_MS: '150', INVOCATION_ID: 'systemd-all-test' },
+  });
+  const exited = once(child, 'exit');
+  let stderr = '';
+  child.stderr.on('data', b => { stderr += b; });
+  t.after(async () => {
+    if (child.exitCode === null && !child.signalCode) {
+      child.kill('SIGTERM');
+      await exited;
+    }
+  });
+
+  const waitUntil = async (fn: () => boolean, label: string) => {
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline && child.exitCode === null) {
+      if (fn()) return;
+      await delay(40);
+    }
+    assert.fail(`Timed out waiting for ${label}. stderr=${stderr}`);
+  };
+
+  // 1. Alpha is enabled -> immediately attached & published; Beta is disabled -> untouched.
+  await waitUntil(() => existsSync(sockA) && existsSync(boardA), 'alpha board and socket');
+  assert.equal(existsSync(sockB), false);
+  assert.equal(existsSync(boardB), false);
+  const deskA = signer(repoA);
+  const sideA = success(await rpc(sockA, deskA.ticket('cowork_identity', { name: 'Alpha Side' }))).self;
+  assert.equal(sideA.name, 'Alpha Side');
+
+  // 2. Dynamically enable Beta -> running watcher discovers it with zero restart!
+  execFileSync('git', ['config', '--local', 'pi-cowork.enabled', 'true'], { cwd: repoB });
+  await waitUntil(() => existsSync(sockB) && existsSync(boardB), 'beta dynamic discovery');
+  const deskB = signer(repoB);
+  const sideB = success(await rpc(sockB, deskB.ticket('cowork_identity', { name: 'Beta Side' }))).self;
+  assert.equal(sideB.name, 'Beta Side');
+
+  // 3. Dynamically disable Beta -> watcher cleans up Beta's snapshot & socket while Alpha stays up.
+  execFileSync('git', ['config', '--local', 'pi-cowork.enabled', 'false'], { cwd: repoB });
+  await waitUntil(() => !existsSync(sockB) && !existsSync(boardB), 'beta detachment');
+  assert.equal(existsSync(sockA), true);
+  assert.equal(existsSync(boardA), true);
+
+  // 4. systemd SIGTERM preserves Alpha's binding.
+  child.kill('SIGTERM');
+  assert.deepEqual(await exited, [0, null]);
+  const oldState = process.env.PI_COWORK_STATE_DIR;
+  process.env.PI_COWORK_STATE_DIR = stateDir;
+  try {
+    const st = new HandoffStore(resolveChannel(repoA).rootDir, { readOnly: true });
+    try {
+      assert.equal(st.sessionSide(sideA.sessionId)?.id, sideA.id, 'watch-all systemd SIGTERM must preserve bindings');
+    } finally { st.close(); }
+  } finally {
+    if (oldState === undefined) delete process.env.PI_COWORK_STATE_DIR;
+    else process.env.PI_COWORK_STATE_DIR = oldState;
+  }
+});
+
+test('SSH side manages isolated task worktrees end-to-end, enforces same-repo path bounds, and resolves socket from linked worktrees', unix, async t => {
+  const f = fixture(t);
+  const origin = join(f.dir, 'origin.git');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', origin]);
+  f.git('remote', 'add', 'origin', origin);
+  f.git('push', '-q', '-u', 'origin', 'main');
+  await f.start();
+  const board = f.board();
+  const creator = resolveSideIdentity({ board, cwd: f.repo, sessionId: 'agy:creator', defaultName: 'Antigravity' });
+  const desktop = signer(f.repo);
+  const call = async (tool: string, input = {}) => success(await rpc(f.path, desktop.ticket(tool, input)));
+  const sshCli = resolve(import.meta.dirname, '../desktop-ssh-call.cjs');
+
+  const self = (await call('cowork_identity', { name: '执行侧' })).self;
+  assert.equal(self.capabilities.worktrees, true);
+
+  // Delegate a requiresIntegration=true code task to the SSH side.
+  const task = board.create({
+    to: self.id,
+    subject: 'Fix proxy bypass',
+    body: 'Implement in an isolated task worktree',
+    items: ['Patch code and commit'],
+    requiresIntegration: true,
+  }, creator.id);
+
+  // 1. select -> returns startCommit on origin/main.
+  const selected = await call('cowork_workspace', { action: 'select', tasks: [task.id] });
+  assert.equal(selected.decision, 'new');
+  assert.equal(selected.startCommit, f.git('rev-parse', 'HEAD'));
+
+  // 2. Reject relative paths and separate clones (even sharing the same origin URL).
+  const wt = join(f.dir, 'wt-task');
+  f.git('worktree', 'add', '-q', '-b', 'task/ssh-fix', wt, selected.startCommit);
+  failure(await rpc(f.path, desktop.ticket('cowork_workspace', { action: 'register', path: '../wt-task', tasks: [task.id] })), /absolute worktree path/);
+  const otherClone = join(f.dir, 'other-clone');
+  execFileSync('git', ['clone', '-q', origin, otherClone]);
+  execFileSync('git', ['switch', '-q', '-c', 'task/foreign'], { cwd: otherClone });
+  failure(await rpc(f.path, desktop.ticket('cowork_workspace', { action: 'register', path: otherClone, tasks: [task.id] })), /another repository or target/);
+
+  // 3. Register the linked worktree with its absolute path, commit inside it, and complete with workspaceId.
+  const registered = (await call('cowork_workspace', { action: 'register', path: wt, tasks: [task.id] })).workspace;
+  assert.equal(registered.owner, self.id);
+  assert.equal(registered.path, wt);
+  assert.equal(registered.branch, 'refs/heads/task/ssh-fix');
+  const continued = await call('cowork_workspace', { action: 'select', tasks: [task.id] });
+  assert.equal(continued.decision, 'continue');
+  assert.equal(continued.workspace.id, registered.id);
+
+  writeFileSync(join(wt, 'fix.txt'), 'bypass private ipv4\n');
+  execFileSync('git', ['add', 'fix.txt'], { cwd: wt });
+  execFileSync('git', ['-c', 'user.email=pi@example.invalid', '-c', 'user.name=Pi', 'commit', '-q', '-m', 'fix proxy'], { cwd: wt });
+  const tip = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: wt, encoding: 'utf8' }).trim();
+
+  await call('cowork_check', { id: task.id, item: 1, checked: true });
+  const done = await call('cowork_complete', { id: task.id, commit: tip, workspaceId: registered.id, summary: 'Implemented in linked worktree' });
+  assert.equal(done.task.state, 'completed');
+  assert.equal(done.delivery.tip, tip);
+  assert.equal(done.delivery.workspaceId, registered.id);
+  assert.notEqual(f.git('rev-parse', 'HEAD'), tip, 'main checkout must remain untouched');
+
+  // 4. desktop-ssh-call.cjs invoked from INSIDE the linked worktree resolves main repo socket via --git-common-dir (argv, stdin, and --file).
+  const runCli = (args: string[], stdinText?: string) => new Promise<string>((resolveOut, reject) => {
+    const child = execFile(process.execPath, [sshCli, ...args], { cwd: wt, encoding: 'utf8' }, (err, stdout, stderr) => {
+      if (err) reject(new Error(`${err.message}\n${stderr}`));
+      else resolveOut(stdout);
+    });
+    if (stdinText !== undefined) child.stdin?.end(stdinText);
+  });
+  const argvOut = await runCli([JSON.stringify(desktop.ticket('cowork_identity'))]);
+  assert.equal(JSON.parse(argvOut).ok, true);
+  const stdinOut = await runCli(['-'], JSON.stringify(desktop.ticket('cowork_identity')) + '\n');
+  assert.equal(JSON.parse(stdinOut).ok, true);
+  const ticketFile = join(f.dir, 'ticket.json');
+  writeFileSync(ticketFile, JSON.stringify(desktop.ticket('cowork_identity')) + '\n');
+  const fileOut = await runCli(['--file', ticketFile]);
+  assert.equal(JSON.parse(fileOut).ok, true);
+});
+
+test('SSH side configures integration policy, queues cowork_integrate via service IntegrationWorker, receives wakeup, and closes pushed code', unix, async t => {
+  const f = fixture(t);
+  const origin = join(f.dir, 'origin.git');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', origin]);
+  f.git('remote', 'add', 'origin', origin);
+  f.git('push', '-q', '-u', 'origin', 'main');
+  await f.start();
+  const board = f.board();
+  const creator = resolveSideIdentity({ board, cwd: f.repo, sessionId: 'agy:creator', defaultName: 'Antigravity' });
+  const desktop = signer(f.repo), stranger = signer(f.repo);
+  const call = async (tool: string, input = {}) => success(await rpc(f.path, desktop.ticket(tool, input)));
+
+  const self = (await call('cowork_identity', { name: '执行侧' })).self;
+  assert.equal(self.capabilities.integration, true);
+
+  const task = board.create({
+    to: self.id,
+    subject: 'Fix #1077 in SSH worktree',
+    body: 'Implement, integrate to origin/main, and close',
+    items: ['Add fix file and verify'],
+    requiresIntegration: true,
+  }, creator.id);
+
+  // Drain initial created event so we can verify the pushed integration wakeup cleanly.
+  await call('cowork_list', { activeOnly: true });
+  assert.equal(board.resumeStatus(self.id).pendingEvents, 0);
+
+  const selected = await call('cowork_workspace', { action: 'select', tasks: [task.id] });
+  const wt = join(f.dir, 'wt-1077');
+  f.git('worktree', 'add', '-q', '-b', 'task/ssh-1077', wt, selected.startCommit);
+  const registered = (await call('cowork_workspace', { action: 'register', path: wt, tasks: [task.id] })).workspace;
+
+  writeFileSync(join(wt, 'integrated.txt'), 'shipped from desktop ssh\n');
+  execFileSync('git', ['add', 'integrated.txt'], { cwd: wt });
+  execFileSync('git', ['-c', 'user.email=pi@example.invalid', '-c', 'user.name=Pi', 'commit', '-q', '-m', 'implement #1077'], { cwd: wt });
+  const tip = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: wt, encoding: 'utf8' }).trim();
+
+  await call('cowork_check', { id: task.id, item: 1, checked: true });
+  const completed = await call('cowork_complete', { id: task.id, commit: tip, workspaceId: registered.id, summary: 'Ready for integration' });
+  assert.equal(completed.task.state, 'completed');
+  const reviewedBase: string = completed.delivery.base;
+
+  // Configure integration policy over SSH.
+  const initialPolicy = await call('cowork_integration_policy', {});
+  assert.equal(initialPolicy.policy, null);
+  const checks = [{ command: process.execPath, args: ['-e', 'const fs=require("node:fs"); if(!fs.existsSync("integrated.txt")) process.exit(1);'] }];
+  const configured = await call('cowork_integration_policy', {
+    baseline: initialPolicy.remote,
+    checks,
+    note: 'Verified main baseline and integrated.txt check from Desktop SSH',
+  });
+  assert.ok(configured.policy.revision);
+
+  // Non-participant cannot integrate someone else's task.
+  success(await rpc(f.path, stranger.ticket('cowork_identity', { name: 'Stranger' })));
+  failure(await rpc(f.path, stranger.ticket('cowork_integrate', {
+    id: task.id, commit: tip, reviewedBase, checks, note: 'Unauthorized',
+  })), /not found or not visible/);
+
+  // Assignee (Desktop SSH) queues integration with task-specific extraChecks; service IntegrationWorker executes both policy and extra checks asynchronously.
+  const extraChecks = [{ command: process.execPath, args: ['-e', 'const fs=require("node:fs"); if(!fs.readFileSync("integrated.txt","utf8").includes("desktop ssh")) process.exit(2);'] }];
+  const queued = await call('cowork_integrate', {
+    id: task.id,
+    commit: tip,
+    reviewedBase,
+    checks,
+    extraChecks,
+    note: 'Reviewed diff and queued serial integration from Desktop SSH',
+  });
+  assert.ok(['queued', 'running', 'pushed'].includes(queued.job.state));
+  assert.deepEqual(queued.deliveryFiles, ['integrated.txt']);
+
+  // Wait for the SSH service's IntegrationWorker to merge, run checks, push to origin/main, and emit wakeup event.
+  const deadline = Date.now() + 15_000;
+  let pushedTask: any;
+  while (Date.now() < deadline) {
+    const current = board.read(task.id, self.id);
+    if (current.integration?.state === 'pushed' || current.integration?.state === 'blocked') {
+      pushedTask = current;
+      break;
+    }
+    await delay(50);
+  }
+  assert.equal(pushedTask?.integration?.state, 'pushed', pushedTask?.integration?.note);
+  assert.ok(pushedTask.integration.mainCommit);
+  assert.equal(pushedTask.integration.extraChecks?.length, 1);
+  assert.match(pushedTask.integration.note, /与 1 项任务定向合并后检查/);
+
+  // Integration completion emitted a resume event for the Desktop SSH side (for auto-resume wakeup).
+  const resumeAfterPush = board.resumeStatus(self.id);
+  assert(resumeAfterPush.pendingEvents >= 1, 'pushed integration should enqueue resume wakeup for SSH integrator');
+  assert.match(String(resumeAfterPush.pendingToken), /^[a-f0-9]{16}$/);
+
+  // Observing active list drains the integration resume event, and cowork_close verifies origin/main and closes cleanly.
+  const activeAfterPush = await call('cowork_list', { activeOnly: true });
+  const listed = activeAfterPush.tasks.find((row: any) => row.id === task.id);
+  assert.equal(listed?.integration?.state, 'pushed');
+  assert.equal(board.resumeStatus(self.id).pendingEvents, 0);
+
+  const closed = await call('cowork_close', { id: task.id, commit: tip, note: 'Verified pushed integration on origin/main' });
+  assert.equal(closed.task.state, 'closed');
+  assert.equal(board.read(task.id, creator.id).events.at(-1)?.data.reviewMode, 'self');
+  const remoteHead = execFileSync('git', ['--git-dir', origin, 'rev-parse', 'refs/heads/main'], { encoding: 'utf8' }).trim();
+  assert.equal(remoteHead, pushedTask.integration.mainCommit);
+});
+
+test('loopback TCP RPC validates serviceId handshake and signed ticket binding without weakening nonce replay protection', unix, async t => {
+  const f = fixture(t);
+  let mutations = 0;
+  const service = await startDesktopSshService(f.repo, { onMutated: () => { mutations += 1; } });
+  t.after(async () => { await service.close(); });
+  assert.ok(service.rpc, 'loopback TCP RPC should be enabled by default');
+  assert.equal(await ssh.pingRemoteRpc(service.rpc), true);
+  assert.equal(await ssh.pingRemoteRpc({ port: service.rpc.port, id: '0'.repeat(32) }), false);
+
+  const desktop = signer(f.repo);
+  // Missing or wrong serviceId on TCP must be rejected without consuming the nonce.
+  const missingServiceId = desktop.ticket('cowork_identity', { bind: true, name: 'Loopback Side' });
+  const rejectedMissing = await ssh.callRemoteRpc(service.rpc, missingServiceId);
+  assert.equal(rejectedMissing.ok, false);
+  assert.equal(rejectedMissing.transportError, true);
+
+  const wrongServiceId = desktop.ticket('cowork_identity', { bind: true, name: 'Loopback Side' }, { serviceId: '0'.repeat(32) });
+  const rejectedWrong = await ssh.callRemoteRpc(service.rpc, wrongServiceId);
+  assert.equal(rejectedWrong.ok, false);
+  assert.equal(rejectedWrong.transportError, true);
+  assert.equal(mutations, 0);
+
+  // Valid signed serviceId succeeds, invokes onMutated synchronously, and prevents replay.
+  const validTicket = desktop.ticket('cowork_identity', { bind: true, name: 'Loopback Side' }, { serviceId: service.rpc.id });
+  const bound = await ssh.callRemoteRpc(service.rpc, validTicket);
+  assert.equal(bound.ok, true, bound.error);
+  assert.equal(bound.result.self.name, 'Loopback Side');
+  assert.equal(mutations, 1);
+
+  const replayed = await ssh.callRemoteRpc(service.rpc, validTicket);
+  assert.equal(replayed.ok, false);
+  assert.equal(replayed.transportError, false);
+  assert.match(replayed.error, /already used/);
+  assert.equal(mutations, 1);
 });

@@ -42,7 +42,12 @@ export function modelTask(task: HandoffTask | TaskSummary) {
     block: task.block, backgroundResult, lastReply: task.lastReply, commit: task.commit,
     ...(task.artifactRef ? { artifactRef: task.artifactRef } : {}),
     requiresIntegration: task.requiresIntegration,
-    integration: task.integration ? { state: task.integration.state, jobId: task.integration.jobId, mainCommit: task.integration.mainCommit } : null,
+    integration: task.integration ? {
+      state: task.integration.state,
+      jobId: task.integration.jobId,
+      mainCommit: task.integration.mainCommit,
+      ...(task.integration.extraChecks?.length ? { extraChecksCount: task.integration.extraChecks.length } : {}),
+    } : null,
   };
 }
 
@@ -120,12 +125,12 @@ export function describeSideClient(side: Pick<Side, "id" | "sessionId">): SideCl
       clientShortTag: "Desktop",
       sessionLabel: isSsh ? "Desktop(SSH) 会话" : "Desktop 会话",
       sessionTag,
-      supportsAutoResume: false,
-      wakeMode: "manual",
+      supportsAutoResume: true,
+      wakeMode: "auto",
       capabilities: {
-        autoResume: false,
-        worktrees: !isSsh,
-        integration: !isSsh,
+        autoResume: true,
+        worktrees: true,
+        integration: true,
         blocking: true,
         sshBridge: isSsh,
       },
@@ -150,8 +155,10 @@ function sideIdPrefixFor(kind: SideClientKind): string {
   return "pi_";
 }
 
-export function resolveSideIdentity(options: {
-  board: HandoffStore;
+export const UNBOUND_SIDE_ERROR = '当前会话尚未绑定/注册为 CoWork 侧（普通会话不参与 CoWork）。仅在用户明确要求加入 CoWork 时，请先调用 cowork_identity({ bind: true, name?: "..." })（或 /cowork bind / /cowork name <名称> / 看板绑定按钮）完成绑定后再操作。';
+
+export function buildSideDraft(options: {
+  board?: HandoffStore;
   cwd: string;
   sessionId: string;
   sessionName?: string;
@@ -161,7 +168,7 @@ export function resolveSideIdentity(options: {
   pid?: number;
 }): Side {
   const { board, cwd, sessionId } = options;
-  const known = board.sessionSide(sessionId) ?? board.historicalSessionSide(sessionId);
+  const known = board ? (board.sessionSide(sessionId) ?? board.historicalSessionSide(sessionId)) : undefined;
   if (known?.removedAt) return known;
   const clientKind: SideClientKind = options.clientKind
     ?? (options.seedPrefix === "agy:" || sessionId.startsWith("agy:")
@@ -174,7 +181,7 @@ export function resolveSideIdentity(options: {
   let branch = "not-a-git-worktree";
   try { branch = runGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]); } catch {}
   const pid = options.pid ?? process.pid;
-  const side: Side = {
+  return {
     id,
     sessionId,
     pid,
@@ -182,7 +189,35 @@ export function resolveSideIdentity(options: {
     branch,
     name: known?.name || process.env.PI_COWORK_NAME?.trim() || options.sessionName?.trim() || options.defaultName || `Pi ${pid}`,
   };
-  board.register(side);
+}
+
+export function findBoundSide(
+  board: HandoffStore,
+  sessionId: string,
+  options?: { allowReattachReleased?: boolean },
+): Side | undefined {
+  const bound = board.sessionSide(sessionId);
+  if (bound) return bound;
+  if (options?.allowReattachReleased) {
+    const historical = board.historicalSessionSide(sessionId);
+    if (historical && !historical.removedAt) return historical;
+  }
+  return undefined;
+}
+
+export function resolveSideIdentity(options: {
+  board: HandoffStore;
+  cwd: string;
+  sessionId: string;
+  sessionName?: string;
+  defaultName?: string;
+  seedPrefix?: string;
+  clientKind?: SideClientKind;
+  pid?: number;
+}): Side {
+  const side = buildSideDraft(options);
+  if (side.removedAt) return side;
+  options.board.register(side);
   return side;
 }
 
@@ -231,9 +266,14 @@ export async function runWorkspaceAudit(options: {
 
 export interface CoworkToolContext {
   cwd: string;
-  channel: ChannelInfo;
+  channel?: ChannelInfo;
+  getChannel?: () => ChannelInfo | undefined;
   board: () => HandoffStore;
+  peekBoard?: () => HandoffStore | undefined;
   identity: () => Side;
+  peekIdentity?: () => Side | undefined;
+  bindIdentity?: (options?: { name?: string }) => Side;
+  draftIdentity?: () => Side;
   mode?: string;
   sessionId?: string;
   notify?: (message: string, level: "info" | "warning" | "error") => void;
@@ -253,60 +293,97 @@ export interface CoworkToolSpec {
 
 const idSchema = Type.Integer({ minimum: 1 });
 
+function withSideClient(side: Side) {
+  const meta = describeSideClient(side);
+  return {
+    ...side,
+    clientKind: meta.clientKind,
+    clientLabel: meta.clientLabel,
+    sessionTag: meta.sessionTag,
+    supportsAutoResume: meta.supportsAutoResume,
+    wakeMode: meta.wakeMode,
+    capabilities: meta.capabilities,
+  };
+}
+
 export function createCoworkTools(): CoworkToolSpec[] {
   return [
     {
-      name: "cowork_identity", label: "Name this CoWork side",
-      description: "Read or set this side's display name. Does not transfer tasks (use cowork_takeover for a stopped side).",
-      parameters: Type.Object({ name: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })) }),
+      name: "cowork_identity", label: "Bind or name this CoWork side",
+      description: "Inspect this session's CoWork binding, or explicitly bind/register and name this session as a CoWork side when the user asks (pass bind=true and/or name). Without bind=true or name on an unbound session, reads status without registering a side. Does not transfer tasks (use cowork_takeover for a stopped side).",
+      parameters: Type.Object({
+        name: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
+        bind: Type.Optional(Type.Boolean({ description: "Set true to explicitly bind/register this session as a CoWork side when requested by the user (implied when name is set)." })),
+      }),
       async execute(input, rt) {
-        const self = rt.identity();
+        const wantsBind = input.bind === true || input.name !== undefined;
+        let trimmedName: string | undefined;
         if (input.name !== undefined) {
           const name = input.name.trim();
           if (!name || /[\x00-\x1f\x7f]/.test(name)) throw new Error("Side name cannot be empty or contain control characters");
-          self.name = name; rt.board().register(self);
+          trimmedName = name;
         }
-        const meta = describeSideClient(self);
+        if (!wantsBind) {
+          const existing = rt.peekIdentity ? rt.peekIdentity() : rt.identity();
+          const channel = rt.getChannel?.() ?? rt.channel ?? null;
+          if (!existing) {
+            return toolResult({
+              bound: false,
+              self: null,
+              channel,
+              hint: "当前会话尚未绑定/注册为 CoWork 侧。仅当用户明确要求加入 CoWork 时，调用 cowork_identity({ bind: true, name?: \"...\" }) 完成绑定。",
+            });
+          }
+          return toolResult({
+            bound: !existing.removedAt,
+            ...(existing.removedAt ? { archived: true } : {}),
+            self: withSideClient(existing),
+            channel,
+          });
+        }
+        const self = rt.bindIdentity ? rt.bindIdentity({ name: trimmedName }) : rt.identity();
+        const board = rt.board();
+        requireActiveSide(board, self);
+        if (trimmedName !== undefined && self.name !== trimmedName) {
+          self.name = trimmedName;
+          board.register(self);
+        }
         return toolResult({
-          self: {
-            ...self,
-            clientKind: meta.clientKind,
-            clientLabel: meta.clientLabel,
-            sessionTag: meta.sessionTag,
-            supportsAutoResume: meta.supportsAutoResume,
-            wakeMode: meta.wakeMode,
-            capabilities: meta.capabilities,
-          },
-          channel: rt.channel,
+          bound: true,
+          self: withSideClient(self),
+          channel: rt.getChannel?.() ?? rt.channel ?? null,
         });
       },
     },
     {
       name: "cowork_sides", label: "List project CoWork sides",
-      description: "List project sides with availability (available/paused/offline/archived), supportsAutoResume, and capabilities. Defaults to scope=current; pass scope=history or all for historical/archived sides. Do not delegate to paused or archived sides; note that sides with supportsAutoResume=false require manual /cowork resume.",
+      description: "List project sides with availability (available/paused/offline/archived), supportsAutoResume, and capabilities. Does not auto-register an unbound session. Defaults to scope=current; pass scope=history or all for historical/archived sides. Do not delegate to paused or archived sides; note that sides with supportsAutoResume=false require manual /cowork resume.",
       parameters: Type.Object({ query: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })), after: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })), scope: Type.Optional(Type.Union([Type.Literal("current"), Type.Literal("history"), Type.Literal("all")])) }),
       async execute(input, rt) {
-        const self = rt.identity(), board = rt.board();
+        const self = rt.peekIdentity ? rt.peekIdentity() : rt.identity();
+        const board = rt.peekBoard ? rt.peekBoard() : rt.board();
+        if (!board) {
+          return toolResult({
+            bound: false,
+            self: null,
+            scope: input.scope ?? "current",
+            currentTotal: 0,
+            historyTotal: 0,
+            sides: [],
+            nextAfter: null,
+            total: 0,
+            matched: 0,
+          });
+        }
         const page = board.sidePage(input);
-        const withClient = (s: Side) => {
-          const meta = describeSideClient(s);
-          return {
-            ...s,
-            clientKind: meta.clientKind,
-            clientLabel: meta.clientLabel,
-            sessionTag: meta.sessionTag,
-            supportsAutoResume: meta.supportsAutoResume,
-            wakeMode: meta.wakeMode,
-            capabilities: meta.capabilities,
-          };
-        };
         return toolResult({
-          self: withClient(self),
+          bound: Boolean(self && !self.removedAt),
+          self: self ? withSideClient(self) : null,
           scope: input.scope ?? "current",
           currentTotal: board.sidePage({ scope: "current", query: input.query, limit: 1 }).total,
           historyTotal: board.sidePage({ scope: "history", query: input.query, limit: 1 }).total,
           ...page,
-          sides: page.sides.map(withClient),
+          sides: page.sides.map(withSideClient),
         });
       },
     },
@@ -319,10 +396,15 @@ export function createCoworkTools(): CoworkToolSpec[] {
         reason: Type.String({ minLength: 1, maxLength: 2000 }),
       }),
       async execute(input, rt) {
-        const board = rt.board();
-        const self = board.takeover(rt.identity(), input.from, input.expectedSessionId, input.reason);
+        const board = rt.peekBoard ? rt.peekBoard() : rt.board();
+        if (!board) throw new Error("Target side not found; use an id from cowork_sides");
+        const existing = rt.peekIdentity ? rt.peekIdentity() : rt.identity();
+        const actor = existing ?? rt.draftIdentity?.() ?? rt.bindIdentity?.() ?? rt.identity();
+        const self = board.takeover(actor, input.from, input.expectedSessionId, input.reason, {
+          autoRegisterTempActor: !existing,
+        });
         rt.onResumeStart?.(self);
-        return toolResult({ self, ...board.status(self.id), channel: rt.channel });
+        return toolResult({ self, ...board.status(self.id), channel: rt.getChannel?.() ?? rt.channel ?? null });
       },
     },
     {
@@ -607,7 +689,7 @@ export function createCoworkTools(): CoworkToolSpec[] {
     },
     {
       name: "cowork_integration_policy", label: "Approve project integration checks",
-      description: "Read or approve the project's integration baseline (remote main commit) and checks list (mark pure test steps testOnly=true for directRelease). Refuses updates while jobs are queued/running.",
+      description: "Read or approve the project's integration baseline (remote main commit) and project-wide fast checks (cover active code subsystems rather than only docs/frontend; mark pure test steps testOnly=true for directRelease). Refuses updates while jobs are queued/running.",
       parameters: Type.Object({ baseline: Type.Optional(Type.String()), checks: Type.Optional(Type.Array(Type.Object({ command: Type.String(), args: Type.Array(Type.String()), testOnly: Type.Optional(Type.Boolean({ description: "Mark standalone tests eligible for explicit user directRelease." })) }), { minItems: 1, maxItems: 10 })), note: Type.Optional(Type.String()) }),
       async execute(input, rt) {
         const board = rt.board(), actor = rt.identity().id, ledger = new WorkspaceLedger(board), target = integrationRepository(rt.cwd);
@@ -621,10 +703,11 @@ export function createCoworkTools(): CoworkToolSpec[] {
     },
     {
       name: "cowork_integrate", label: "Queue reviewed code for main integration", rendersTasks: true,
-      description: "After reviewing reviewedBase..commit, reuse existing project merge/push authorization to queue asynchronous serial merge, checks, and push to origin/main. Pass full approved checks (plus directRelease only on explicit user ship-without-tests instruction). Use retry=true only after fixing a blocked job; wait for integration event then cowork_close.",
+      description: "After reviewing reviewedBase..commit, reuse existing project merge/push authorization to queue asynchronous serial merge, checks, and push to origin/main. Pass full approved project checks; when policy checks do not cover the modified subsystem/tests, also pass task-specific extraChecks to run in the merged origin/main worktree before push (never rely solely on assignee complete summaries). Use directRelease only on explicit user ship-without-tests instruction; retry=true only after fixing a blocked job; wait for integration event then cowork_close.",
       parameters: Type.Object({ id: idSchema, commit: Type.String({ minLength: 7, maxLength: 64 }),
         reviewedBase: Type.String({ minLength: 7, maxLength: 64 }), note: Type.String({ minLength: 1, maxLength: 4000 }),
         checks: Type.Array(Type.Object({ command: Type.String({ minLength: 1, maxLength: 512 }), args: Type.Array(Type.String({ maxLength: 4096 }), { maxItems: 100 }), testOnly: Type.Optional(Type.Boolean()) }), { minItems: 1, maxItems: 10 }),
+        extraChecks: Type.Optional(Type.Array(Type.Object({ command: Type.String({ minLength: 1, maxLength: 512 }), args: Type.Array(Type.String({ maxLength: 4096 }), { maxItems: 100 }) }), { minItems: 1, maxItems: 5, description: "Optional task-specific post-merge checks executed after project policy checks in the isolated merged origin/main worktree before push (never skipped by directRelease)." })),
         directRelease: Type.Optional(Type.Object({
           userRequest: Type.String({ minLength: 1, maxLength: 1000, description: "Quote the user's explicit instruction to ship directly without tests." }),
           skipTests: Type.Array(Type.Integer({ minimum: 1, maximum: 10 }), { minItems: 1, maxItems: 10, uniqueItems: true, description: "1-based indices of testOnly commands to skip." }),
@@ -644,9 +727,24 @@ export function createCoworkTools(): CoworkToolSpec[] {
             const job = queue.enqueue({ taskId: input.id, actor, commit: delivered, reviewedBase: base,
               repo: repository.repo, remoteFingerprint: repository.fingerprint, targetKey: repository.targetKey,
               deliveryId: task.deliveryId, policyRevision: policy.revision, approvedCommits,
-              checks: input.checks, directRelease: input.directRelease, note: input.note, retry: input.retry });
+              checks: input.checks, extraChecks: input.extraChecks, directRelease: input.directRelease, note: input.note, retry: input.retry });
             rt.onIntegrationStart?.();
-            return toolResult({ job, task: board.read(input.id, actor) });
+            const rawFiles = task.delivery?.files;
+            const deliveryFiles: string[] | undefined = rawFiles?.length ? (() => {
+              const paths: string[] = [];
+              for (let i = 0; i < rawFiles.length; ) {
+                const token = rawFiles[i];
+                if (/^[RC]\d*$/.test(token) && i + 2 < rawFiles.length) { paths.push(rawFiles[i + 2]); i += 3; }
+                else if (/^[AMDTUXB]$/.test(token) && i + 1 < rawFiles.length) { paths.push(rawFiles[i + 1]); i += 2; }
+                else { paths.push(token); i += 1; }
+              }
+              return paths;
+            })() : undefined;
+            return toolResult({
+              job,
+              task: board.read(input.id, actor),
+              ...(deliveryFiles ? { deliveryFiles: deliveryFiles.slice(0, 50), deliveryFileCount: deliveryFiles.length } : {}),
+            });
           } finally { queue.close(); }
         } finally { ledger.close(); }
       },

@@ -1,10 +1,14 @@
-import { buildCoworkRuntimeRules, COWORK_HOST_ADAPTERS } from "../instructions.ts";
+import { buildCoworkRuntimeRules, buildCoworkUnboundNotice, COWORK_HOST_ADAPTERS } from "../instructions.ts";
 import type { Side } from "../types.ts";
 import type { ChannelInfo } from "../channel.ts";
 
 export const COWORK_AGY_SUPPLEMENT = COWORK_HOST_ADAPTERS.antigravity;
 
 export const COWORK_AGY_RUNTIME_RULES = buildCoworkRuntimeRules("antigravity");
+
+export function buildAgyUnboundStartupMessage(): string {
+  return buildCoworkUnboundNotice("antigravity");
+}
 
 export function buildAgySessionStartupMessage(
   side: Side,

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   buildCoworkRuntimeRules,
+  buildCoworkUnboundNotice,
   COWORK_CORE_RULES,
   COWORK_HOST_ADAPTERS,
   COWORK_RULES,
@@ -73,7 +74,20 @@ test("tiered prompt design stays compact, deduplicates AGENTS.md, and isolates h
   assert.match(deskLocal, /\/cowork resume/);
   assert.match(deskSsh, /签名命令/);
   assert.match(deskSsh, /cowork_block/);
-  assert.match(deskSsh, /不开放.*cowork_workspace/);
+  assert.match(deskSsh, /cowork_workspace/);
+  assert.match(deskSsh, /cowork_integration_policy/);
+  assert.match(deskSsh, /cowork_integrate/);
+  assert.doesNotMatch(deskSsh, /不开放.*cowork_integrate/);
+  assert.match(deskSsh, /不开放.*cowork_takeover.*cowork_remove_side/);
+
+  // Unbound notice is compact across all 4 hosts and suppresses unsolicited cowork_list calls.
+  for (const host of ["pi", "antigravity", "desktop-local", "desktop-ssh"] as const) {
+    const notice = buildCoworkUnboundNotice(host);
+    assert(notice.length < 300, `Expected compact unbound notice for ${host}, got ${notice.length}`);
+    assert.match(notice, /普通会话（未绑定协作侧）/);
+    assert.match(notice, /cowork_identity\(\{ bind: true/);
+  }
+  assert.match(buildCoworkUnboundNotice("desktop-ssh"), /签名命令/);
 });
 
 test("core rules preserve essential security, convergence, approval, and non-code delivery invariants", () => {
@@ -83,6 +97,8 @@ test("core rules preserve essential security, convergence, approval, and non-cod
     /不把摘要当正文/,
     /不为假想风险加兼容层或测试矩阵/,
     /已核实且代码\/输入\/环境未变的证据直接复用/,
+    /他侧 `complete` 摘要仅为交付声明/,
+    /extraChecks/,
     /严禁向用户逐单索取“批准继续”/,
     /supportsAutoResume=false/,
     /artifactRef/,

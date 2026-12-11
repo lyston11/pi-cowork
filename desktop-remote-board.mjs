@@ -1,8 +1,8 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
-  readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
+  closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
+  readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { isAbsolute, join } from 'node:path';
@@ -20,6 +20,8 @@ const watchedRuntimeFiles = [
   'desktop/runtime/board.cjs',
   'desktop-ssh-service.ts',
   'desktop-ssh-session.cjs',
+  'integration.ts',
+  'integration-store.ts',
   'tools.ts',
   'store.ts',
   'board-side-actions.ts',
@@ -51,6 +53,10 @@ export function serializeBoard(source) {
   const board = { status: source.status, tasks: [], sides: [], branches: [], truncated: !!source.truncated };
   if (source.interactive === true) board.interactive = true;
   if (source.interactive === true && source.manageSides === true) board.manageSides = true;
+  if (source.interactive === true && source.rpc && Number.isSafeInteger(source.rpc.port) && source.rpc.port >= 1 && source.rpc.port <= 65535 &&
+      typeof source.rpc.id === 'string' && /^[a-f0-9]{32}$/.test(source.rpc.id)) {
+    board.rpc = { port: source.rpc.port, id: source.rpc.id };
+  }
   const envelope = { schema: 1, generatedAt: new Date().toISOString(), board };
   function text(value, limit = 256) {
     if (typeof value !== 'string') return '';
@@ -74,7 +80,9 @@ export function serializeBoard(source) {
       ...(s.clientKind && { clientKind: text(s.clientKind, 32), clientLabel: text(s.clientLabel, 48), current: !!s.current, alive: !!s.alive,
         archived: !!s.archived, routingPaused: !!s.routingPaused, autoResumeEnabled: !!s.autoResumeEnabled,
         openTasks: count(s.openTasks), totalTasks: count(s.totalTasks), workspaces: count(s.workspaces),
-        pendingEvents: count(s.pendingEvents), ...(s.reason && { reason: text(s.reason, 512) }),
+        pendingEvents: count(s.pendingEvents),
+        ...(typeof s.pendingToken === 'string' && /^[a-f0-9]{16}$/.test(s.pendingToken) && { pendingToken: s.pendingToken }),
+        ...(s.reason && { reason: text(s.reason, 512) }),
         ...(s.conversationTitle && { conversationTitle: text(s.conversationTitle, 256) }),
         ...(board.manageSides && /^pi_[a-f0-9]{24}$/.test(s.sshBinding) && { sshBinding: s.sshBinding }),
         ...(board.manageSides && typeof s.version === 'string' && /^[a-f0-9]{64}$/.test(s.version) && { version: s.version }) }) });
@@ -215,6 +223,14 @@ function previousReceipt(target, gitDir) {
   throw new Error(`Refusing unexpected existing ${filename}`);
 }
 
+// Bootstrap checks ownership before starting a detached service. Keep this
+// read-only: a foreign snapshot must not enable a repository or leave a daemon.
+export function assertPublishTarget(root) {
+  const gitDir = git(root, ['rev-parse', '--absolute-git-dir']);
+  previousReceipt(join(root, filename), gitDir);
+  untracked(root);
+}
+
 function publish(root, service) {
   const target = join(root, filename);
   const gitDir = git(root, ['rev-parse', '--absolute-git-dir']);
@@ -234,7 +250,7 @@ function publish(root, service) {
   const board = readBoard(root, '');
   if (board.status === 'disabled') { removePrevious(); return; }
   const data = serializeBoard({ ...board, interactive: !!service, manageSides: !!service, manageBranches: !!service,
-    branchPreviews: service?.branchPreviews() });
+    rpc: service?.rpc, branchPreviews: service?.branchPreviews() });
   // Usually stage inside Git metadata. A linked worktree on another volume
   // needs same-volume staging for rename; ignore its entire private temp dir.
   const crossDevice = statSync(root).dev !== statSync(gitDir).dev;
@@ -265,27 +281,225 @@ function publish(root, service) {
   }
 }
 
+async function discoverEnabledRepos(scanDirs) {
+  const candidates = new Set();
+  try {
+    const { listKnownChannels } = await import('./agy/board-state.ts');
+    for (const ch of listKnownChannels()) {
+      if (ch.repoPath && existsSync(ch.repoPath)) candidates.add(ch.repoPath);
+    }
+  } catch { /* Channels registry may not exist yet. */ }
+  for (const dir of scanDirs) {
+    try {
+      if (!existsSync(dir)) continue;
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+        if (entry.name.startsWith('.')) continue;
+        const full = join(dir, entry.name);
+        if (existsSync(join(full, '.git'))) candidates.add(full);
+      }
+    } catch { /* Skip unreadable scan directory. */ }
+  }
+  const roots = new Set();
+  for (const candidate of candidates) {
+    try {
+      const root = checkedRoot(candidate);
+      if (enabled(root)) roots.add(root);
+    } catch { /* Skip non-repo, disabled, or replaced path. */ }
+  }
+  return [...roots].sort();
+}
+
 async function main(args) {
-  const interact = args[0] === '--interact';
-  if (interact) args = args.slice(1);
-  const watch = args[0] === '--watch';
-  if ((interact && !watch) || args.length !== (watch ? 2 : 1)) throw new Error('Usage: node desktop-remote-board.mjs [--watch | --interact --watch] /absolute/repo');
+  let interact = false;
+  let watch = false;
+  let watchAll = false;
+  const scanDirs = [];
+  const positional = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--interact') interact = true;
+    else if (arg === '--watch') watch = true;
+    else if (arg === '--watch-all') watchAll = true;
+    else if (arg === '--scan') {
+      const dir = args[++i];
+      if (!dir || !isAbsolute(dir)) throw new Error('--scan requires an absolute directory path');
+      scanDirs.push(realpathSync(dir));
+    } else if (arg.startsWith('--scan=')) {
+      const dir = arg.slice(7);
+      if (!dir || !isAbsolute(dir)) throw new Error('--scan requires an absolute directory path');
+      scanDirs.push(realpathSync(dir));
+    } else {
+      positional.push(arg);
+    }
+  }
+  if (watch && watchAll) throw new Error('Cannot combine --watch and --watch-all');
+  if (watchAll && positional.length > 0) throw new Error('Usage: node desktop-remote-board.mjs [--interact] --watch-all [--scan /abs/projects]');
+  if (!watchAll && ((interact && !watch) || positional.length !== 1)) {
+    throw new Error('Usage: node desktop-remote-board.mjs [--watch | --interact --watch] /absolute/repo | [--interact] --watch-all [--scan /abs/projects]');
+  }
+
+  const initialStamp = runtimeCodeStamp();
+  const managedBySystemd = Boolean(process.env.INVOCATION_ID);
+  const autoReloadOnChange = managedBySystemd || process.env.PI_COWORK_RELOAD_ON_CHANGE === '1';
+  const preserveOnTerm = managedBySystemd || process.env.PI_COWORK_PRESERVE_BINDINGS === '1';
+
+  if (watchAll) {
+    // Clear inherited Git hooks environment variables before scanning repos.
+    for (const key of Object.keys(process.env)) {
+      if (key === 'GIT_DIR' || key === 'GIT_WORK_TREE' || key === 'GIT_INDEX_FILE' || key === 'GIT_COMMON_DIR') delete process.env[key];
+    }
+    const sshModule = interact ? await import('./desktop-ssh-service.ts') : undefined;
+    const managed = new Map(); // root -> { root, original, service }
+    const busyLogged = new Set();
+    let stopping = false;
+    let ticking = false;
+    let timer;
+
+    const detachRepo = async (root, preserveBindings) => {
+      const entry = managed.get(root);
+      if (!entry) return;
+      managed.delete(root);
+      try { await entry.service?.close({ preserveBindings }); }
+      catch (error) { console.error(`Close failed for ${root}: ${error.message}`); }
+    };
+
+    const shutdown = (preserveBindings, exitCode = 0) => {
+      if (stopping) return;
+      stopping = true;
+      if (timer) clearInterval(timer);
+      if (exitCode) process.exitCode = exitCode;
+      const entries = [...managed.values()];
+      managed.clear();
+      Promise.allSettled(entries.map(entry => entry.service?.close({ preserveBindings })))
+        .then(results => {
+          for (const r of results) {
+            if (r.status === 'rejected') {
+              console.error(r.reason?.message || String(r.reason));
+              if (!exitCode) process.exitCode = 1;
+            }
+          }
+        });
+    };
+
+    const tick = async () => {
+      if (stopping || ticking) return;
+      ticking = true;
+      try {
+        if (autoReloadOnChange) {
+          const currentStamp = runtimeCodeStamp();
+          if (currentStamp !== initialStamp && lstatSync(join(import.meta.dirname, 'desktop/runtime/board.cjs'), { throwIfNoEntry: false })) {
+            console.error('CoWork board publisher code updated on disk; restarting while preserving SSH bindings');
+            shutdown(true, 75);
+            return;
+          }
+        }
+        const discovered = new Set(await discoverEnabledRepos(scanDirs));
+
+        // Detach repos that were disabled, removed, or replaced.
+        for (const [root, entry] of [...managed.entries()]) {
+          if (stopping) return;
+          let stillValid = discovered.has(root);
+          if (stillValid) {
+            try {
+              const current = lstatSync(root, { bigint: true });
+              if (current.dev !== entry.original.dev || current.ino !== entry.original.ino || checkedRoot(root) !== root || !enabled(root)) {
+                stillValid = false;
+              }
+            } catch {
+              stillValid = false;
+            }
+          }
+          if (!stillValid) {
+            try { if (existsSync(root)) publish(root); } catch {}
+            await detachRepo(root, false);
+            busyLogged.delete(root);
+          }
+        }
+
+        // Attach newly discovered enabled repos.
+        for (const root of discovered) {
+          if (stopping || managed.has(root)) continue;
+          try {
+            const original = statSync(root, { bigint: true });
+            let serviceRef;
+            const service = sshModule
+              ? await sshModule.startDesktopSshService(root, {
+                  onMutated: () => {
+                    if (!stopping && serviceRef && managed.get(root)?.service === serviceRef) {
+                      try { publish(root, serviceRef); } catch {}
+                    }
+                  },
+                })
+              : undefined;
+            serviceRef = service;
+            if (stopping) {
+              await service?.close({ preserveBindings: preserveOnTerm });
+              return;
+            }
+            managed.set(root, { root, original, service });
+            busyLogged.delete(root);
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            if (msg.includes('already listening')) {
+              if (!busyLogged.has(root)) {
+                busyLogged.add(root);
+                console.error(`Skipping ${root}: another board SSH publisher is already listening`);
+              }
+            } else {
+              console.error(`Failed to attach ${root}: ${msg}`);
+            }
+          }
+        }
+
+        // Refresh board snapshot for every managed repo independently.
+        for (const [root, entry] of [...managed.entries()]) {
+          if (stopping) return;
+          try {
+            publish(root, entry.service);
+          } catch (error) {
+            console.error(`Board refresh failed (${root}): ${error.message}`);
+          }
+        }
+      } finally {
+        ticking = false;
+      }
+    };
+
+    timer = setInterval(() => { void tick(); }, refreshMs);
+    process.once('SIGINT', () => shutdown(false, 0));
+    process.once('SIGTERM', () => shutdown(preserveOnTerm, 0));
+    process.once('SIGHUP', () => shutdown(true, 75));
+    await tick();
+    return;
+  }
+
   // In particular, an invocation from a hook must not use the hook's index or
   // another project's GIT_DIR. The bundled reader spawns its own Git commands.
-  const path = args.at(-1);
+  const path = positional[0];
   if (!isAbsolute(path)) throw new Error('Provide an absolute Git worktree root');
   for (const key of git(path, ['rev-parse', '--local-env-vars']).split('\n')) delete process.env[key];
   const root = checkedRoot(path);
   if (!watch) return publish(root);
   const original = statSync(root, { bigint: true });
-  const initialStamp = runtimeCodeStamp();
-  const autoReloadOnChange = Boolean(process.env.INVOCATION_ID) || process.env.PI_COWORK_RELOAD_ON_CHANGE === '1';
-  const service = interact ? await (await import('./desktop-ssh-service.ts')).startDesktopSshService(root) : undefined;
+  let singleStopping = false;
+  let singleServiceRef;
+  const service = interact
+    ? await (await import('./desktop-ssh-service.ts')).startDesktopSshService(root, {
+        onMutated: () => {
+          if (!singleStopping && singleServiceRef) {
+            try { publish(root, singleServiceRef); } catch {}
+          }
+        },
+      })
+    : undefined;
+  singleServiceRef = service;
   let stopping = false;
   let timer;
   const shutdown = (preserveBindings, exitCode = 0) => {
     if (stopping) return;
     stopping = true;
+    singleStopping = true;
     if (timer) clearInterval(timer);
     if (exitCode) process.exitCode = exitCode;
     service?.close({ preserveBindings }).catch(error => { console.error(error.message); process.exitCode = 1; });
@@ -309,7 +523,8 @@ async function main(args) {
     } catch (error) { console.error(`Board refresh failed: ${error.message}`); }
   };
   timer = setInterval(tick, refreshMs);
-  for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => shutdown(false, 0));
+  process.once('SIGINT', () => shutdown(false, 0));
+  process.once('SIGTERM', () => shutdown(preserveOnTerm, 0));
   process.once('SIGHUP', () => shutdown(true, 75));
   tick();
 }

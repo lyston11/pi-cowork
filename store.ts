@@ -701,6 +701,40 @@ export class HandoffStore {
     });
   }
 
+  private pendingActionEvents(actor: string): { taskId: number; kind: string; source: string }[] {
+    const pending: { taskId: number; kind: string; source: string }[] = [];
+    for (const row of this.actionRows('active', 'a.owner=? OR t.assignee=?', actor, actor)) {
+      const event = this.actionEvent(row, actor);
+      if (!event) continue;
+      if (!this.db.prepare('SELECT 1 FROM handoff_resume_events WHERE source=?').get(event.source)) {
+        pending.push({ taskId: Number(row.task_id), kind: event.kind, source: event.source });
+      }
+    }
+    return pending;
+  }
+
+  prepareObservedResume(actor: string): number {
+    return this.transaction(() => {
+      if (this.isSideArchived(actor)) return 0;
+      const state = this.db.prepare("SELECT ack_seq FROM handoff_resume_state WHERE side_id=?").get(actor) as { ack_seq?: number } | undefined;
+      this.enqueueActionResume(actor, Number(state?.ack_seq ?? 0));
+      return Number(this.db.prepare("SELECT COALESCE(MAX(seq),0) AS seq FROM handoff_resume_events WHERE recipient=?").get(actor)!.seq);
+    });
+  }
+
+  acknowledgeObservedResume(actor: string, throughSeq: number): void {
+    if (!Number.isSafeInteger(throughSeq) || throughSeq <= 0) return;
+    this.transaction(() => {
+      if (this.isSideArchived(actor)) return;
+      this.db.prepare("INSERT OR IGNORE INTO handoff_resume_state(side_id) VALUES(?)").run(actor);
+      const max = Number(this.db.prepare("SELECT COALESCE(MAX(seq),0) AS seq FROM handoff_resume_events WHERE recipient=?").get(actor)!.seq);
+      const bounded = Math.min(throughSeq, max);
+      if (bounded > 0) {
+        this.db.prepare("UPDATE handoff_resume_state SET ack_seq=MAX(ack_seq,?) WHERE side_id=?").run(bounded, actor);
+      }
+    });
+  }
+
   // Materialize action messages only for the consuming upgraded Pi. A peer on
   // an older version must not acknowledge an event it does not know how to use.
   private enqueueActionResume(actor: string, ackSeq: number, retry = false): void {
@@ -1012,6 +1046,12 @@ export class HandoffStore {
     const pauseKind = !enabled ? ((state?.pause_kind as PauseKind | null) ?? (routingPaused ? "manual" : "abort")) : null;
     const retryAfterNum = !enabled && pauseKind === "error" ? Number(state?.retry_after ?? 0) : 0;
     const transientCooldown = !enabled && !routingPaused && pauseKind === "error" && retryAfterNum > 0;
+    const eventStats = this.db.prepare("SELECT COUNT(*) AS total, COALESCE(MAX(seq),0) AS max_seq FROM handoff_resume_events WHERE recipient=? AND seq>?").get(actor, ackSeq) as { total: number; max_seq: number };
+    const actionPending = this.pendingActionEvents(actor);
+    const pendingEvents = Number(eventStats.total) + actionPending.length;
+    const pendingToken = pendingEvents > 0
+      ? createHash("sha256").update(JSON.stringify([Number(eventStats.max_seq), actionPending.map(item => item.source).sort()])).digest("hex").slice(0, 16)
+      : null;
     return {
       enabled,
       routingPaused,
@@ -1021,7 +1061,8 @@ export class HandoffStore {
       errorStreak: Number(state?.error_streak ?? 0),
       ackSeq,
       reason: state?.reason ?? null,
-      pendingEvents: Number(this.db.prepare("SELECT COUNT(*) AS total FROM handoff_resume_events WHERE recipient=? AND seq>?").get(actor, ackSeq)!.total),
+      pendingEvents,
+      ...(pendingToken ? { pendingToken } : {}),
     };
   }
 
@@ -1112,12 +1153,31 @@ export class HandoffStore {
     return mapping ? this.sideById(mapping.side_id, true) : undefined;
   }
 
-  takeover(actor: Side, targetId: string, expectedSessionId: string, reason: string): Side {
+  takeover(actor: Side, targetId: string, expectedSessionId: string, reason: string, options?: { autoRegisterTempActor?: boolean }): Side {
     text(targetId, "Target side id", 256);
     text(expectedSessionId, "Expected session id", 256);
     text(reason, "Takeover reason", 2000);
     return this.transaction(() => {
-      const current = this.currentSides().find((side) => side.id === actor.id);
+      let current = this.currentSides().find((side) => side.id === actor.id);
+      if (!current && options?.autoRegisterTempActor) {
+        const existing = this.sessionSide(actor.sessionId) ?? this.historicalSessionSide(actor.sessionId);
+        if (existing?.removedAt) throw new Error("CoWork 侧已归档，仅可查看原记录");
+        if (existing && existing.id !== actor.id) {
+          actor = { ...actor, id: existing.id, name: existing.name };
+        }
+        // Validate target preconditions before registering the temporary actor inside this transaction.
+        const preTarget = this.sideById(targetId);
+        if (!preTarget) throw new Error("Target side not found; use an id from cowork_sides");
+        if (preTarget.sessionId !== expectedSessionId) throw new Error("Target ownership changed; read cowork_sides again before taking over");
+        try {
+          process.kill(preTarget.pid, 0);
+          throw new Error(`Old side process ${preTarget.pid} is still running; stop it before taking over`);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+        }
+        this.register(actor);
+        current = this.currentSides().find((side) => side.id === actor.id);
+      }
       const target = this.sideById(targetId);
       if (!current || current.sessionId !== actor.sessionId) throw new Error("Current side ownership has changed");
       if (!target) throw new Error("Target side not found; use an id from cowork_sides");

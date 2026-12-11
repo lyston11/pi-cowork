@@ -386,12 +386,19 @@ test("tool boundary binds identity to session, never accepts an actor from argum
     assert.equal(component.render(30).length > 0, true);
     assert.doesNotThrow(() => component.invalidate());
     await handlers.get("session_shutdown")!();
-    assert.equal((await execute("one", "cowork_identity", {})).details.self.id, a.id);
+    // After shutdown release, read-only cowork_identity reports unbound until re-attached or explicitly bound.
+    assert.equal((await execute("one", "cowork_identity", {})).details.bound, false);
+    assert.equal((await execute("one", "cowork_identity", { bind: true })).details.self.id, a.id);
     assert.equal((await execute("one", "cowork_read", { id })).details.task.state, "closed");
     const event = { systemPromptOptions: { sections: {} } };
     handlers.get("before_agent_start")!(event);
     assert.doesNotMatch(JSON.stringify(event), /PRIVATE-TEXT|project lead/);
     assert.equal((event.systemPromptOptions.sections as any).pi_cowork, COWORK_RUNTIME_RULES);
+    // An unbound ordinary session gets the unbound notice instead of full CoWork rules.
+    const unboundEvent = { systemPromptOptions: { sections: {} } };
+    handlers.get("before_agent_start")!(unboundEvent, context("brand-new-ordinary"));
+    assert.match((unboundEvent.systemPromptOptions.sections as any).pi_cowork, /未绑定协作侧/);
+    await assert.rejects(execute("brand-new-ordinary", "cowork_list", { activeOnly: true }), /尚未绑定\/注册/);
     await commands.get("cowork").handler("init", context("one"));
     const installed = readFileSync(join(root, "AGENTS.md"), "utf8");
     assert(installed.includes(COWORK_RULES));
@@ -425,20 +432,22 @@ test("tool and command takeover both bind later calls to the inherited side and 
     piCowork({ registerTool: (tool: any) => tools.set(tool.name, tool), registerCommand: (name: string, command: any) => commands.set(name, command), on: (name: string, handler: Function) => handlers.set(name, handler) } as any);
     const context = (session: string) => ({ sessionManager: { getSessionId: () => session, getSessionName: () => session }, ui: { notify() {} } });
     const execute = (session: string, name: string, input: unknown) => tools.get(name).execute("call", input, undefined, undefined, context(session));
-    const lead = (await execute("lead", "cowork_identity", {})).details.self;
+    const lead = (await execute("lead", "cowork_identity", { bind: true })).details.self;
     const old = (await execute("old", "cowork_identity", { name: "tools" })).details.self;
     const task = (await execute("lead", "cowork_create", { to: old.id, subject: "continue", body: "private", items: ["done"] })).details.task;
     direct = new HandoffStore(resolveChannel(root, state).rootDir);
     direct.register({ ...old, pid: 2147483647 });
+    // An unbound fresh session can directly inherit a stopped side via cowork_takeover.
     const inherited = (await execute("replacement", "cowork_takeover", { from: old.id, expectedSessionId: old.sessionId, reason: "User explicitly requested takeover" })).details.self;
     assert.equal(inherited.id, old.id);
     assert.equal(inherited.name, old.name);
     assert.equal((await execute("replacement", "cowork_read", { id: task.id })).details.task.id, task.id);
     await execute("replacement", "cowork_check", { id: task.id, item: 1, checked: true });
     await assert.rejects(execute("old", "cowork_list", {}), /replaced/);
+    await execute("unrelated", "cowork_identity", { bind: true });
     await assert.rejects(execute("unrelated", "cowork_read", { id: task.id }), /not found or not visible/);
     await handlers.get("session_shutdown")!();
-    assert.equal((await execute("replacement", "cowork_identity", {})).details.self.id, old.id);
+    assert.equal((await execute("replacement", "cowork_identity", { bind: true })).details.self.id, old.id);
     const commandTarget = (await execute("command-old", "cowork_identity", { name: "review" })).details.self;
     direct.register({ ...commandTarget, pid: 2147483647 });
     await commands.get("cowork").handler(`takeover ${commandTarget.id}`, context("command-new"));

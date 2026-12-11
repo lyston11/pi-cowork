@@ -5,10 +5,11 @@
   "version": "5.4.13",
   "description": "CoWork boards and session-bound task handoffs for local and SSH workspaces.",
   "main": "main.cjs",
-  "permissions": ["agent.extension", "ui.view", "fs.read"],
+  "permissions": ["agent.extension", "ui.view", "fs.read", "background.service", "desktop.control"],
   "fs": { "read": { "root": "workspace", "scope": [".pi-cowork-board.json"] } },
   "contributes": {
     "agentExtensions": ["runtime/desktop.ts"],
+    "services": [{ "id": "cowork-resume", "label": "CoWork 自动唤醒", "autoRestart": true }],
     "views": [{ "id": "board", "title": { "en": "CoWork Board", "zh-CN": "CoWork 看板" }, "icon": "workflow", "entry": "renderer/index.html", "order": 30 }],
     "commands": [{ "id": "pi.cowork.openBoard", "title": "打开 CoWork 看板" }]
   },
