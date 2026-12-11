@@ -1,7 +1,8 @@
+import { migrateLegacyRegistry, MigrationRequiredError } from "../database.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -119,5 +120,38 @@ test("concurrent first connections from equivalent remote spellings choose the s
       child.on("error", reject); child.on("close", (code) => code === 0 ? resolve(out.trim()) : reject(new Error(err)));
     })));
     assert.equal(new Set(channels).size, 1);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+
+test('existing unversioned registry requires explicit maintenance and preserves project binding', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cowork-registry-maintenance-')), state = join(root, 'state');
+  try {
+    const main = repo(join(root, 'repo')), project = `git:${git(main, 'rev-parse', '--path-format=absolute', '--git-common-dir')}`;
+    mkdirSync(state); const path = join(state, 'channels.sqlite'), db = new DatabaseSync(path);
+    db.exec('CREATE TABLE project_bindings (project TEXT PRIMARY KEY, channel TEXT NOT NULL); CREATE TABLE remote_aliases (alias TEXT PRIMARY KEY, channel TEXT NOT NULL)');
+    db.prepare('INSERT INTO project_bindings VALUES(?,?)').run(project, 'original-channel');
+    db.prepare('INSERT INTO remote_aliases VALUES(?,?)').run('remote:example.test/team/repo', 'original-channel'); db.close();
+    const before = readFileSync(path);
+    assert.throws(() => resolveChannel(main, state), MigrationRequiredError);
+    assert.deepEqual(readFileSync(path), before);
+    migrateLegacyRegistry(path); migrateLegacyRegistry(path);
+    assert.equal(resolveChannel(main, state).id, 'original-channel');
+    const check = new DatabaseSync(path, { readOnly: true });
+    assert.equal(check.prepare('SELECT channel FROM remote_aliases').get()!.channel, 'original-channel');
+    assert.equal(check.prepare('SELECT COUNT(*) n FROM schema_migrations').get()!.n, 1); check.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('legacy hot discovery refuses an unversioned history rather than migrating it while resolving', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cowork-discovery-gate-')), state = join(root, 'state');
+  try {
+    const main = repo(join(root, 'repo')), id = hash(`git:${git(main, 'rev-parse', '--path-format=absolute', '--git-common-dir')}`);
+    history(state, id, main);
+    const path = join(state, id, 'pi-handoff', 'handoff.sqlite'), db = new DatabaseSync(path);
+    db.exec('DROP TABLE db_meta; DROP TABLE schema_migrations; PRAGMA user_version=0'); db.close();
+    const before = readFileSync(path);
+    assert.throws(() => resolveChannel(main, state), MigrationRequiredError);
+    assert.deepEqual(readFileSync(path), before);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

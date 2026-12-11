@@ -371,7 +371,8 @@ test("Desktop build includes the agent runtime and a standalone docked board rea
     const runtime = join(root, "runtime");
     const result = buildDesktop(runtime);
     assert.equal(result.version, "5.4.13");
-    assert.deepEqual(readdirSync(runtime).sort(), [...runtimeFiles, "board.cjs", "package.json"].sort());
+    assert.deepEqual(readdirSync(runtime).sort(), [...new Set(runtimeFiles.map(file => file.split("/")[0])), "board.cjs", "package.json"].sort());
+    assert.deepEqual(readdirSync(join(runtime,"schema")).sort(),["budget.sql","memory.sql"]);
     for (const file of runtimeFiles) {
       const source = readFileSync(join(runtime, file), "utf8");
       assert(!source.includes("@earendil-works/pi-tui"), file);

@@ -489,6 +489,25 @@ Agent 调用工具时，扩展从真实 Pi 会话获取本侧身份。工具不�
 
 数据库是本机持久状态，不随源码 push 或 GitHub 仓库同步。文件系统损坏仍需要备份恢复；扩展没有跨机器同步或自动备份服务。重载和会话关闭会释放本进程的数据库连接。
 
+### 数据库治理与侧知识（memory v3 / budget v1）
+
+四类 SQLite 库保持独立权威：`channels.sqlite` 注册频道，`handoff.sqlite` 保存实时身份/任务/真实 Git 交付，频道内 `memory.sqlite` 保存侧级历史证据和知识，用户级 `memory-budget.sqlite` 管调用准入。记忆归属始终为 **channel + side_id**，不是 session、名称或宿主；不会自动跨侧共享。
+
+- 新空库原子初始化；已有旧库、未知更高版本、迁移中状态或不兼容 schema 明确返回 `MIGRATION_REQUIRED`。普通查询与 `status` 不升级、不建表。写连接默认等待 3 秒、只读 1.5 秒，热库保留 30 秒；均开启 FK，写库保持 FULL 同步。
+- `memory_records` 保存稳定逻辑 ID，`memory_versions` 保存不可变正文和适用范围。外部版本 ID 为 `recordId@version`；旧 ID 经 `legacy_record_ids` 指向精确旧版本，不把旧 superseded 链猜测合并。来源身份、快照、流代际与采集水位分开；同一提交关联任务变化会产生新证据修订。
+- `note` 支持 `kind:"fact"|"rule"`。`facts` 返回候选/已核验/过期/冲突状态；`active`、旧 `verifiedBy` 和模型 JSON 都不是核验凭据。`verify` 只检查 `runtime.node`、`runtime.platform`、`package.engine.node`、`package.script`，读取受信工作树配置但**不执行脚本**。正文必须严格等于结构化命题 `subject = JSON.stringify(expected)`（脚本为 `package.script[JSON.stringify(script)] = JSON.stringify(expected)`）；无关正文会被拒绝核验并保留为 candidate，不能借一个真实命题为部署许可或测试通过声明背书。结果绑定精确版本、scope、来源依赖摘要和核验报告；内容、配置、宿主或来源变化会使旧核验失效。
+- 搜索使用有界 keyset `cursor`，每次最多扫描 300 个记录候选，返回 `total:null,totalExact:false`。默认混合搜索先记录后提交，每段单独有界。旧 `offset>0` 明确拒绝，调用方须从第一页改用 `nextCursor`。接班最多选取 200 条记忆候选，`coverage` 标明未覆盖内容；有效已核验事实放入单独 `verifiedFacts`，不自动注入候选事实。
+- 遗忘保留永久墓碑与 v1 兼容别名；完整依赖包括模型读取的**全部**输入及目标版本，不只看模型选取的引用。发布后遗忘未引用输入仍会隐藏派生输出。它是软遗忘和防重学，不是物理擦除，不能撤回已发送给外部模型的数据，也不清除备份。
+- 显式维护工具与操作约束见 [数据库维护说明](docs/database-maintenance.md)，原始模型及协议设计见 [数据库设计包](docs/database-design/README.md)。迁移需停下全部 writer/supervisor、取得 WAL 一致备份、验证影子库和整组切换日志；放行写入后禁止旧备份覆盖回滚。旧 scope/核验声明不会自动升级为可信事实，未核对的旧采集水位保留为可见 gap 并阻止自动推进。
+
+示例（只读本机事实，不调用模型）：
+
+```json
+{"action":"note","kind":"fact","content":"runtime.node = \"v24.22.0\"","scope":"当前宿主","claim":{"subject":"runtime.node","expected":"v24.22.0"}}
+```
+
+再用返回的 `note.id` 调用 `{"action":"verify","noteId":"<返回的版本 ID>"}`。记录者只是来源元数据，创建动作不自证为真。
+
 ### 独立后台记忆压缩与采集（阶段 3）
 
 压缩在持有双库的机器上运行，复用 Pi/Desktop 的 60 秒空闲定时器、AGY daemon 低频周期与 SSH 看板发布器。它不是主 Agent 的子回合，不发送模型续跑消息，不修改接班回执或逐轮提示词。没有常驻宿主时队列保留，重启后继续；未配置模型时不发起任何模型调用。
@@ -516,9 +535,9 @@ Agent 调用工具时，扩展从真实 Pi 会话获取本侧身份。工具不�
 - `http` 支持 OpenAI-compatible `POST /v1/chat/completions` 与 `protocol: "anthropic"` 的 `POST /v1/messages`。`baseUrl` 是以 `/v1` 结尾的 API 根目录（允许代理前缀）。远程端点必须 HTTPS；仅 loopback 本地无鉴权端点可用 HTTP。需要密钥时设置 `apiKeyEnv` 为本机环境变量名，不在配置里写密钥，不跨机器复制凭据。
 - `pi-cli` profile 使用 `{ "runner": "pi-cli", "model": "provider/model", "timeoutMs": 60000 }`，复用本机 Pi 认证；不能隐式选择主 Agent 当前模型。已核实 Pi 1.8：临时隔离配置通过本机文件符号链接复用用户 `auth.json` / `models.json`（认证刷新保持 Pi 的真实文件锁，不复制密钥）；不加载用户/仓库扩展、工具或上下文。一次性预算扩展将请求输入限定为脱敏批次，并强制输出 token 上限、拒绝第二次请求；仅支持已验证的 OpenAI completions/responses、Azure/Codex responses 与 Anthropic messages API 家族，其余明确失败而不绕过预算。若宿主不支持文件符号链接或该 Pi 扩展 API，也会保留队列并报告失败。所有备用 profile 必须逐一列入 `fallbackProfiles`；一次失败不会自行升级到更贵模型。
 - `enabled` 缺省时，只有有效 `defaultProfile` 才启用。`enabled:false`、配置缺失/非法、超时或模型返回非法 JSON 均保留来源与队列。不向主会话输出维护提醒。
-- 日预算与并发预约位于用户状态目录的 `memory-budget.sqlite`，跨频道/进程共享。输入以 UTF-8 字节加请求包络余量作保守 token 预约，输出使用请求硬上限；失败和显式 fallback 也计入预算。它是调用准入上限，不是精确 tokenizer 计量或供应商账单。预算太小会保留批次并在 `status` 显示失败，不丢弃来源。
+- 日预算与并发预约位于用户状态目录的 `memory-budget.sqlite`，跨频道/进程共享。每次主调用/fallback 均有独立 call ID、ordinal 和不可变身份；先预约再 dispatch。输入以 UTF-8 字节加包络余量保守预约，输出有请求上限。已知用量先持久化再跨库结算；未知结果保守计费；部分用量缺失时，输入/输出各自沿用对应预约值，再保留总预约下限。租约过期不退款，实际超额如实记录。旧计数只作为期初余额，不编造逐笔明细。它不是精确 tokenizer 或供应商账单，也不承诺供应商恰好调用一次。预算不足时保留批次。
 - 任务创建、回复、勾选、阻塞、交付、关闭、重开和本侧真实 Git 节点以持久水位增量入库。里程碑、累计 8 条来源或等待 5 分钟后可组成批次，并经过 `debounceMs`；不因每条消息立即调模型。
-- `memory.sqlite` 原子领取租约，每侧最多一个运行中作业。模型请求期间不持写锁；发布时复查租约有效期、记忆 revision、来源允许集和遗忘墓碑，经历、候选笔记与 `done` 同事务提交。失败按 30 秒起指数退避（最多 1 小时），达到 `maxAttempts` 保留为 failed，调整配置后可继续领取；不改写 `handoff.sqlite` 实时任务状态。
+- `memory.sqlite` 区分 job、attempt、call 和 publication。每侧最多一个运行中作业，每次领取递增 fence 并绑定 session/generation；请求期间不持写锁。发布复查租约、冻结输入、目标版本/revision/核验序号和完整遗忘依赖，无关笔记更新不会使所有请求失效。发布回执、输出版本与 succeeded 同事务提交。失败有界退避，达到上限保留为 failed，不篡改终态审计。崩溃后可恢复已知用量结算；未发布模型正文不另存 BLOB，丢失后保守结算并另起有界尝试，不能伪称恢复原输出。
 - 只采集可见 user/assistant 文本与简化工具结果，排除私有 thinking/reasoning、常见凭据字段、接班记忆块和压缩自身输出。脱敏是数据最小化，不保证识别任意自由文本中的所有秘密；启用外部模型前仍应确认数据边界。
 
 | 宿主 | 实际来源与边界 |
@@ -535,9 +554,9 @@ Agent 调用工具时，扩展从真实 Pi 会话获取本侧身份。工具不�
 ### 侧级记忆接班与按需读取（阶段 2）
 
 - `cowork_takeover` 成功或 `cowork_identity({ bind: true })` 显式加载本侧历史时，一次返回默认约 2500 tokens 的 `handoffMemory`；按 `(side_id, binding_generation, session_id)` 去重。普通查询、后续回合和后台新摘要均不重注。Antigravity 恢复只复用原有 `SessionStart`，不在 `PreInvocation` 塞记忆。
-- 四端共用 `cowork_memory`：`brief`（可选 `budgetTokens`）主动刷新；`search` 按 `query/taskId/kind` 检索，支持 `limit/offset`；`expand` 选择一个 `episodeId/noteId/taskId` 展开；`note` 需 `kind/content/scope`，可用 `supersedesNoteId` 保留版本纠错；`forget` 选择一个 `episodeId/noteId` 软遗忘。
+- 四端共用 `cowork_memory`：`brief`（可选 `budgetTokens`）主动刷新；`search` 按 `query/taskId/kind` 检索，支持 `limit/cursor` 和非精确总数；`facts/verify` 管侧事实及允许列表核验；`expand` 选择一个 `episodeId/noteId/taskId` 有界展开；`note` 需 `kind/content/scope`，可用 `supersedesNoteId` 保留版本纠错；`forget` 选择一个 `episodeId/noteId` 软遗忘。
 - 实时任务从 `handoff.sqlite` 读取；经历、笔记、提交检索限定本侧。日志原文只展开本侧已登记会话游标对应的本机 JSONL：单次扫描最多 1 MiB、片段最多 200 行/16 Ki 字符；来源不可达、未登记或超出读取上限时明确返回缺口，不编造文本。
-- 遗忘与来源指纹墓碑同事务落库，旧记忆库自动回填已软遗忘来源；相同来源及本侧派生引用不能重新写入。后台 Worker 可用 `MemoryStore.isSourceForgotten(ref)` 查询，`listSourceTombstones()` 分页读取；所有写入仍在事务内复核，不能只依赖请求前检查。
+- 遗忘与来源指纹墓碑同事务落库，旧库仅在显式维护迁移中回填已软遗忘来源；相同来源及本侧派生引用不能重新写入。后台 Worker 可用 `MemoryStore.isSourceForgotten(ref)` 查询，`listSourceTombstones()` 分页读取；所有写入仍在事务内复核，不能只依赖请求前检查。
 - 接班与按需工具本身不运行模型；后台压缩见阶段 3。记忆是历史证据，不是任务授权或新的指令。记忆库故障不会撤销已成功的接管，返回 `handoffMemoryGap` 且不消耗加载回执，可稍后显式重试绑定。
 
 ### 侧级记忆存储骨架与 Git 节点（阶段 1）
@@ -662,7 +681,7 @@ Agent 的 `cowork_list` 与面板排序不同：工具按编号倒序返回，�
 
 已有进程执行 `/reload`，项目中的旧植入块用 `/cowork init` 替换为新规则与新标记；不保留旧入口。
 
-升级会优先沿用原有 V3/V4 数据库，保留任务编号和侧归属。原 V3 消息、接收状态、ack 事件及早期留言表保持原样，不会自动变成新任务或向无关侧公开。
+数据库升级已改为显式离线维护，不随安装、查询或重载自动运行。已识别的热库基线保留任务编号和侧归属；未知历史表必须提供精确 schema 保全清单，不猜测迁移。原 V3 消息、接收状态、ack 事件及早期留言表保持原样，不会自动变成新任务或向无关侧公开。详见数据库维护说明。
 
 若发现同一项目对应多个已有内容的旧数据库，扩展保留原库并报冲突，不自动合并、隐藏某份历史或重新编号。旧版相对路径 origin 产生的库还会核对记录的仓库归属，避免接入另一个项目的数据。
 

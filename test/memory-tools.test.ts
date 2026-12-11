@@ -112,14 +112,14 @@ test("memory operations are side-bound, validate inputs, preserve corrections an
     { action: "note", kind: "role", content: "missing scope" },
     { action: "forget" }, { action: "expand", episodeId: otherEpisode.id, noteId: secret.id },
   ]) await assert.rejects(f.call("cowork_memory", input));
-  assert.equal((await f.call("cowork_memory", { action: "search" })).total, 0);
+  assert.equal((await f.call("cowork_memory", { action: "search" })).items.length, 0);
   const first = (await f.call("cowork_memory", { action: "note", kind: "procedure", content: "Old procedure", scope: "project" })).note;
   const next = (await f.call("cowork_memory", { action: "note", kind: "procedure", content: "Corrected procedure", scope: "project", supersedesNoteId: first.id })).note;
   assert.equal(f.ma.readNote(first.id, { includeInactive: true }).supersededBy, next.id);
-  assert.equal((await f.call("cowork_memory", { action: "search", query: "Corrected", kind: "procedure" })).total, 1);
+  assert.equal((await f.call("cowork_memory", { action: "search", query: "Corrected", kind: "procedure" })).items.length, 1);
   assert.equal((await f.call("cowork_memory", { action: "expand", noteId: next.id })).note.content, "Corrected procedure");
   assert.equal((await f.call("cowork_memory", { action: "forget", noteId: next.id })).tombstoneRecorded, true);
-  assert.equal((await f.call("cowork_memory", { action: "search" })).total, 0);
+  assert.equal((await f.call("cowork_memory", { action: "search" })).items.length, 0);
   assert.equal(f.mb.readNote(secret.id).content, "Other private note");
   assert(f.ma.isSourceForgotten({ kind: "note", id: next.id }));
   assert(f.ma.listSourceTombstones().total > 0);
@@ -134,8 +134,9 @@ test("search pages all own records, filters task/kind and expands only authorize
   const task = f.board.create({ subject: "Visible", body: "task", items: ["done"] }, f.a.id);
   for (let i = 0; i < 105; i++) f.ma.createNote({ kind: "checkpoint", content: `checkpoint ${i}`, sourceRefs: [{ kind: "task", taskId: task.id }] });
   const result = await f.call("cowork_memory", { action: "search", taskId: task.id, kind: "checkpoint", limit: 100 });
-  assert.equal(result.total, 105); assert.equal(result.items.length, 100); assert.equal(result.nextOffset, 100);
-  assert.equal((await f.call("cowork_memory", { action: "search", offset: 100 })).items.length, 5);
+  assert.equal(result.total, null); assert.equal(result.totalExact, false); assert.equal(result.items.length, 100); assert(result.nextCursor);
+  assert.equal((await f.call("cowork_memory", { action: "search", taskId: task.id, kind: "checkpoint", cursor: result.nextCursor })).items.length, 5);
+  await assert.rejects(f.call("cowork_memory", { action: "search", offset: 100 }), /cursor/);
   const path = join(f.root, "a.jsonl"), privatePath = join(f.root, "b.jsonl");
   writeFileSync(path, '{"id":"m1","role":"user","text":"visible evidence"}\n' + '{"id":"m2","text":"second"}\n');
   writeFileSync(privatePath, '{"id":"private","text":"PRIVATE"}\n');
@@ -153,11 +154,14 @@ test("search pages all own records, filters task/kind and expands only authorize
   assert.equal(expanded.sources[2].available, false); assert.equal(expanded.sources[3].available, false);
   assert(!JSON.stringify(expanded).includes('"PRIVATE"'));
   const taskExpanded = await f.call("cowork_memory", { action: "expand", taskId: task.id });
-  assert.equal(taskExpanded.episodes.total, 1); assert.equal(taskExpanded.notes.total, 105);
+  assert.equal(taskExpanded.episodes.items.length, 1); assert.equal(taskExpanded.notes.items.length, 30); assert.equal(taskExpanded.notes.total, null); assert(taskExpanded.notes.nextCursor);
   assert(taskExpanded.sources.items.some((source: any) => source.available && source.text?.includes("visible evidence")));
   writeFileSync(path, '{"id":"m1","text":"' + "x".repeat(30000) + '"}\n');
   const bounded = await f.call("cowork_memory", { action: "expand", episodeId: e.id });
   assert.equal(bounded.sources[0].text.length, 16384); assert.equal(bounded.sources[0].truncated, true);
+  writeFileSync(path, JSON.stringify({id:"m1",text:"visible",thinking:"PRIVATE_REASONING",authorization:"Bearer secret-value",api_key:"secret"})+"\n");
+  const redacted=await f.call("cowork_memory",{action:"expand",episodeId:e.id});
+  assert.match(redacted.sources[0].text,/visible/);assert.doesNotMatch(redacted.sources[0].text,/PRIVATE_REASONING|secret-value|api_key/);
 });
 
 test("Pi, Desktop and AGY share memory schema and calls; AGY SessionStart consumes the same one-shot receipt", async () => {

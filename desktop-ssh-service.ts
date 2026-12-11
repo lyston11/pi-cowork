@@ -1,3 +1,4 @@
+import { openVersionedDatabase } from "./database.ts";
 import { ingestDesktopBatch } from "./memory-ingest.ts";
 import { backgroundMemoryTick } from "./memory-worker.ts";
 import { createPublicKey, verify } from 'node:crypto';
@@ -139,7 +140,9 @@ export async function startDesktopSshService(root: string) {
   validateRoot();
   const channel = resolveChannel(root);
   const board = new HandoffStore(channel.rootDir);
-  const db = new DatabaseSync(board.dbPath);
+  let db: DatabaseSync;
+  try { db = openVersionedDatabase(board.dbPath, { family: 'cowork-handoff', version: 1, create: false, busyTimeoutMs: 5000 }); }
+  catch (error) { board.close(); throw error; }
   const sides = new Map<string, Side>();
   const previews = new Map<string, { binding: string; sideId: string; closeout: BoardBranchPreview }>();
   const connections = new Set<Socket>();
@@ -261,9 +264,6 @@ export async function startDesktopSshService(root: string) {
   });
   server.maxConnections = 64;
   try {
-    db.exec(`PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;
-      CREATE TABLE IF NOT EXISTS desktop_ssh_receipts(session TEXT NOT NULL, nonce TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(session,nonce));
-      CREATE INDEX IF NOT EXISTS desktop_ssh_receipts_expiry ON desktop_ssh_receipts(expires)`);
     const stage = mkdtempSync(join(gitDir, '.pcs-'));
     const bind = join(stage, 's');
     try {

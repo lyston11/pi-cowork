@@ -4,6 +4,27 @@ import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import type { MemoryProfile } from "./memory-config.ts";
 
+export interface MemoryModelUsage { inputTokens: number | null; outputTokens: number | null; source: "provider" | "cli" }
+export interface MemoryModelResult { text: string; modelId: string; usage?: MemoryModelUsage }
+export interface MemoryModelOptions { deadlineMs?: number }
+// Missing, malformed and estimated usage is unknown, never a synthesized zero.
+function reportedUsage(value: unknown, source: "provider" | "cli", anthropic = false): MemoryModelUsage | undefined {
+  if (!record(value)) return undefined;
+  const token = (v: unknown): number | null => Number.isSafeInteger(v) && (v as number) >= 0 ? v as number : null;
+  let inputTokens = token(value[source === "cli" ? "inputTokens" : anthropic ? "input_tokens" : "prompt_tokens"]);
+  const outputTokens = token(value[source === "cli" ? "outputTokens" : anthropic ? "output_tokens" : "completion_tokens"]);
+  if (anthropic && inputTokens !== null) {
+    for (const key of ["cache_read_input_tokens", "cache_creation_input_tokens"]) if (Object.hasOwn(value,key)) {
+      const n = token(value[key]); inputTokens = n === null || inputTokens === null || !Number.isSafeInteger(inputTokens+n) ? null : inputTokens+n;
+    }
+  }
+  return inputTokens === null && outputTokens === null ? undefined : { inputTokens, outputTokens, source };
+}
+function remaining(profile: MemoryProfile, options: MemoryModelOptions): number {
+  if (options.deadlineMs === undefined) return profile.timeoutMs;
+  if (!Number.isSafeInteger(options.deadlineMs) || options.deadlineMs <= Date.now()) fail("request deadline expired");
+  return Math.min(profile.timeoutMs, options.deadlineMs - Date.now());
+}
 const maxResponseBytes = 512 * 1024;
 class ModelError extends Error {}
 function fail(message: string): never { throw new ModelError(`Memory model: ${message}`); }
@@ -69,7 +90,7 @@ async function boundedJson(response: Response, signal: AbortSignal): Promise<unk
     reader.releaseLock();
   }
 }
-async function runHttp(profile: MemoryProfile, input: string, maxOutputTokens: number): Promise<{ text: string; modelId: string }> {
+async function runHttp(profile: MemoryProfile, input: string, maxOutputTokens: number, options: MemoryModelOptions): Promise<MemoryModelResult> {
   if (profile.protocol !== undefined && profile.protocol !== "openai" && profile.protocol !== "anthropic") fail("invalid HTTP protocol");
   const url = endpoint(profile);
   const anthropic = profile.protocol === "anthropic";
@@ -81,7 +102,7 @@ async function runHttp(profile: MemoryProfile, input: string, maxOutputTokens: n
     if (!key?.trim() || /[\r\n\x00]/.test(key)) fail("API key environment variable is missing or invalid");
     headers[anthropic ? "x-api-key" : "authorization"] = anthropic ? key : `Bearer ${key}`;
   }
-  const signal = AbortSignal.timeout(profile.timeoutMs);
+  const signal = AbortSignal.timeout(remaining(profile, options));
   try {
     // Exactly one fetch: no retries, redirect following, fallback, SDK, or tool loop.
     const response = await fetch(url, {
@@ -108,7 +129,8 @@ async function runHttp(profile: MemoryProfile, input: string, maxOutputTokens: n
       }
     }
     if (typeof text !== "string" || !text.trim()) fail("invalid response");
-    return { text, modelId: profile.model };
+    const usage = reportedUsage(record(data) ? data.usage : undefined, "provider", anthropic);
+    return { text, modelId: profile.model, ...(usage ? { usage } : {}) };
   } catch (error) {
     if (signal.aborted) fail("request timed out");
     if (error instanceof ModelError) throw error;
@@ -138,6 +160,19 @@ export default function(pi) {
   };
   pi.on("session_start", (_event, ctx) => { verify(ctx); pi.setActiveTools([]); });
   pi.on("before_agent_start", (_event, ctx) => { verify(ctx); });
+  pi.on("message_end", event => {
+    // Only explicit numeric CLI usage is retained; text mode itself has no usage contract.
+    const message = event.message;
+    if (message?.role !== "assistant" || !message.usage) return;
+    const u = message.usage;
+    const token = n => Number.isSafeInteger(n) && n >= 0 ? n : null;
+    let inputTokens = token(u.input);
+    for (const key of ["cacheRead", "cacheWrite"]) if (Object.hasOwn(u, key)) {
+      const n = token(u[key]); inputTokens = n === null || inputTokens === null || !Number.isSafeInteger(inputTokens+n) ? null : inputTokens+n;
+    }
+    const outputTokens = token(u.output);
+    if (inputTokens !== null || outputTokens !== null) writeFileSync("reported-usage.json", JSON.stringify({ inputTokens, outputTokens }), { flag: "wx", mode: 0o600 });
+  });
   pi.on("tool_call", stop);
   pi.on("before_provider_request", (event, ctx) => {
     try {
@@ -215,7 +250,7 @@ function invokePi(args: string[], cwd: string, input: string, timeoutMs: number)
   });
 }
 
-async function runPi(profile: MemoryProfile, input: string, maxOutputTokens: number): Promise<{ text: string; modelId: string }> {
+async function runPi(profile: MemoryProfile, input: string, maxOutputTokens: number, options: MemoryModelOptions): Promise<MemoryModelResult> {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*\/[^\s*?]+$/.test(profile.model)) fail("invalid pi-cli model");
   const stateDir = process.env.PI_COWORK_STATE_DIR || join(homedir(), ".pi", "agent", "state", "pi-handoff");
   if (!isAbsolute(stateDir)) fail("state directory must be absolute");
@@ -250,18 +285,24 @@ async function runPi(profile: MemoryProfile, input: string, maxOutputTokens: num
       "--no-prompt-templates", "--no-themes", "--no-context-files", "--no-session", "--no-approve", "--offline",
       "--agent-dir", cwd, "--session-dir", cwd,
       "--system-prompt", "Compress the supplied memory as requested. Return only the requested text; do not use tools.",
-    ], cwd, input, profile.timeoutMs);
+    ], cwd, input, remaining(profile, options));
     if (readFileSync(join(cwd, "budget-applied"), "utf8") !== "bounded") fail("pi-cli budget guard did not run");
     if (!text.trim()) fail("invalid pi-cli response");
-    return { text: text.trim(), modelId: profile.model };
+    let usage: MemoryModelUsage | undefined;
+    if (existsSync(join(cwd,"reported-usage.json"))) {
+      const raw = readFileSync(join(cwd,"reported-usage.json"),"utf8");
+      if (raw.length <= 1024) { try { usage = reportedUsage(JSON.parse(raw),"cli"); } catch { /* Unknown usage remains absent. */ } }
+    }
+    return { text: text.trim(), modelId: profile.model, ...(usage ? { usage } : {}) };
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 }
 
 /** One budgeted attempt, never fallback. Limits on input/budget/concurrency belong to the caller. */
-export async function runMemoryModel(profile: MemoryProfile, input: string, maxOutputTokens: number): Promise<{ text: string; modelId: string }> {
+export async function runMemoryModel(profile: MemoryProfile, input: string, maxOutputTokens: number, options: MemoryModelOptions = {}): Promise<MemoryModelResult> {
   try {
     validate(profile, input, maxOutputTokens);
-    return await (profile.runner === "pi-cli" ? runPi(profile, input, maxOutputTokens) : runHttp(profile, input, maxOutputTokens));
+    remaining(profile, options);
+    return await (profile.runner === "pi-cli" ? runPi(profile, input, maxOutputTokens, options) : runHttp(profile, input, maxOutputTokens, options));
   } catch (error) {
     if (error instanceof ModelError) throw error;
     return fail("request failed");

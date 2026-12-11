@@ -1,3 +1,4 @@
+import { assertDatabaseVersion } from "./database.ts";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { git, gitSync, gitCommonDir } from "./repository.ts";
@@ -20,10 +21,44 @@ export function initializeTaskCommits(db: DatabaseSync): void {
     CREATE UNIQUE INDEX IF NOT EXISTS handoff_commit_integration_unique
       ON handoff_task_commits(task_id,repo,commit_oid) WHERE source_kind='integration';
     CREATE INDEX IF NOT EXISTS handoff_commit_task ON handoff_task_commits(task_id,observed_at);
+    CREATE INDEX IF NOT EXISTS handoff_commit_side_page ON handoff_task_commits(side_id,observed_at DESC,id DESC);
     CREATE TABLE IF NOT EXISTS handoff_commit_watermarks (
       workspace_id TEXT PRIMARY KEY REFERENCES handoff_workspaces(id), head_oid TEXT NOT NULL
     );
   `);
+  initializeCommitChanges(db);
+}
+
+/** Immutable observations, deliberately independent of the resume/wakeup queue. */
+function initializeCommitChanges(db: DatabaseSync): void {
+  const existed = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='handoff_commit_change_events'").get();
+  const columns = ['id', 'task_id', 'side_id', 'workspace_id', 'repo', 'commit_oid', 'parent_oids_json', 'subject',
+    'author', 'authored_at', 'files_stat_json', 'source_kind', 'delivery_id', 'is_superseded', 'observed_at'];
+  const snapshot = (alias: string) => `json_object(${columns.map(column => `'${column}',${alias}.${column}`).join(',')})`;
+  db.exec(`CREATE TABLE IF NOT EXISTS handoff_commit_change_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    ledger_id TEXT NOT NULL,
+    side_id TEXT NOT NULL REFERENCES handoff_sides(id),
+    change_kind TEXT NOT NULL CHECK(change_kind IN ('initial_snapshot','insert','update')),
+    snapshot_json TEXT NOT NULL CHECK(json_valid(snapshot_json) AND json_type(snapshot_json)='object'),
+    at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS handoff_commit_changes_side ON handoff_commit_change_events(side_id,seq);
+  CREATE TRIGGER IF NOT EXISTS handoff_commit_change_events_no_update BEFORE UPDATE ON handoff_commit_change_events
+    BEGIN SELECT RAISE(ABORT,'CoWork records are append-only'); END;
+  CREATE TRIGGER IF NOT EXISTS handoff_commit_change_events_no_delete BEFORE DELETE ON handoff_commit_change_events
+    BEGIN SELECT RAISE(ABORT,'CoWork records are append-only'); END;`);
+  // Explicit upgrade observes existing rows; it never pretends they are new Git commits.
+  if (!existed) db.exec(`INSERT INTO handoff_commit_change_events(ledger_id,side_id,change_kind,snapshot_json,at)
+    SELECT c.id,c.side_id,'initial_snapshot',${snapshot('c')},strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    FROM handoff_task_commits c ORDER BY c.rowid;`);
+  db.exec(`CREATE TRIGGER IF NOT EXISTS handoff_commit_changes_insert AFTER INSERT ON handoff_task_commits
+    BEGIN INSERT INTO handoff_commit_change_events(ledger_id,side_id,change_kind,snapshot_json,at)
+      VALUES(NEW.id,NEW.side_id,'insert',${snapshot('NEW')},strftime('%Y-%m-%dT%H:%M:%fZ','now')); END;
+  CREATE TRIGGER IF NOT EXISTS handoff_commit_changes_update AFTER UPDATE ON handoff_task_commits
+    WHEN ${columns.map(column => `OLD.${column} IS NOT NEW.${column}`).join(' OR ')}
+    BEGIN INSERT INTO handoff_commit_change_events(ledger_id,side_id,change_kind,snapshot_json,at)
+      VALUES(NEW.id,NEW.side_id,'update',${snapshot('NEW')},strftime('%Y-%m-%dT%H:%M:%fZ','now')); END;`);
 }
 
 export interface TaskCommit {
@@ -64,7 +99,10 @@ function contains(cwd: string, base: string, tip: string): boolean {
 export class TaskCommitLedger {
   private db: DatabaseSync;
   private store: HandoffStore;
-  constructor(db: DatabaseSync, store: HandoffStore) { this.db = db; this.store = store; }
+  constructor(db: DatabaseSync, store: HandoffStore) {
+    assertDatabaseVersion(db, { family: 'cowork-handoff', version: 1 });
+    this.db = db; this.store = store;
+  }
   private transaction<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
     try { const result = fn(); this.db.exec('COMMIT'); return result; }

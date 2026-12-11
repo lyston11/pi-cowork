@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { MemoryStore, type EpisodeInput, type HandoffPack, type MemoryLiveTask, type MemorySourceRef } from "../memory-store.ts";
+import { sourceFingerprint } from "../memory-validation.ts";
 import { HandoffStore } from "../store.ts";
 import type { Side } from "../types.ts";
 
@@ -22,6 +23,9 @@ const episodeInput: EpisodeInput = {
 };
 const cursorKey = { sessionId: "shared-session", hostKind: "desktop", logPath: "/logs/session.jsonl" };
 const sourceRange = [{ ...cursorKey, startByte: 0, endByte: 100, firstMessageId: "m1", lastMessageId: "m2" }];
+function jobEvidence(memory: MemoryStore) {
+  memory.ingestEvidence([{ key: "job-source", content: "Observed evidence", milestone: true, sourceRefs: [{kind: "message", sessionId: "shared-session", messageId: "job-message"}], range: sourceRange[0] }]);
+}
 const binding = { bindingGeneration: 2, sessionId: "sa" };
 const receipt = { ...binding, snapshotHash: "f".repeat(64) };
 function fixture(t: TestContext) {
@@ -59,10 +63,10 @@ test("memory creates only its own WAL database and required tables", t => {
   const db = new DatabaseSync(memory.dbPath);
   try {
     assert.equal(db.prepare("PRAGMA journal_mode").get()!.journal_mode, "wal");
-    assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(row => row.name),
-      ["compression_jobs", "context_source_cursors", "memory_job_payloads", "side_memory_collection", "side_memory_episodes", "side_memory_evidence", "side_memory_injections", "side_memory_notes", "side_memory_revisions", "side_memory_source_tombstones"]);
-    const columns = db.prepare("PRAGMA table_info(side_memory_episodes)").all().map(row => row.name);
-    for (const name of ["summary_short", "summary_detail", "failed_attempts_json", "validation_json", "source_refs_json", "generation", "superseded_by", "forgotten_at"]) assert(columns.includes(name));
+    assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => row.name),
+      ["db_meta", "evidence_snapshots", "legacy_record_ids", "memory_attempts", "memory_calls", "memory_injections", "memory_job_inputs", "memory_job_targets", "memory_jobs", "memory_provenance", "memory_publications", "memory_records", "memory_sources", "memory_tombstones", "memory_verifications", "memory_versions", "schema_migrations", "source_barrier_aliases", "source_streams"]);
+    const columns = db.prepare("PRAGMA table_info(memory_versions)").all().map(row => row.name);
+    for (const name of ["record_id", "version", "content", "details_json", "scope_hash", "content_hash", "origin_job_id"]) assert(columns.includes(name));
   } finally { db.close(); }
 });
 
@@ -77,7 +81,7 @@ test("a held hot database write lock cannot block memory initialization or write
     const episode = memory.createEpisode(episodeInput);
     memory.createNote({ kind: "decision", content: "Keep storage isolated" });
     memory.putCursor({ ...cursorKey, byteOffset: 100 });
-    memory.createCompressionJob({ sourceRange, modelProfile: "local-profile" });
+    jobEvidence(memory); memory.createCompressionJob({ sourceRange, modelProfile: "local-profile" });
     assert(performance.now() - start < 3000, "memory must not wait on the hot DB lock");
     assert.notEqual(memory.dbPath, hot.dbPath);
     assert.notEqual(statSync(memory.dbPath).ino, statSync(hot.dbPath).ino);
@@ -135,8 +139,8 @@ test("memory references are side-checked and composite foreign keys prevent cros
   const db = new DatabaseSync(a.dbPath);
   try {
     db.exec("PRAGMA foreign_keys=ON");
-    assert.throws(() => db.prepare("UPDATE side_memory_episodes SET superseded_by=? WHERE side_id=? AND id=?").run(eb.id, A.id, ea.id), /FOREIGN KEY/);
-    assert.throws(() => db.prepare("UPDATE side_memory_notes SET status='superseded',superseded_by=? WHERE side_id=? AND id=?").run(nb.id, A.id, na.id), /FOREIGN KEY/);
+    assert.throws(() => db.prepare("UPDATE memory_records SET lifecycle='superseded',superseded_by=?,revision=revision+1 WHERE side_id=? AND record_id=?").run(eb.recordId, A.id, ea.recordId), /FOREIGN KEY/);
+    assert.throws(() => db.prepare("UPDATE memory_records SET lifecycle='superseded',superseded_by=?,revision=revision+1 WHERE side_id=? AND record_id=?").run(nb.recordId, A.id, na.recordId), /FOREIGN KEY/);
     assert.equal(db.prepare("PRAGMA foreign_key_check").all().length, 0);
   } finally { db.close(); }
 });
@@ -244,11 +248,11 @@ test("cursors, jobs and injection receipts are side scoped, bounded and persiste
   b.putCursor({ ...cursorKey, byteOffset: 5 });
   a.putCursor({ ...cursorKey, byteOffset: 200, lastMessageId: "m3" });
   assert.equal(a.listCursors().total, 1); assert.equal(b.readCursor(cursorKey).byteOffset, 5);
-  const j = a.createCompressionJob({ sourceRange, modelProfile: "memory-profile" });
+  jobEvidence(a); const j = a.createCompressionJob({ sourceRange, modelProfile: "memory-profile" });
   for (const call of [() => b.readCompressionJob(j.id), () => b.updateCompressionJob(j.id, { status: "done" }), () => b.deleteCompressionJob(j.id)]) assert.throws(call, /not found or not visible/);
   assert.equal(b.listCompressionJobs().total, 0);
-  const updatedJob = a.updateCompressionJob(j.id, { status: "running", leaseOwner: "worker-1", leaseUntil: "2030-01-01T00:00:00.000Z", attempts: 1 });
-  assert.deepEqual(updatedJob.sourceRange, sourceRange); assert.equal(updatedJob.status, "running");
+  assert.throws(() => a.updateCompressionJob(j.id, {status:"done"}), /Immutable/);
+  const updatedJob = a.readCompressionJob(j.id); assert.equal(updatedJob.status, "pending");
   assert.equal(a.recordInjection(receipt), true);
   const initialReceipt = a.readInjection(binding);
   assert.equal(a.recordInjection(receipt), false); assert.deepEqual(a.readInjection(binding), initialReceipt);
@@ -266,14 +270,14 @@ test("cursors, jobs and injection receipts are side scoped, bounded and persiste
   assert.deepEqual(reopened.readCompressionJob(j.id), updatedJob);
   assert.deepEqual(reopened.readInjection(binding), initialReceipt);
   assert.equal(reopened.listInjections({ limit: 2 }).nextOffset, 2);
-  reopened.deleteCursor(cursorKey); reopened.deleteCompressionJob(j.id);
-  assert.equal(reopened.listCursors().total, 0); assert.equal(reopened.listCompressionJobs().total, 0);
+  reopened.deleteCursor(cursorKey); assert.throws(() => reopened.deleteCompressionJob(j.id), /Immutable/);
+  assert.equal(reopened.listCursors().total, 0); assert.equal(reopened.listCompressionJobs().total, 1);
   assert.equal(b.readCursor(cursorKey).byteOffset, 5); assert.equal(b.listInjections().total, 1);
 });
 
 test("helper inputs reject side spoofing, malformed offsets, source ranges, leases and receipts", t => {
   const f = fixture(t), a = f.memory();
-  const j = a.createCompressionJob({ sourceRange, modelProfile: "profile" });
+  jobEvidence(a); const j = a.createCompressionJob({ sourceRange, modelProfile: "profile" });
   for (const call of [
     () => a.putCursor({ ...cursorKey, byteOffset: -1 }), () => a.putCursor({ ...cursorKey, byteOffset: 0, sideId: B.id } as never),
     () => a.readCursor({ ...cursorKey, sideId: B.id } as never), () => a.deleteCursor({ ...cursorKey, sideId: B.id } as never),
@@ -287,8 +291,8 @@ test("helper inputs reject side spoofing, malformed offsets, source ranges, leas
     () => a.listCursors({ sideId: B.id } as never), () => a.listCompressionJobs({ sideId: B.id } as never), () => a.listInjections({ sideId: B.id } as never),
   ]) assert.throws(call);
   assert.deepEqual(a.readCompressionJob(j.id), j);
-  assert.equal(a.updateCompressionJob(j.id, { status: "failed", lastError: "source unavailable" }).lastError, "source unavailable");
-  assert.equal(a.updateCompressionJob(j.id, { status: "done", lastError: null }).status, "done", "storage helpers impose no worker transition policy");
+  assert.throws(() => a.updateCompressionJob(j.id, {status:"failed",lastError:"source unavailable"}), /Immutable/);
+  assert.throws(() => a.updateCompressionJob(j.id, {status:"done"}), /Immutable/);
 });
 
 test("handoff pack uses participant-visible hot task facts, not old episode claims, and includes commit evidence", t => {
@@ -311,7 +315,7 @@ test("handoff pack uses participant-visible hot task facts, not old episode clai
   const pack = memory.buildHandoffPack(A.id, liveTasks, { commitSummaries: [{ taskId: reviewed.id, commitOid: oid, subject: "Current commit" }] });
   bounded(pack);
   assert.equal(pack.budget.tokenBudget, 2500); assert.equal(pack.taskStateSource, "liveTasks");
-  assert.deepEqual(Object.keys(pack.sections), ["roleNotes", "liveTasks", "episodes", "commits", "longTermNotes"]);
+  assert.deepEqual(Object.keys(pack.sections), ["roleNotes", "liveTasks", "episodes", "commits", "longTermNotes", "verifiedFacts"]);
   assert.deepEqual(pack.sections.roleNotes.map(n => n.id), [role.id]);
   assert.deepEqual(pack.sections.longTermNotes.map(n => n.id), [longTerm.id]);
   assert.deepEqual(pack.sections.liveTasks.map(t => t.id), [current.id, reviewed.id]);
@@ -333,13 +337,15 @@ test("handoff pack uses participant-visible hot task facts, not old episode clai
 
 test("pack budget covers serialized content/metadata/index and omitted IDs expand through bounded deterministic pages", t => {
   const f = fixture(t), memory = f.memory();
-  const notes = Array.from({ length: 110 }, (_, i) => memory.createNote({ kind: i % 3 === 0 ? "role" : "procedure", content: `${i}:` + '"\\\n😀'.repeat(900) }));
+  const allNotes = Array.from({ length: 110 }, (_, i) => memory.createNote({ kind: i % 3 === 0 ? "role" : "procedure", content: `${i}:` + '"\\\n😀'.repeat(900) }));
+  const notes = memory.query({type:"knowledge",limit:100}).items as typeof allNotes;
   const episodes = Array.from({ length: 4 }, () => memory.createEpisode({ ...episodeInput, summaryDetail: "x".repeat(32768) }));
   const tasks = [live(9), { ...live(10), subject: "oversized live content".repeat(2000) }];
   const commits = [{ taskId: 9, commitOid: oid, subject: "c".repeat(8192) }];
   for (const tokenBudget of [256, 384, 700, 2500]) {
     const options = { tokenBudget, commitSummaries: commits, indexLimit: 100 };
     const first = memory.buildHandoffPack(A.id, tasks, options);
+    assert.equal(first.coverage?.complete, false); assert.equal(first.coverage?.moreRecords, true);
     bounded(first); assert.deepEqual(first, memory.buildHandoffPack(A.id, [...tasks].reverse(), options));
     assert(first.index.total > 100); assert(first.index.remaining > 0);
     assert(first.index.entries.length > 0); assert(first.index.entries.length <= 100);
@@ -401,35 +407,19 @@ test("forgotten and superseded defaults survive reopening without a second task 
 
 
 test("forget writes persistent self/source tombstones, hides content, and is fully idempotent", t => {
-  const f = fixture(t), a = f.memory();
-  const e = a.createEpisode({ ...episodeInput, sourceRefs: [] });
-  const n = a.createNote({ kind: "role", content: "No external evidence" });
-  const eRef: MemorySourceRef = { kind: "episode", id: e.id }, nRef: MemorySourceRef = { kind: "note", id: n.id };
-  assert.equal(a.isSourceForgotten(eRef), false); assert.equal(a.isSourceForgotten(nRef), false);
-  const forgottenE = a.forgetEpisode(e.id), forgottenN = a.forgetNote(n.id);
-  assert.equal(a.isSourceForgotten(eRef), true); assert.equal(a.isSourceForgotten(nRef), true);
-  const tombstones = a.listSourceTombstones();
-  assert.equal(tombstones.total, 2);
-  assert.deepEqual(tombstones.items.map(row => row.sourceRef), [eRef, nRef]);
-  assert.deepEqual(tombstones.items.map(row => row.forgottenAt), [forgottenE.forgottenAt, forgottenN.updatedAt]);
-  for (const row of tombstones.items) { assert.equal(row.sideId, A.id); assert.match(row.fingerprint, /^[a-f0-9]{64}$/); }
-  assert.deepEqual(a.forgetEpisode(e.id), forgottenE); assert.deepEqual(a.forgetNote(n.id), forgottenN);
-  assert.deepEqual(a.listSourceTombstones(), tombstones);
-  assert.throws(() => a.readEpisode(e.id), /not found or not visible/);
-  assert.throws(() => a.readNote(n.id), /not found or not visible/);
-  assert.equal(a.listEpisodes().total, 0); assert.equal(a.listNotes().total, 0);
-  const pack = a.buildHandoffPack(A.id, []);
-  assert.equal(pack.sections.episodes.length, 0); assert.equal(pack.sections.roleNotes.length, 0);
-  a.close();
-  const reopened = f.memory();
-  assert.deepEqual(reopened.listSourceTombstones(), tombstones);
-  assert.deepEqual(reopened.forgetEpisode(e.id), forgottenE); assert.deepEqual(reopened.forgetNote(n.id), forgottenN);
-  for (const ref of [eRef, nRef]) {
-    assert.equal(reopened.isSourceForgotten(ref), true);
-    assert.throws(() => reopened.createEpisode({ ...episodeInput, sourceRefs: [ref] }), /Source has been forgotten/);
-    assert.throws(() => reopened.createNote({ kind: "decision", content: "Replay", sourceRefs: [ref] }), /Source has been forgotten/);
-  }
+  const f=fixture(t),a=f.memory();
+  const e=a.createEpisode({...episodeInput,sourceRefs:[]}),n=a.createNote({kind:"role",content:"Source-free"});
+  const refs:MemorySourceRef[]=[{kind:"episode",id:e.id},{kind:"note",id:n.id}];
+  const forgottenE=a.forgetEpisode(e.id),forgottenN=a.forgetNote(n.id),before=a.listSourceTombstones({limit:100});
+  for(const ref of refs){assert(a.isSourceForgotten(ref));assert(before.items.some(row=>row.fingerprintVersion===1&&row.fingerprint===sourceFingerprint(ref)));}
+  assert(before.items.some(row=>row.fingerprintVersion===2&&row.sourceRef.kind==="record"));
+  assert.deepEqual(a.forgetEpisode(e.id),forgottenE);assert.deepEqual(a.forgetNote(n.id),forgottenN);assert.deepEqual(a.listSourceTombstones({limit:100}),before);
+  assert.throws(()=>a.readEpisode(e.id),/not found or not visible/);assert.throws(()=>a.readNote(n.id),/not found or not visible/);
+  assert.equal(a.listEpisodes().total,0);assert.equal(a.listNotes().total,0);a.close();
+  const reopened=f.memory();assert.deepEqual(reopened.listSourceTombstones({limit:100}),before);
+  for(const ref of refs)assert.throws(()=>reopened.createNote({kind:"decision",content:"Replay",sourceRefs:[ref]}),/forgotten/i);
 });
+
 
 test("source fingerprints canonicalize semantic identity, not property order or message log location", t => {
   const f = fixture(t), a = f.memory();
@@ -448,8 +438,8 @@ test("source fingerprints canonicalize semantic identity, not property order or 
   a.forgetEpisode(e.id);
   for (const ref of [...refs, ...aliases, { kind: "message", sessionId: "session", messageId: "m" }, { kind: "commit", commitOid: oid }] as MemorySourceRef[]) {
     assert.equal(a.isSourceForgotten(ref), true);
-    assert.throws(() => a.createEpisode({ ...episodeInput, sourceRefs: [ref] }), /Source has been forgotten/);
-    assert.throws(() => a.createNote({ kind: "decision", content: "Replay", sourceRefs: [ref] }), /Source has been forgotten/);
+    assert.throws(() => a.createEpisode({ ...episodeInput, sourceRefs: [ref] }), /forgotten/i);
+    assert.throws(() => a.createNote({ kind: "decision", content: "Replay", sourceRefs: [ref] }), /forgotten/i);
   }
   for (const ref of [
     { kind: "task", taskId: 8 }, { kind: "commit", commitOid: "b".repeat(40) },
@@ -457,14 +447,13 @@ test("source fingerprints canonicalize semantic identity, not property order or 
     { kind: "file", path: "memory-store.ts", startLine: 2, endLine: 10 }, { kind: "file", path: "other.ts", startLine: 2, endLine: 9 },
   ] as MemorySourceRef[]) assert.equal(a.isSourceForgotten(ref), false);
   const before = a.listSourceTombstones();
-  assert.equal(before.total, 5);
-  assert.deepEqual(before.items.find(row => row.sourceRef.kind === "message")!.sourceRef, { kind: "message", sessionId: "session", messageId: "m" });
-  assert.deepEqual(before.items.find(row => row.sourceRef.kind === "commit")!.sourceRef, { kind: "commit", commitOid: oid });
-  assert.deepEqual(before.items.find(row => row.sourceRef.kind === "file")!.sourceRef, { kind: "file", path: "memory-store.ts", startLine: 2, endLine: 9 });
+  for(const ref of refs)assert(before.items.some(row=>row.fingerprintVersion===1&&row.fingerprint===sourceFingerprint(ref)));
+  assert.deepEqual(before.items.find(row => row.fingerprintVersion === 1 && row.sourceRef.kind === "message")!.sourceRef, { kind: "message", sessionId: "session", messageId: "m" });
+  assert.deepEqual(before.items.find(row => row.fingerprintVersion === 1 && row.sourceRef.kind === "commit")!.sourceRef, { kind: "commit", commitOid: oid });
+  assert.deepEqual(before.items.find(row => row.fingerprintVersion === 1 && row.sourceRef.kind === "file")!.sourceRef, { kind: "file", path: "memory-store.ts", startLine: 2, endLine: 9 });
   a.forgetNote(alias.id);
   const after = a.listSourceTombstones();
-  assert.equal(after.total, 6, "equivalent sources have one tombstone, plus each forgotten record's own identity");
-  assert.deepEqual(after.items.slice(0, before.total), before.items, "first forget timestamps/order never change");
+  for(const row of before.items)assert.deepEqual(after.items.find(x=>x.fingerprint===row.fingerprint&&x.fingerprintVersion===row.fingerprintVersion),row,"first forget time never changes");
 });
 
 test("tombstone queries and append-order pages are bounded, persistent, and strictly side-bound", t => {
@@ -491,12 +480,12 @@ test("tombstone queries and append-order pages are bounded, persistent, and stri
   let offset = first.nextOffset;
   while (offset !== null) {
     const page = a.listSourceTombstones({ limit: 2, offset });
-    assert.equal(page.total, 7); assert(page.items.length <= 2);
+    assert.equal(page.total, a.listSourceTombstones({limit:100}).total); assert(page.items.length <= 2);
     items.push(...page.items); offset = page.nextOffset;
   }
   assert.deepEqual(items, a.listSourceTombstones({ limit: 100 }).items);
-  assert.equal(new Set(items.map(row => row.fingerprint)).size, 7);
-  assert.deepEqual(a.listSourceTombstones({ offset: 100 }), { items: [], total: 7, nextOffset: null });
+  assert.equal(new Set(items.map(row => `${row.fingerprintVersion}:${row.fingerprint}`)).size, items.length);
+  assert.deepEqual(a.listSourceTombstones({ offset: 100 }), { items: [], total: items.length, nextOffset: null });
   b.forgetEpisode(eb.id);
   for (const row of b.listSourceTombstones().items.filter(row => row.sourceRef.kind === "message")) {
     assert(items.some(own => own.fingerprint === row.fingerprint)); assert.equal(row.sideId, B.id);
@@ -519,11 +508,11 @@ test("all create/update/supersede paths recheck forgotten provenance, including 
     () => worker.updateEpisode(cleanE.id, { sourceRefs: [ref] }), () => worker.updateNote(cleanN.id, { sourceRefs: [ref] }),
     () => worker.supersedeEpisode(e.id, cleanE.id), () => worker.supersedeEpisode(cleanE.id, e.id),
     () => worker.supersedeNote(n.id, cleanN.id), () => worker.supersedeNote(cleanN.id, n.id),
-  ]) assert.throws(call, /Source has been forgotten/);
+  ]) assert.throws(call, /forgotten/i);
   assert.equal(worker.listEpisodes({ includeInactive: true }).total, 2);
   assert.equal(worker.listNotes({ includeInactive: true }).total, 3);
-  assert.deepEqual(worker.readEpisode(e.id), e); assert.deepEqual(worker.readEpisode(cleanE.id), cleanE);
-  assert.deepEqual(worker.readNote(n.id), n); assert.deepEqual(worker.readNote(cleanN.id), cleanN);
+  assert.throws(()=>worker.readEpisode(e.id),/forgotten/);assert.deepEqual(worker.readEpisode(cleanE.id),cleanE);
+  assert.throws(()=>worker.readNote(n.id),/forgotten/);assert.deepEqual(worker.readNote(cleanN.id),cleanN);
   assert(worker.updateEpisode(cleanE.id, { summaryShort: "Unrelated updates still work" }));
   assert(worker.updateNote(cleanN.id, { content: "Unrelated updates still work" }));
 });
@@ -538,14 +527,13 @@ test("internal source chains cannot launder forgotten evidence, including inacti
   a.forgetEpisode(root.id);
   for (const source of [{ kind: "note", id: middle.id }, { kind: "episode", id: tip.id }] as MemorySourceRef[]) {
     assert.equal(a.isSourceForgotten(source), true);
-    assert.throws(() => a.createEpisode({ ...episodeInput, sourceRefs: [source] }), /Source has been forgotten/);
-    assert.throws(() => a.createNote({ kind: "pitfall", content: "Indirect replay", sourceRefs: [source] }), /Source has been forgotten/);
+    assert.throws(() => a.createEpisode({ ...episodeInput, sourceRefs: [source] }), /forgotten/i);
+    assert.throws(() => a.createNote({ kind: "pitfall", content: "Indirect replay", sourceRefs: [source] }), /forgotten/i);
   }
-  assert.throws(() => a.updateEpisode(tip.id, { sourceRefs: [] }), /Source has been forgotten/);
+  assert.throws(() => a.updateEpisode(tip.id, { sourceRefs: [] }), /forgotten/i);
   a.forgetEpisode(tip.id);
-  const sources = a.listSourceTombstones().items.map(row => JSON.stringify(row.sourceRef));
-  for (const source of [ref, { kind: "episode", id: root.id }, { kind: "note", id: middle.id }, { kind: "episode", id: tip.id }]) assert(sources.includes(JSON.stringify(source)));
-  assert.equal(sources.length, 4);
+  for(const source of [ref,{kind:"episode",id:root.id},{kind:"note",id:middle.id},{kind:"episode",id:tip.id}] as MemorySourceRef[])assert(a.isSourceForgotten(source));
+  assert.throws(()=>a.readEpisode(tip.id),/not found or not visible/);
 });
 
 test("forgetting a derived record tombstones source-free ancestors and blocks their updates/replacements", t => {
@@ -555,106 +543,53 @@ test("forgetting a derived record tombstones source-free ancestors and blocks th
   const sources: MemorySourceRef[] = [{ kind: "episode", id: e.id }, { kind: "note", id: n.id }];
   const derived = a.createNote({ kind: "decision", content: "Derived", sourceRefs: sources });
   a.forgetNote(derived.id);
-  assert.equal(a.listSourceTombstones().total, 3);
+  assert(a.listSourceTombstones().items.some(row=>row.sourceRef.kind==="record"));
   for (const ref of sources) assert.equal(a.isSourceForgotten(ref), true);
   for (const call of [
     () => a.updateEpisode(e.id, {}), () => a.updateNote(n.id, {}),
     () => a.supersedeEpisode(e.id, cleanE.id), () => a.supersedeEpisode(cleanE.id, e.id),
     () => a.supersedeNote(n.id, cleanN.id), () => a.supersedeNote(cleanN.id, n.id),
-  ]) assert.throws(call, /Source has been forgotten/);
-  assert.deepEqual(a.readEpisode(e.id), e); assert.deepEqual(a.readNote(n.id), n);
+  ]) assert.throws(call, /forgotten/i);
+  assert.throws(()=>a.readEpisode(e.id),/forgotten/);assert.throws(()=>a.readNote(n.id),/forgotten/);
 });
 
-test("legacy internal cycles terminate and indirect cross-side references are rejected without partial forgetting", t => {
-  const f = fixture(t), a = f.memory(), b = f.memory(B.id);
-  const n = a.createNote({ kind: "procedure", content: "Cycle" });
-  const e = a.createEpisode({ ...episodeInput, sourceRefs: [{ kind: "note", id: n.id }] });
-  const foreign = b.createNote({ kind: "procedure", content: "Private" });
-  const unsafe = a.createEpisode({ ...episodeInput, sourceRefs: [] });
-  const db = new DatabaseSync(a.dbPath);
-  try {
-    db.prepare("UPDATE side_memory_notes SET source_refs_json=? WHERE id=?").run(JSON.stringify([{ kind: "episode", id: e.id }]), n.id);
-    assert.equal(a.isSourceForgotten({ kind: "note", id: n.id }), false);
-    a.forgetEpisode(e.id);
-    assert.equal(a.listSourceTombstones().total, 2);
-    assert.equal(a.isSourceForgotten({ kind: "note", id: n.id }), true);
-    db.prepare("UPDATE side_memory_episodes SET source_refs_json=? WHERE id=?").run(JSON.stringify([{ kind: "note", id: foreign.id }]), unsafe.id);
-    const before = a.listSourceTombstones();
-    for (const call of [
-      () => a.isSourceForgotten({ kind: "episode", id: unsafe.id }), () => a.forgetEpisode(unsafe.id),
-      () => a.createNote({ kind: "role", content: "Indirect cross-side", sourceRefs: [{ kind: "episode", id: unsafe.id }] }),
-    ]) assert.throws(call, /not found or not visible/);
-    assert.deepEqual(a.listSourceTombstones(), before); assert.equal(a.readEpisode(unsafe.id).forgottenAt, null);
-    assert.equal(b.listSourceTombstones().total, 0);
-  } finally { db.close(); }
+test("published provenance is immutable, forbidding injected cycles or cross-side references", t => {
+  const f=fixture(t),a=f.memory(),b=f.memory(B.id);
+  const n=a.createNote({kind:"procedure",content:"Root"}),e=a.createEpisode({...episodeInput,sourceRefs:[{kind:"note",id:n.id}]}),foreign=b.createNote({kind:"role",content:"Private"});
+  const db=new DatabaseSync(a.dbPath);
+  try{
+    assert.throws(()=>db.prepare("UPDATE memory_versions SET details_json=? WHERE side_id=? AND record_id=?").run(JSON.stringify({sourceRefs:[{kind:"episode",id:e.id}]}),A.id,n.recordId),/immutable/);
+    assert.throws(()=>db.prepare("INSERT INTO memory_provenance VALUES(?,?,1,'cycle',NULL,?,1,'context',0)").run(A.id,n.recordId,e.recordId),/immutable/);
+    assert.throws(()=>a.createNote({kind:"role",content:"cross",sourceRefs:[{kind:"record",id:foreign.recordId,version:1}]}),/not found or not visible/);
+    assert.equal(a.listSourceTombstones().total,0);assert.equal(b.listSourceTombstones().total,0);
+    a.forgetEpisode(e.id);assert(a.isSourceForgotten({kind:"note",id:n.id}));
+  }finally{db.close();}
 });
+
 
 test("tombstone writes and soft forgetting roll back together on either write failure", t => {
-  const f = fixture(t), a = f.memory();
-  const e = a.createEpisode({ ...episodeInput, sourceRefs: [{ kind: "message", sessionId: "s", messageId: "e" }] });
-  const n = a.createNote({ kind: "procedure", content: "Atomic", sourceRefs: [{ kind: "message", sessionId: "s", messageId: "n" }] });
-  const db = new DatabaseSync(a.dbPath);
-  try {
-    db.exec(`CREATE TRIGGER fail_source BEFORE INSERT ON side_memory_source_tombstones
-      WHEN json_extract(NEW.source_ref_json,'$.kind')='message' BEGIN SELECT RAISE(ABORT,'blocked source'); END;`);
-    for (const call of [() => a.forgetEpisode(e.id), () => a.forgetNote(n.id)]) assert.throws(call, /blocked source/);
-    assert.equal(a.listSourceTombstones().total, 0); assert.deepEqual(a.readEpisode(e.id), e); assert.deepEqual(a.readNote(n.id), n);
-    db.exec(`DROP TRIGGER fail_source;
-      CREATE TRIGGER fail_episode BEFORE UPDATE ON side_memory_episodes BEGIN SELECT RAISE(ABORT,'blocked forget'); END;
-      CREATE TRIGGER fail_note BEFORE UPDATE ON side_memory_notes BEGIN SELECT RAISE(ABORT,'blocked forget'); END;`);
-    for (const call of [() => a.forgetEpisode(e.id), () => a.forgetNote(n.id)]) assert.throws(call, /blocked forget/);
-    assert.equal(a.listSourceTombstones().total, 0); assert.deepEqual(a.readEpisode(e.id), e); assert.deepEqual(a.readNote(n.id), n);
-    db.exec("DROP TRIGGER fail_episode; DROP TRIGGER fail_note;");
-    const forgottenE = a.forgetEpisode(e.id), forgottenN = a.forgetNote(n.id), tombstones = a.listSourceTombstones();
-    assert.equal(tombstones.total, 4);
-    db.exec(`CREATE TRIGGER reject_reinsert BEFORE INSERT ON side_memory_source_tombstones BEGIN SELECT RAISE(ABORT,'unexpected reinsert'); END;
-      CREATE TRIGGER reject_episode_rewrite BEFORE UPDATE ON side_memory_episodes BEGIN SELECT RAISE(ABORT,'unexpected rewrite'); END;
-      CREATE TRIGGER reject_note_rewrite BEFORE UPDATE ON side_memory_notes BEGIN SELECT RAISE(ABORT,'unexpected rewrite'); END;`);
-    assert.deepEqual(a.forgetEpisode(e.id), forgottenE); assert.deepEqual(a.forgetNote(n.id), forgottenN);
-    assert.deepEqual(a.listSourceTombstones(), tombstones);
-  } finally { db.close(); }
+  const f=fixture(t),a=f.memory(),e=a.createEpisode({...episodeInput,sourceRefs:[{kind:"message",sessionId:"s",messageId:"e"}]}),n=a.createNote({kind:"procedure",content:"Atomic"});
+  const db=new DatabaseSync(a.dbPath);
+  try{
+    db.exec("CREATE TRIGGER fail_source BEFORE INSERT ON memory_tombstones BEGIN SELECT RAISE(ABORT,'blocked source'); END;");
+    for(const call of [()=>a.forgetEpisode(e.id),()=>a.forgetNote(n.id)])assert.throws(call,/blocked source/);
+    assert.equal(a.listSourceTombstones().total,0);assert.deepEqual(a.readEpisode(e.id),e);assert.deepEqual(a.readNote(n.id),n);
+    db.exec("DROP TRIGGER fail_source; CREATE TRIGGER fail_record BEFORE UPDATE ON memory_records BEGIN SELECT RAISE(ABORT,'blocked forget'); END;");
+    for(const call of [()=>a.forgetEpisode(e.id),()=>a.forgetNote(n.id)])assert.throws(call,/blocked forget/);
+    assert.equal(a.listSourceTombstones().total,0);assert.deepEqual(a.readEpisode(e.id),e);assert.deepEqual(a.readNote(n.id),n);
+    db.exec("DROP TRIGGER fail_record;");const forgottenE=a.forgetEpisode(e.id),forgottenN=a.forgetNote(n.id),before=a.listSourceTombstones();
+    db.exec("CREATE TRIGGER reject_reinsert BEFORE INSERT ON memory_tombstones BEGIN SELECT RAISE(ABORT,'unexpected reinsert'); END; CREATE TRIGGER reject_rewrite BEFORE UPDATE ON memory_records BEGIN SELECT RAISE(ABORT,'unexpected rewrite'); END;");
+    assert.deepEqual(a.forgetEpisode(e.id),forgottenE);assert.deepEqual(a.forgetNote(n.id),forgottenN);assert.deepEqual(a.listSourceTombstones(),before);
+  }finally{db.close();}
 });
 
-test("phase-1 databases backfill all sides, source-free records and transitive evidence exactly once", t => {
-  const f = fixture(t), a = f.memory(), b = f.memory(B.id);
-  const ref: MemorySourceRef = { kind: "message", sessionId: "legacy", messageId: "m", logPath: "/legacy/log" };
-  const root = a.createEpisode({ ...episodeInput, sourceRefs: [ref] });
-  const derived = a.createNote({ kind: "decision", content: "Legacy derived", sourceRefs: [{ kind: "episode", id: root.id }] });
-  const emptyE = a.createEpisode({ ...episodeInput, sourceRefs: [] }), emptyN = a.createNote({ kind: "role", content: "Empty sources" });
-  const foreign = b.createNote({ kind: "procedure", content: "Other-side forgotten", sourceRefs: [ref] });
-  const activeRef: MemorySourceRef = { kind: "message", sessionId: "legacy", messageId: "still-active" };
-  const active = a.createEpisode({ ...episodeInput, sourceRefs: [activeRef] });
-  const dbPath = a.dbPath; a.close(); b.close();
-  const db = new DatabaseSync(dbPath);
-  const early = "2025-01-02T03:04:05.000Z", later = "2025-02-03T04:05:06.000Z";
-  try {
-    // Removing the only phase-2 table/marker leaves the exact phase-1 schema.
-    db.exec("DROP TABLE side_memory_source_tombstones; PRAGMA user_version=0;");
-    db.prepare("UPDATE side_memory_episodes SET forgotten_at=?,updated_at=? WHERE id IN (?,?)").run(later, later, root.id, emptyE.id);
-    db.prepare("UPDATE side_memory_notes SET status='forgotten',updated_at=? WHERE id IN (?,?,?)").run(early, derived.id, emptyN.id, foreign.id);
-    const oldEpisodes = db.prepare("SELECT * FROM side_memory_episodes ORDER BY id").all();
-    const oldNotes = db.prepare("SELECT * FROM side_memory_notes ORDER BY id").all();
-    const unrelated = f.memory(C.id);
-    assert.equal(unrelated.listSourceTombstones().total, 0); assert.equal(unrelated.isSourceForgotten(ref), false);
-    const migrated = f.memory(), migratedB = f.memory(B.id);
-    assert.equal(db.prepare("PRAGMA user_version").get()!.user_version, 2);
-    assert.equal(migrated.listSourceTombstones().total, 5); assert.equal(migratedB.listSourceTombstones().total, 2);
-    for (const source of [ref, { kind: "episode", id: root.id }, { kind: "note", id: derived.id }, { kind: "episode", id: emptyE.id }, { kind: "note", id: emptyN.id }] as MemorySourceRef[]) assert.equal(migrated.isSourceForgotten(source), true);
-    assert.equal(migrated.isSourceForgotten(activeRef), false); assert.deepEqual(migrated.readEpisode(active.id), active);
-    const messageTombstone = migrated.listSourceTombstones().items.find(row => row.sourceRef.kind === "message")!;
-    assert.equal(messageTombstone.forgottenAt, early, "shared provenance retains the earliest legacy forget time");
-    assert.throws(() => migrated.createEpisode({ ...episodeInput, sourceRefs: [{ ...ref, logPath: "/moved/log" }] }), /Source has been forgotten/);
-    assert.throws(() => migratedB.createNote({ kind: "role", content: "Replay", sourceRefs: [ref] }), /Source has been forgotten/);
-    assert.deepEqual(db.prepare("SELECT * FROM side_memory_episodes ORDER BY id").all(), oldEpisodes);
-    assert.deepEqual(db.prepare("SELECT * FROM side_memory_notes ORDER BY id").all(), oldNotes);
-    const tombstones = db.prepare("SELECT * FROM side_memory_source_tombstones ORDER BY id").all();
-    db.exec(`CREATE TRIGGER reject_backfill_replay BEFORE INSERT ON side_memory_source_tombstones
-      BEGIN SELECT RAISE(ABORT,'backfill must not run twice'); END;`);
-    migrated.close(); migratedB.close(); unrelated.close();
-    const reopened = f.memory(), reopenedB = f.memory(B.id);
-    assert.equal(reopened.listSourceTombstones().total, 5); assert.equal(reopenedB.listSourceTombstones().total, 2);
-    assert.equal(reopened.forgetEpisode(emptyE.id).forgottenAt, later);
-    assert.equal(reopened.forgetNote(emptyN.id).updatedAt, early);
-    assert.deepEqual(db.prepare("SELECT * FROM side_memory_source_tombstones ORDER BY id").all(), tombstones);
-  } finally { db.close(); }
+
+test("legacy phase-1 database reads refuse implicit upgrades and leave all bytes unchanged", t => {
+  const f=fixture(t),path=join(f.root,"pi-handoff","memory.sqlite");mkdirSync(join(f.root,"pi-handoff"));
+  const db=new DatabaseSync(path);
+  db.exec(readFileSync(new URL("../docs/database-design/validation/legacy-memory-v0.sql",import.meta.url),"utf8"));db.close();
+  const before=readFileSync(path);
+  assert.throws(()=>f.memory(),/explicit maintenance required/);
+  assert.throws(()=>new MemoryStore(f.root,A.id,{readOnly:true}),/explicit maintenance required/);
+  assert.deepEqual(readFileSync(path),before);
 });
