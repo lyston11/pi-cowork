@@ -11,7 +11,8 @@ import { HandoffStore } from "../store.ts";
 import { collectTaskEvidence, collectHostLog, readLogBatch, visibleMessage, redactMemory, ingestDesktopBatch } from "../memory-ingest.ts";
 import { MemoryBudget, parseCompression, runMemoryWorker } from "../memory-worker.ts";
 import { executeMemory } from "../memory-tools.ts";
-import { loadMemoryConfig } from "../memory-config.ts";
+import { hash } from "../memory-validation.ts";
+import type { ClaimedCompression } from "../memory-types.ts";
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), "memory-pipeline-")), state = join(root, "state"), channel = join(state, "channel");
@@ -21,7 +22,7 @@ function fixture(t: TestContext) {
   board.register({ id: "a", name: "A", sessionId: "session-a", pid: process.pid, worktree: root, branch: "main", clientKind: "pi" });
   board.register({ id: "b", name: "B", sessionId: "session-b", pid: process.pid, worktree: root, branch: "main", clientKind: "desktop" });
   const a = board.sessionSide("session-a")!, b = board.sessionSide("session-b")!;
-  const memory = new MemoryStore(channel, a.id);
+  const memory = new MemoryStore(channel, a.id, { binding:{ sessionId:a.sessionId,bindingGeneration:a.bindingGeneration } });
   t.after(() => { memory.close(); board.close(); if (previous === undefined) delete process.env.PI_COWORK_STATE_DIR; else process.env.PI_COWORK_STATE_DIR = previous; rmSync(root, { recursive: true, force: true }); });
   const config = (baseUrl: string, extra = {}) => writeFileSync(join(state, "memory-config.json"), JSON.stringify({ profiles: { local: { runner: "http", baseUrl, model: "mock", timeoutMs: 1000 } }, defaultProfile: "local", debounceMs: 0, maxInputTokens: 20000, ...extra }));
   return { root, state, channel, board, a, b, memory, config };
@@ -35,6 +36,17 @@ async function server(t: TestContext, handler: (body: any, res: any) => void | P
   app.listen(0, "127.0.0.1"); await once(app, "listening");
   t.after(async () => { app.closeAllConnections(); await new Promise<void>(resolve => app.close(() => resolve())); });
   return `http://127.0.0.1:${(app.address() as any).port}/v1`;
+}
+function successfulCall(f: ReturnType<typeof fixture>, claim: ClaimedCompression, now = Date.now(), dispatchOnly = false) {
+  const budget = new MemoryBudget(f.state);
+  try {
+    const call = f.memory.jobs.planCall(claim,{ profileId:"local",runner:"http",model:"mock",configHash:hash("config"),requestHash:hash("prompt"),inputTokens:20,outputTokens:20,deadlineMs:now+500 },now);
+    const reservation = budget.reserve(call,{ maxConcurrency:10,maxCallsPerDay:100,maxTokensPerDay:100000 },claim.owner,now);
+    f.memory.jobs.confirmReservation(claim,reservation.receipt!,now);
+    f.memory.jobs.markDispatching(claim,budget.dispatch(call.callId,claim.owner,now),now);
+    if (!dispatchOnly) { f.memory.jobs.completeCall(call.callId,{ state:"succeeded" },now); f.memory.jobs.settleCall(budget,call.callId,now); }
+    return call;
+  } finally { budget.close(); }
 }
 function respond(res: any, result = output()) { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(result) } }] })); }
 
@@ -57,41 +69,41 @@ test("task and commit feeds are participant-scoped, incremental, deduplicated an
 });
 
 test("side lease excludes other connections; expired lease recovers and failure retains sources with backoff", t => {
-  const f = fixture(t), other = new MemoryStore(f.channel, f.a.id);
+  const f = fixture(t), other = new MemoryStore(f.channel, f.a.id, { binding:{ sessionId:f.a.sessionId,bindingGeneration:f.a.bindingGeneration } });
   t.after(() => other.close());
   f.memory.ingestEvidence([evidence("one"), evidence("two")]);
   const job = f.memory.prepareCompression("local", 0, 20000)!;
   const now = Date.now(), claim = f.memory.claimCompression("first", 3, 1000, now)!;
   assert(claim); assert.equal(other.claimCompression("second", 3, 1000, now), null);
   const renewed = other.claimCompression("second", 3, 1000, now + 1001)!;
-  assert.equal(renewed.job.id, job.id); assert.equal(renewed.job.attempts, 2);
+  assert.equal(renewed.job.id, job.id); assert.equal(renewed.job.attempts, 0); assert.equal(renewed.fence, 2);
   const parsed = parseCompression(JSON.stringify(output()), "mock");
   assert.throws(() => f.memory.publishCompression(claim, "first", parsed.episode, []), /Stale/);
   other.failCompression(job.id, "second", "timeout", now + 1002);
   assert.equal(other.claimCompression("third", 3, 1000, now + 1003), null);
-  assert.equal(other.pipelineStatus().jobs[0].next_attempt_at, now + 1002 + 60000);
+  assert.equal(other.pipelineStatus().jobs[0].next_attempt_at, now + 1002 + 30000);
   assert.equal(other.readCompressionJob(job.id).sourceRange.length, 0);
   assert.equal(other.claimCompression("third", 3, 1000, now + 62000)!.evidence.length, 2);
 });
 
-test("atomic publish rejects concurrent memory edits, forgotten sources and invented citations", t => {
+test("atomic publish permits unrelated note edits, rejects invented citations and retains full forget dependencies", t => {
   const f = fixture(t);
-  f.memory.ingestEvidence([evidence("one")]); f.memory.prepareCompression("local", 0, 20000);
-  const claim = f.memory.claimCompression("worker", 3, 60000)!;
-  const parsed = parseCompression(JSON.stringify(output()), "mock");
-  f.memory.createNote({ kind: "decision", content: "New authoritative correction", scope: "task" });
-  assert.throws(() => f.memory.publishCompression(claim, "worker", parsed.episode, parsed.notes), /revision/);
-  assert.equal(f.memory.listEpisodes().total, 0);
-  f.memory.failCompression(claim.job.id, "worker", "stale", 0);
-  const next = f.memory.claimCompression("worker2", 3, 60000)!;
-  assert.throws(() => f.memory.publishCompression(next, "worker2", { ...parsed.episode, sourceRefs: [{ kind: "task", taskId: 999 }] }, []), /outside/);
-  const forgotten = f.memory.createNote({ kind: "pitfall", content: "Forget me", sourceRefs: [{ kind: "task", taskId: 1 }] });
+  f.memory.ingestEvidence([evidence("one")]); f.memory.prepareCompression("local",0,20000);
+  const claim = f.memory.claimCompression("worker",3,60000)!;
+  const parsed = parseCompression(JSON.stringify(output()),"mock");
+  assert.throws(() => f.memory.publishCompression(claim,"worker",parsed.episode,[]),/persisted successful call/);
+  successfulCall(f,claim);
+  assert.throws(() => f.memory.publishCompression(claim,"worker",{ ...parsed.episode,sourceRefs:[{ kind:"task",taskId:999 }] },[]),/outside/);
+  f.memory.createNote({ kind:"decision",content:"Unrelated correction",scope:"task" });
+  const published = f.memory.publishCompression(claim,"worker",parsed.episode,parsed.notes);
+  assert.equal(f.memory.listEpisodes().total,1);
+  assert.equal(f.memory.publishCompression(claim,"worker",parsed.episode,parsed.notes).id,published.id);
+  const forgotten = f.memory.createNote({ kind:"pitfall",content:"Forget me",sourceRefs:[{ kind:"task",taskId:1 }] });
   f.memory.forgetNote(forgotten.id);
-  assert.throws(() => f.memory.publishCompression(next, "worker2", parsed.episode, []), /revision|forgotten/);
+  assert.equal(f.memory.listEpisodes().total,0);
   const before = f.memory.pipelineStatus().unbatched;
   f.memory.ingestEvidence([evidence("replay")]);
-  assert.equal(f.memory.pipelineStatus().unbatched, before);
-  assert.equal(f.memory.listEpisodes().total, 0);
+  assert.equal(f.memory.pipelineStatus().unbatched,before);
 });
 
 test("Pi, Desktop blocks and AGY steps expose visible text only", () => {
@@ -161,7 +173,7 @@ test("mock HTTP compression publishes atomically with no hot DB lock or resume w
   assert.equal(calls, 1); assert.equal(f.memory.listEpisodes().total, 1); assert.equal(f.memory.listNotes().total, 1);
   assert.equal(f.memory.pipelineStatus().counts.done, 1);
   const status = executeMemory({ action: "status" }, f.board, f.a) as any;
-  assert.equal(status.compression.profile, "local"); assert.equal(status.counts.episodes, 1);
+  assert.equal(status.compression.profile, "local"); assert.equal(status.counts.storedRecords.episode, 1); assert.equal(status.counts.totalExact,false);
   assert.equal(status.collection.hasGap, true);
 });
 
@@ -174,21 +186,26 @@ test("unconfigured and malformed JSON retain evidence without immediate retry or
   const failed = await runMemoryWorker(f.memory);
   assert.equal(failed.state, "failed"); assert.match(failed.gap!, /JSON/);
   const job = f.memory.readCompressionJob(failed.jobId!);
-  assert.equal(job.attempts, 1); assert.equal(job.status, "failed");
+  assert.equal(job.attempts, 1); assert.equal(job.status, "pending"); assert.equal(job.state, "retry");
   assert.equal((await runMemoryWorker(f.memory)).state, "idle"); assert.equal(calls, 1);
   assert.equal(f.memory.listEpisodes().total, 0);
 });
 
 test("user-level daily and concurrency budgets are shared across connections and survive reopen", t => {
-  const f = fixture(t); f.config("http://127.0.0.1:1/v1", { maxConcurrency: 1, maxCallsPerDay: 2, maxTokensPerDay: 100 });
-  const config = loadMemoryConfig().config!, one = new MemoryBudget(f.state), two = new MemoryBudget(f.state);
+  const f = fixture(t), one = new MemoryBudget(f.state), two = new MemoryBudget(f.state);
+  const limits = { maxConcurrency:1,maxCallsPerDay:2,maxTokensPerDay:100 };
+  const call = (id: string, ordinal: number, now = 1000) => ({ callId:id,channelId:"channel",sideId:"side",jobId:"job",attemptId:"attempt",ordinal,
+    profileId:"local",runner:"http" as const,model:"mock",configHash:hash("config"),requestHash:hash("request"),inputTokens:25,outputTokens:25,deadlineMs:now+1000 });
   try {
-    assert(one.reserve("a", 50, config, 1000, 1000));
-    assert.equal(two.reserve("b", 20, config, 1000, 1000), false);
-    one.release("a"); assert(two.reserve("b", 50, config, 1000, 1001)); two.release("b");
-    assert.equal(one.reserve("c", 1, config, 1000, 1002), false);
-    assert(one.reserve("next-day", 1, config, 1000, 86401000));
+    assert(one.reserve(call("a",1),limits,"owner",1000).accepted);
+    assert.equal(two.reserve(call("b",2),limits,"owner",1000).accepted,false);
+    one.dispatch("a","owner",1000); one.settle("a",{ state:"succeeded" },1001);
+    assert(two.reserve(call("b",2),limits,"owner",1001).accepted);
+    two.dispatch("b","owner",1001); two.settle("b",{ state:"succeeded" },1002);
+    assert.equal(one.reserve(call("c",3),limits,"owner",1002).accepted,false);
   } finally { one.close(); two.close(); }
+  const reopened = new MemoryBudget(f.state);
+  try { assert.equal(reopened.usage("1970-01-01").calls,2); assert.equal(reopened.usage("1970-01-01").tokens,100); } finally { reopened.close(); }
 });
 
 
@@ -206,7 +223,7 @@ test("changes and forgetting during an actual model request discard stale result
   finish();
   assert.equal((await running).state, "failed"); assert.equal(calls, 1);
   assert.equal(f.memory.listEpisodes().total, 0);
-  assert.equal(f.memory.pipelineStatus().counts.failed, 1);
+  assert.equal(f.memory.pipelineStatus().counts.pending, 1);
 });
 
 test("timeout retries only explicitly configured fallback and each request is budgeted", async t => {
@@ -218,20 +235,22 @@ test("timeout retries only explicitly configured fallback and each request is bu
   assert.equal((await runMemoryWorker(f.memory)).state, "done");
   assert.equal(stalled, 1); assert.equal(successful, 1);
   const budget = new DatabaseSync(join(f.state, "memory-budget.sqlite"));
-  try { assert.equal(budget.prepare("SELECT calls FROM daily").get()!.calls, 2); } finally { budget.close(); }
+  try { assert.equal(budget.prepare("SELECT calls FROM daily_budget_usage").get()!.calls, 2); } finally { budget.close(); }
 });
 
 test("last crashed lease becomes failed after max attempts instead of running forever", t => {
   const f = fixture(t); f.memory.ingestEvidence([evidence("one")]); f.memory.prepareCompression("local", 0, 20000);
   const now = Date.now(), claim = f.memory.claimCompression("dead", 1, 1000, now)!;
+  successfulCall(f,claim,now,true);
   assert.equal(f.memory.claimCompression("new", 1, 1000, now + 1001), null);
   assert.equal(f.memory.readCompressionJob(claim.job.id).status, "failed");
-  assert.match(f.memory.readCompressionJob(claim.job.id).lastError!, /expired/);
+  assert.match(f.memory.readCompressionJob(claim.job.id).lastError!, /LEASE_EXPIRED/);
 });
 
 test("a bad note rolls back episode insertion and done state in the same publication transaction", t => {
   const f = fixture(t); f.memory.ingestEvidence([evidence("one")]); f.memory.prepareCompression("local", 0, 20000);
   const claim = f.memory.claimCompression("worker", 3, 60000)!, parsed = parseCompression(JSON.stringify(output()), "mock");
+  successfulCall(f,claim);
   const revision = f.memory.memoryRevision();
   assert.throws(() => f.memory.publishCompression(claim, "worker", parsed.episode, [{ ...parsed.notes[0], content: "" }]));
   assert.equal(f.memory.listEpisodes().total, 0); assert.equal(f.memory.memoryRevision(), revision);
@@ -255,7 +274,7 @@ test("all native formats resume using byte cursors without leaking hidden blocks
   }
   assert.equal(f.memory.pipelineStatus().unbatched, 3);
   const raw = new DatabaseSync(f.memory.dbPath);
-  try { const payloads = JSON.stringify(raw.prepare("SELECT payload_json FROM side_memory_evidence").all()); assert(!/PRIVATE|SECRET/.test(payloads)); assert(payloads.includes("PASS")); } finally { raw.close(); }
+  try { const payloads = JSON.stringify(raw.prepare("SELECT payload_json FROM evidence_snapshots").all()); assert(!/PRIVATE|SECRET/.test(payloads)); assert(payloads.includes("PASS")); } finally { raw.close(); }
 });
 
 test("default input budget forms small runnable batches without silently losing source records", async t => {
@@ -295,4 +314,26 @@ test("budget denial defers without spending model attempts; formerly unconfigure
   const job = f.memory.readCompressionJob(result.jobId!);
   assert.equal(job.attempts, 0); assert.equal(job.status, "pending"); assert.equal(job.modelProfile, "local");
   assert.equal((await runMemoryWorker(f.memory)).state, "idle");
+});
+
+
+test("late worker response persists real usage after lease recovery without restoring publication authority", async t => {
+  const f=fixture(t); let requests=0;
+  f.config("http://127.0.0.1:1/v1"); f.memory.ingestEvidence([evidence("late")]);
+  t.mock.method(globalThis,"fetch",async () => {
+    requests++;
+    const job=f.memory.listCompressionJobs().items[0], expired=Date.parse(job.leaseUntil!)+1;
+    t.mock.method(Date,"now",() => expired);
+    f.memory.jobs.recoverExpired(expired,3);
+    return Response.json({ choices:[{ message:{ content:JSON.stringify(output()) } }],usage:{ prompt_tokens:123,completion_tokens:45 } });
+  });
+  const result=await runMemoryWorker(f.memory);
+  assert.equal(result.state,"failed"); assert.equal(requests,1); assert.equal(f.memory.listEpisodes().total,0);
+  const db=new DatabaseSync(f.memory.dbPath);
+  try {
+    const call=db.prepare("SELECT * FROM memory_calls").get()!;
+    assert.equal(call.state,"succeeded"); assert.equal(call.actual_input_tokens,123); assert.equal(call.actual_output_tokens,45);
+    const budget=new MemoryBudget(f.state);
+    try { assert.equal(budget.read(String(call.call_id))!.actualInputTokens,123); } finally { budget.close(); }
+  } finally { db.close(); }
 });

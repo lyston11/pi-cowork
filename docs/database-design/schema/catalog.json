@@ -1,0 +1,4815 @@
+{
+  "memory": {
+    "ddlSha256": "e4156bc3e68a61e3e92c67a65c73b170c55de4395921dc52673eb118d0010f68",
+    "tables": {
+      "db_meta": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "singleton",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "family",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "store_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "channel_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "import_manifest_hash",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 5,
+            "name": "schema_version",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 6,
+            "name": "min_reader",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 7,
+            "name": "min_writer",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 8,
+            "name": "mode",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 9,
+            "name": "created_at_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [],
+        "indexes": [],
+        "checks": [
+          "singleton = 1",
+          "family = 'cowork-memory'",
+          "length(store_id) BETWEEN 1 AND 128",
+          "length(channel_id) BETWEEN 1 AND 128",
+          "import_manifest_hash IS NULL OR (length(import_manifest_hash)=64 AND import_manifest_hash NOT GLOB '*[^0-9a-f]*')",
+          "schema_version = 3",
+          "min_reader = 3",
+          "min_writer = 3",
+          "mode IN ('migrating','ready','read_only')",
+          "created_at_ms >= 0"
+        ],
+        "triggers": []
+      },
+      "evidence_snapshots": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "side_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "evidence_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 2,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "source_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "source_revision",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "task_id",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 5,
+            "name": "stream_id",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 6,
+            "name": "start_position",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 7,
+            "name": "end_position",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 8,
+            "name": "payload_version",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 9,
+            "name": "redaction_version",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 10,
+            "name": "payload_json",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 11,
+            "name": "content_hash",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 12,
+            "name": "observed_at_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [
+          {
+            "id": 0,
+            "seq": 0,
+            "table": "source_streams",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 0,
+            "seq": 1,
+            "table": "source_streams",
+            "from": "stream_id",
+            "to": "stream_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 0,
+            "table": "memory_sources",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 1,
+            "table": "memory_sources",
+            "from": "source_id",
+            "to": "source_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          }
+        ],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "evidence_task_lookup",
+            "unique": 0,
+            "origin": "c",
+            "partial": 1,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 4,
+                "name": "task_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 1,
+                "name": "evidence_id"
+              }
+            ],
+            "sql": "CREATE INDEX evidence_task_lookup ON evidence_snapshots(side_id,task_id,evidence_id) WHERE task_id IS NOT NULL"
+          },
+          {
+            "seq": 1,
+            "name": "evidence_stream_range",
+            "unique": 0,
+            "origin": "c",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 5,
+                "name": "stream_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 7,
+                "name": "end_position"
+              },
+              {
+                "seqno": 3,
+                "cid": 1,
+                "name": "evidence_id"
+              }
+            ],
+            "sql": "CREATE INDEX evidence_stream_range ON evidence_snapshots(side_id,stream_id,end_position,evidence_id)"
+          },
+          {
+            "seq": 2,
+            "name": "sqlite_autoindex_evidence_snapshots_2",
+            "unique": 1,
+            "origin": "u",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 2,
+                "name": "source_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 3,
+                "name": "source_revision"
+              }
+            ],
+            "sql": null
+          },
+          {
+            "seq": 3,
+            "name": "sqlite_autoindex_evidence_snapshots_1",
+            "unique": 1,
+            "origin": "pk",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 1,
+                "name": "evidence_id"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "source_revision >= 1",
+          "task_id>=1",
+          "payload_version = 1",
+          "redaction_version >= 1",
+          "json_valid(payload_json) AND json_type(payload_json)='object' AND length(CAST(payload_json AS BLOB))<=65536",
+          "length(content_hash)=64 AND content_hash NOT GLOB '*[^0-9a-f]*'",
+          "observed_at_ms >= 0",
+          "(stream_id IS NULL AND start_position IS NULL AND end_position IS NULL) OR\n        (stream_id IS NOT NULL AND start_position IS NOT NULL AND end_position IS NOT NULL AND start_position>=0 AND end_position>=start_position)"
+        ],
+        "triggers": [
+          {
+            "name": "evidence_no_delete",
+            "sql": "CREATE TRIGGER evidence_no_delete BEFORE DELETE ON evidence_snapshots BEGIN SELECT RAISE(ABORT,'retention requires a separate approved operation'); END"
+          },
+          {
+            "name": "evidence_no_update",
+            "sql": "CREATE TRIGGER evidence_no_update BEFORE UPDATE ON evidence_snapshots BEGIN SELECT RAISE(ABORT,'immutable evidence'); END"
+          },
+          {
+            "name": "evidence_replay_barrier",
+            "sql": "CREATE TRIGGER evidence_replay_barrier BEFORE INSERT ON evidence_snapshots BEGIN\n  SELECT CASE WHEN EXISTS(SELECT 1 FROM memory_forbidden_sources s WHERE s.side_id=NEW.side_id AND s.source_id=NEW.source_id)\n    THEN RAISE(ABORT,'forgotten evidence replay') END;\nEND"
+          }
+        ]
+      },
+      "legacy_record_ids": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "side_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "legacy_kind",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 2,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "legacy_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 3,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "record_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "version",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [
+          {
+            "id": 0,
+            "seq": 0,
+            "table": "memory_versions",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 0,
+            "seq": 1,
+            "table": "memory_versions",
+            "from": "record_id",
+            "to": "record_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 0,
+            "seq": 2,
+            "table": "memory_versions",
+            "from": "version",
+            "to": "version",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          }
+        ],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "sqlite_autoindex_legacy_record_ids_1",
+            "unique": 1,
+            "origin": "pk",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 1,
+                "name": "legacy_kind"
+              },
+              {
+                "seqno": 2,
+                "cid": 2,
+                "name": "legacy_id"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "legacy_kind IN ('episode','note')"
+        ],
+        "triggers": [
+          {
+            "name": "aliases_no_delete",
+            "sql": "CREATE TRIGGER aliases_no_delete BEFORE DELETE ON legacy_record_ids BEGIN SELECT RAISE(ABORT,'immutable migration alias'); END"
+          },
+          {
+            "name": "aliases_no_update",
+            "sql": "CREATE TRIGGER aliases_no_update BEFORE UPDATE ON legacy_record_ids BEGIN SELECT RAISE(ABORT,'immutable migration alias'); END"
+          }
+        ]
+      },
+      "memory_attempts": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "side_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "attempt_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 2,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "job_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "fence",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "session_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 5,
+            "name": "binding_generation",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 6,
+            "name": "owner",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 7,
+            "name": "state",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 8,
+            "name": "started_at_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 9,
+            "name": "ended_at_ms",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 10,
+            "name": "error_code",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [
+          {
+            "id": 0,
+            "seq": 0,
+            "table": "memory_jobs",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 0,
+            "seq": 1,
+            "table": "memory_jobs",
+            "from": "job_id",
+            "to": "job_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          }
+        ],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "attempts_one_running_job",
+            "unique": 1,
+            "origin": "c",
+            "partial": 1,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 2,
+                "name": "job_id"
+              }
+            ],
+            "sql": "CREATE UNIQUE INDEX attempts_one_running_job ON memory_attempts(side_id,job_id) WHERE state='running'"
+          },
+          {
+            "seq": 1,
+            "name": "sqlite_autoindex_memory_attempts_3",
+            "unique": 1,
+            "origin": "u",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 2,
+                "name": "job_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 3,
+                "name": "fence"
+              },
+              {
+                "seqno": 3,
+                "cid": 1,
+                "name": "attempt_id"
+              }
+            ],
+            "sql": null
+          },
+          {
+            "seq": 2,
+            "name": "sqlite_autoindex_memory_attempts_2",
+            "unique": 1,
+            "origin": "u",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 2,
+                "name": "job_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 3,
+                "name": "fence"
+              }
+            ],
+            "sql": null
+          },
+          {
+            "seq": 3,
+            "name": "sqlite_autoindex_memory_attempts_1",
+            "unique": 1,
+            "origin": "pk",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 1,
+                "name": "attempt_id"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "fence>=1",
+          "binding_generation>=1",
+          "state IN ('running','succeeded','failed','expired','unknown','cancelled')",
+          "started_at_ms>=0",
+          "(state='running' AND ended_at_ms IS NULL) OR (state<>'running' AND ended_at_ms IS NOT NULL AND ended_at_ms>=started_at_ms)"
+        ],
+        "triggers": [
+          {
+            "name": "attempts_initial",
+            "sql": "CREATE TRIGGER attempts_initial BEFORE INSERT ON memory_attempts BEGIN\n  SELECT CASE WHEN NEW.state<>'running' OR NOT EXISTS(SELECT 1 FROM memory_jobs j WHERE j.side_id=NEW.side_id AND j.job_id=NEW.job_id\n    AND j.state='running' AND j.fence=NEW.fence AND j.lease_owner=NEW.owner AND j.lease_until_ms>NEW.started_at_ms)\n    THEN RAISE(ABORT,'attempt needs the current live job fence') END;\nEND"
+          },
+          {
+            "name": "attempts_no_delete",
+            "sql": "CREATE TRIGGER attempts_no_delete BEFORE DELETE ON memory_attempts BEGIN SELECT RAISE(ABORT,'retain attempt audit'); END"
+          },
+          {
+            "name": "attempts_update",
+            "sql": "CREATE TRIGGER attempts_update BEFORE UPDATE ON memory_attempts BEGIN\n  SELECT CASE WHEN NEW.side_id<>OLD.side_id OR NEW.attempt_id<>OLD.attempt_id OR NEW.job_id<>OLD.job_id OR NEW.fence<>OLD.fence\n    OR NEW.owner<>OLD.owner OR NEW.session_id<>OLD.session_id OR NEW.binding_generation<>OLD.binding_generation\n    OR NEW.started_at_ms<>OLD.started_at_ms OR OLD.state<>'running' OR NEW.state='running'\n    THEN RAISE(ABORT,'attempt identity/terminal violation') END;\nEND"
+          }
+        ]
+      },
+      "memory_calls": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "side_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "call_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 2,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "attempt_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "ordinal",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "profile_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 5,
+            "name": "config_hash",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 6,
+            "name": "actual_input_tokens",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 7,
+            "name": "actual_output_tokens",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 8,
+            "name": "usage_source",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": "'unknown'",
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 9,
+            "name": "error_code",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 10,
+            "name": "state",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 11,
+            "name": "request_deadline_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 12,
+            "name": "created_at_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 13,
+            "name": "completed_at_ms",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [
+          {
+            "id": 0,
+            "seq": 0,
+            "table": "memory_attempts",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 0,
+            "seq": 1,
+            "table": "memory_attempts",
+            "from": "attempt_id",
+            "to": "attempt_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          }
+        ],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "calls_attempt",
+            "unique": 0,
+            "origin": "c",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 2,
+                "name": "attempt_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 10,
+                "name": "state"
+              },
+              {
+                "seqno": 3,
+                "cid": 3,
+                "name": "ordinal"
+              }
+            ],
+            "sql": "CREATE INDEX calls_attempt ON memory_calls(side_id,attempt_id,state,ordinal)"
+          },
+          {
+            "seq": 1,
+            "name": "sqlite_autoindex_memory_calls_3",
+            "unique": 1,
+            "origin": "u",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 2,
+                "name": "attempt_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 3,
+                "name": "ordinal"
+              }
+            ],
+            "sql": null
+          },
+          {
+            "seq": 2,
+            "name": "sqlite_autoindex_memory_calls_2",
+            "unique": 1,
+            "origin": "u",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 1,
+                "name": "call_id"
+              }
+            ],
+            "sql": null
+          },
+          {
+            "seq": 3,
+            "name": "sqlite_autoindex_memory_calls_1",
+            "unique": 1,
+            "origin": "pk",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 1,
+                "name": "call_id"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "ordinal>=1",
+          "length(config_hash)=64 AND config_hash NOT GLOB '*[^0-9a-f]*'",
+          "actual_input_tokens>=0",
+          "actual_output_tokens>=0",
+          "usage_source IN ('unknown','provider','cli')",
+          "state IN ('planned','reserved','dispatching','succeeded','failed','unknown','cancelled')",
+          "created_at_ms>=0",
+          "request_deadline_ms>created_at_ms",
+          "(usage_source='unknown' AND actual_input_tokens IS NULL AND actual_output_tokens IS NULL) OR\n    (usage_source<>'unknown' AND (actual_input_tokens IS NOT NULL OR actual_output_tokens IS NOT NULL))",
+          "state NOT IN ('planned','reserved','dispatching','cancelled') OR usage_source='unknown'",
+          "(state IN ('planned','reserved','dispatching') AND completed_at_ms IS NULL) OR\n        (state IN ('succeeded','failed','unknown','cancelled') AND completed_at_ms IS NOT NULL AND completed_at_ms>=created_at_ms)"
+        ],
+        "triggers": [
+          {
+            "name": "calls_initial",
+            "sql": "CREATE TRIGGER calls_initial BEFORE INSERT ON memory_calls BEGIN\n  SELECT CASE WHEN NEW.state<>'planned' OR NOT EXISTS(SELECT 1 FROM memory_attempts a JOIN memory_jobs j USING(side_id,job_id)\n    WHERE a.side_id=NEW.side_id AND a.attempt_id=NEW.attempt_id AND a.state='running' AND j.state='running' AND j.fence=a.fence\n      AND j.lease_until_ms>NEW.created_at_ms)\n    THEN RAISE(ABORT,'call needs the current live attempt') END;\nEND"
+          },
+          {
+            "name": "calls_no_delete",
+            "sql": "CREATE TRIGGER calls_no_delete BEFORE DELETE ON memory_calls BEGIN SELECT RAISE(ABORT,'retain call audit'); END"
+          },
+          {
+            "name": "calls_update",
+            "sql": "CREATE TRIGGER calls_update BEFORE UPDATE ON memory_calls BEGIN\n  SELECT CASE WHEN NEW.side_id<>OLD.side_id OR NEW.call_id<>OLD.call_id OR NEW.attempt_id<>OLD.attempt_id OR NEW.ordinal<>OLD.ordinal\n    OR NEW.profile_id<>OLD.profile_id OR NEW.config_hash<>OLD.config_hash OR NEW.request_deadline_ms<>OLD.request_deadline_ms OR NEW.created_at_ms<>OLD.created_at_ms\n    OR NOT ((OLD.state='planned' AND NEW.state IN ('reserved','cancelled','unknown')) OR\n      (OLD.state='reserved' AND NEW.state IN ('dispatching','cancelled','unknown')) OR\n      (OLD.state='dispatching' AND NEW.state IN ('succeeded','failed','unknown')) OR\n      (OLD.state='unknown' AND NEW.state IN ('succeeded','failed')))\n    THEN RAISE(ABORT,'call identity/state violation') END;\nEND"
+          }
+        ]
+      },
+      "memory_injections": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "side_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "binding_generation",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 2,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "session_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 3,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "snapshot_hash",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "injected_at_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "sqlite_autoindex_memory_injections_1",
+            "unique": 1,
+            "origin": "pk",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 1,
+                "name": "binding_generation"
+              },
+              {
+                "seqno": 2,
+                "cid": 2,
+                "name": "session_id"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "binding_generation>=0",
+          "length(snapshot_hash)=64 AND snapshot_hash NOT GLOB '*[^0-9a-f]*'",
+          "injected_at_ms>=0"
+        ],
+        "triggers": [
+          {
+            "name": "injections_no_delete",
+            "sql": "CREATE TRIGGER injections_no_delete BEFORE DELETE ON memory_injections BEGIN SELECT RAISE(ABORT,'one-shot receipt is immutable'); END"
+          },
+          {
+            "name": "injections_no_update",
+            "sql": "CREATE TRIGGER injections_no_update BEFORE UPDATE ON memory_injections BEGIN SELECT RAISE(ABORT,'one-shot receipt is immutable'); END"
+          }
+        ]
+      },
+      "memory_job_inputs": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "side_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "job_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 2,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "input_index",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 3,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "evidence_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "require_current",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [
+          {
+            "id": 0,
+            "seq": 0,
+            "table": "evidence_snapshots",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 0,
+            "seq": 1,
+            "table": "evidence_snapshots",
+            "from": "evidence_id",
+            "to": "evidence_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 0,
+            "table": "memory_jobs",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 1,
+            "table": "memory_jobs",
+            "from": "job_id",
+            "to": "job_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          }
+        ],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "job_inputs_reverse",
+            "unique": 0,
+            "origin": "c",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 3,
+                "name": "evidence_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 1,
+                "name": "job_id"
+              }
+            ],
+            "sql": "CREATE INDEX job_inputs_reverse ON memory_job_inputs(side_id,evidence_id,job_id)"
+          },
+          {
+            "seq": 1,
+            "name": "sqlite_autoindex_memory_job_inputs_2",
+            "unique": 1,
+            "origin": "u",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 1,
+                "name": "job_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 3,
+                "name": "evidence_id"
+              }
+            ],
+            "sql": null
+          },
+          {
+            "seq": 2,
+            "name": "sqlite_autoindex_memory_job_inputs_1",
+            "unique": 1,
+            "origin": "pk",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 1,
+                "name": "job_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 2,
+                "name": "input_index"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "input_index>=0",
+          "require_current IN (0,1)"
+        ],
+        "triggers": [
+          {
+            "name": "inputs_insert",
+            "sql": "CREATE TRIGGER inputs_insert BEFORE INSERT ON memory_job_inputs BEGIN\n  SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM memory_jobs j WHERE j.side_id=NEW.side_id AND j.job_id=NEW.job_id AND j.state='draft')\n    THEN RAISE(ABORT,'job inputs frozen') END;\nEND"
+          },
+          {
+            "name": "inputs_no_delete",
+            "sql": "CREATE TRIGGER inputs_no_delete BEFORE DELETE ON memory_job_inputs BEGIN SELECT RAISE(ABORT,'immutable job inputs'); END"
+          },
+          {
+            "name": "inputs_no_update",
+            "sql": "CREATE TRIGGER inputs_no_update BEFORE UPDATE ON memory_job_inputs BEGIN SELECT RAISE(ABORT,'immutable job inputs'); END"
+          }
+        ]
+      },
+      "memory_job_targets": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "side_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "job_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 2,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "record_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 3,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "expected_version",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "expected_revision",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 5,
+            "name": "expected_verification_seq",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [
+          {
+            "id": 0,
+            "seq": 0,
+            "table": "memory_versions",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 0,
+            "seq": 1,
+            "table": "memory_versions",
+            "from": "record_id",
+            "to": "record_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 0,
+            "seq": 2,
+            "table": "memory_versions",
+            "from": "expected_version",
+            "to": "version",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 0,
+            "table": "memory_jobs",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 1,
+            "table": "memory_jobs",
+            "from": "job_id",
+            "to": "job_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          }
+        ],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "sqlite_autoindex_memory_job_targets_1",
+            "unique": 1,
+            "origin": "pk",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 1,
+                "name": "job_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 2,
+                "name": "record_id"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "expected_revision>=0",
+          "expected_verification_seq>=0"
+        ],
+        "triggers": [
+          {
+            "name": "targets_insert",
+            "sql": "CREATE TRIGGER targets_insert BEFORE INSERT ON memory_job_targets BEGIN\n  SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM memory_jobs j WHERE j.side_id=NEW.side_id AND j.job_id=NEW.job_id AND j.state='draft')\n    THEN RAISE(ABORT,'job targets frozen') END;\nEND"
+          },
+          {
+            "name": "targets_no_delete",
+            "sql": "CREATE TRIGGER targets_no_delete BEFORE DELETE ON memory_job_targets BEGIN SELECT RAISE(ABORT,'immutable job targets'); END"
+          },
+          {
+            "name": "targets_no_update",
+            "sql": "CREATE TRIGGER targets_no_update BEFORE UPDATE ON memory_job_targets BEGIN SELECT RAISE(ABORT,'immutable job targets'); END"
+          }
+        ]
+      },
+      "memory_jobs": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "side_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "job_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 2,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "kind",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "idempotency_key",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "retry_of_job_id",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 5,
+            "name": "state",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 6,
+            "name": "input_hash",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 7,
+            "name": "policy_json",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 8,
+            "name": "policy_hash",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 9,
+            "name": "next_attempt_at_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 10,
+            "name": "max_attempts",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 11,
+            "name": "legacy_attempts",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": "0",
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 12,
+            "name": "legacy_state",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 13,
+            "name": "fence",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": "0",
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 14,
+            "name": "lease_owner",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 15,
+            "name": "lease_until_ms",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 16,
+            "name": "error_code",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 17,
+            "name": "created_at_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 18,
+            "name": "updated_at_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [
+          {
+            "id": 0,
+            "seq": 0,
+            "table": "memory_jobs",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 0,
+            "seq": 1,
+            "table": "memory_jobs",
+            "from": "retry_of_job_id",
+            "to": "job_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          }
+        ],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "jobs_due",
+            "unique": 0,
+            "origin": "c",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 5,
+                "name": "state"
+              },
+              {
+                "seqno": 2,
+                "cid": 9,
+                "name": "next_attempt_at_ms"
+              },
+              {
+                "seqno": 3,
+                "cid": 17,
+                "name": "created_at_ms"
+              },
+              {
+                "seqno": 4,
+                "cid": 1,
+                "name": "job_id"
+              }
+            ],
+            "sql": "CREATE INDEX jobs_due ON memory_jobs(side_id,state,next_attempt_at_ms,created_at_ms,job_id)"
+          },
+          {
+            "seq": 1,
+            "name": "jobs_one_running_side",
+            "unique": 1,
+            "origin": "c",
+            "partial": 1,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              }
+            ],
+            "sql": "CREATE UNIQUE INDEX jobs_one_running_side ON memory_jobs(side_id) WHERE state='running'"
+          },
+          {
+            "seq": 2,
+            "name": "sqlite_autoindex_memory_jobs_2",
+            "unique": 1,
+            "origin": "u",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 3,
+                "name": "idempotency_key"
+              }
+            ],
+            "sql": null
+          },
+          {
+            "seq": 3,
+            "name": "sqlite_autoindex_memory_jobs_1",
+            "unique": 1,
+            "origin": "pk",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 1,
+                "name": "job_id"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "kind IN ('compress','verify')",
+          "state IN ('draft','queued','running','retry','succeeded','failed','cancelled','quarantined','legacy_done')",
+          "length(input_hash)=64 AND input_hash NOT GLOB '*[^0-9a-f]*'",
+          "json_valid(policy_json) AND json_type(policy_json)='object'",
+          "length(policy_hash)=64 AND policy_hash NOT GLOB '*[^0-9a-f]*'",
+          "next_attempt_at_ms>=0",
+          "max_attempts BETWEEN 1 AND 100",
+          "legacy_attempts>=0",
+          "legacy_state IN ('pending','running','failed','done')",
+          "fence>=0",
+          "created_at_ms>=0",
+          "updated_at_ms>=created_at_ms",
+          "retry_of_job_id IS NULL OR retry_of_job_id<>job_id",
+          "state<>'legacy_done' OR legacy_state='done'",
+          "(state='running' AND lease_owner IS NOT NULL AND lease_until_ms IS NOT NULL AND lease_until_ms>updated_at_ms) OR\n        (state<>'running' AND lease_owner IS NULL AND lease_until_ms IS NULL)"
+        ],
+        "triggers": [
+          {
+            "name": "jobs_initial",
+            "sql": "CREATE TRIGGER jobs_initial BEFORE INSERT ON memory_jobs BEGIN\n  SELECT CASE WHEN NEW.state<>'draft' OR NEW.fence<>0 THEN RAISE(ABORT,'job must begin as a draft') END;\nEND"
+          },
+          {
+            "name": "jobs_no_delete",
+            "sql": "CREATE TRIGGER jobs_no_delete BEFORE DELETE ON memory_jobs BEGIN SELECT RAISE(ABORT,'retain job audit'); END"
+          },
+          {
+            "name": "jobs_update",
+            "sql": "CREATE TRIGGER jobs_update BEFORE UPDATE ON memory_jobs BEGIN\n  SELECT CASE WHEN NEW.side_id<>OLD.side_id OR NEW.job_id<>OLD.job_id OR NEW.kind<>OLD.kind OR NEW.idempotency_key<>OLD.idempotency_key\n    OR NEW.input_hash<>OLD.input_hash OR NEW.policy_json<>OLD.policy_json OR NEW.policy_hash<>OLD.policy_hash OR NEW.created_at_ms<>OLD.created_at_ms\n    OR NEW.legacy_attempts<>OLD.legacy_attempts OR NEW.legacy_state IS NOT OLD.legacy_state OR NEW.max_attempts<>OLD.max_attempts\n    OR NEW.retry_of_job_id IS NOT OLD.retry_of_job_id\n    OR OLD.state IN ('succeeded','failed','cancelled','legacy_done') OR NEW.fence<OLD.fence\n    OR NEW.fence>OLD.fence+1 OR (NEW.fence<>OLD.fence AND NOT(OLD.state IN ('queued','retry') AND NEW.state='running'))\n    OR (OLD.state<>'running' AND NEW.state='running' AND NEW.fence<>OLD.fence+1)\n    THEN RAISE(ABORT,'job identity/fence/terminal violation') END;\n  SELECT CASE WHEN NOT (\n    (OLD.state='draft' AND NEW.state IN ('queued','quarantined','legacy_done','cancelled')) OR\n    (OLD.state IN ('queued','retry') AND NEW.state IN ('running','failed','cancelled','quarantined')) OR\n    (OLD.state='running' AND NEW.state IN ('running','retry','succeeded','failed','cancelled','quarantined')) OR\n    (OLD.state='quarantined' AND NEW.state IN ('queued','cancelled','legacy_done')))\n    THEN RAISE(ABORT,'invalid job state transition') END;\n  SELECT CASE WHEN NEW.state='queued' AND NOT EXISTS(SELECT 1 FROM memory_job_inputs i WHERE i.side_id=NEW.side_id AND i.job_id=NEW.job_id)\n    THEN RAISE(ABORT,'empty job input manifest') END;\n  SELECT CASE WHEN NEW.state='succeeded' AND NOT EXISTS(SELECT 1 FROM memory_publications p WHERE p.side_id=NEW.side_id AND p.job_id=NEW.job_id\n    AND p.version_count=(SELECT count(*) FROM memory_versions v WHERE v.side_id=p.side_id AND v.origin_job_id=p.job_id)\n    AND p.verification_count=(SELECT count(*) FROM memory_verifications v WHERE v.side_id=p.side_id AND v.origin_job_id=p.job_id))\n    THEN RAISE(ABORT,'job completion requires complete publication') END;\n  SELECT CASE WHEN NEW.state='succeeded' AND EXISTS(SELECT 1 FROM memory_versions v JOIN memory_records r USING(side_id,record_id)\n    WHERE v.side_id=NEW.side_id AND v.origin_job_id=NEW.job_id AND (r.current_version<>v.version OR r.lifecycle<>'active'))\n    THEN RAISE(ABORT,'job outputs must be published current versions') END;\nEND"
+          }
+        ]
+      },
+      "memory_provenance": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "side_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "record_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 2,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "version",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 3,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "edge_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 4,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "evidence_id",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 5,
+            "name": "parent_record_id",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 6,
+            "name": "parent_version",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 7,
+            "name": "edge_kind",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 8,
+            "name": "require_current",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [
+          {
+            "id": 0,
+            "seq": 0,
+            "table": "memory_versions",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 0,
+            "seq": 1,
+            "table": "memory_versions",
+            "from": "parent_record_id",
+            "to": "record_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 0,
+            "seq": 2,
+            "table": "memory_versions",
+            "from": "parent_version",
+            "to": "version",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 0,
+            "table": "evidence_snapshots",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 1,
+            "table": "evidence_snapshots",
+            "from": "evidence_id",
+            "to": "evidence_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 2,
+            "seq": 0,
+            "table": "memory_versions",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 2,
+            "seq": 1,
+            "table": "memory_versions",
+            "from": "record_id",
+            "to": "record_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 2,
+            "seq": 2,
+            "table": "memory_versions",
+            "from": "version",
+            "to": "version",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          }
+        ],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "provenance_parent_reverse",
+            "unique": 0,
+            "origin": "c",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 5,
+                "name": "parent_record_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 6,
+                "name": "parent_version"
+              },
+              {
+                "seqno": 3,
+                "cid": 1,
+                "name": "record_id"
+              },
+              {
+                "seqno": 4,
+                "cid": 2,
+                "name": "version"
+              }
+            ],
+            "sql": "CREATE INDEX provenance_parent_reverse ON memory_provenance(side_id,parent_record_id,parent_version,record_id,version)"
+          },
+          {
+            "seq": 1,
+            "name": "provenance_evidence_reverse",
+            "unique": 0,
+            "origin": "c",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 4,
+                "name": "evidence_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 1,
+                "name": "record_id"
+              },
+              {
+                "seqno": 3,
+                "cid": 2,
+                "name": "version"
+              }
+            ],
+            "sql": "CREATE INDEX provenance_evidence_reverse ON memory_provenance(side_id,evidence_id,record_id,version)"
+          },
+          {
+            "seq": 2,
+            "name": "provenance_parent_unique",
+            "unique": 1,
+            "origin": "c",
+            "partial": 1,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 1,
+                "name": "record_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 2,
+                "name": "version"
+              },
+              {
+                "seqno": 3,
+                "cid": 5,
+                "name": "parent_record_id"
+              },
+              {
+                "seqno": 4,
+                "cid": 6,
+                "name": "parent_version"
+              }
+            ],
+            "sql": "CREATE UNIQUE INDEX provenance_parent_unique ON memory_provenance(side_id,record_id,version,parent_record_id,parent_version) WHERE parent_record_id IS NOT NULL"
+          },
+          {
+            "seq": 3,
+            "name": "provenance_evidence_unique",
+            "unique": 1,
+            "origin": "c",
+            "partial": 1,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 1,
+                "name": "record_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 2,
+                "name": "version"
+              },
+              {
+                "seqno": 3,
+                "cid": 4,
+                "name": "evidence_id"
+              }
+            ],
+            "sql": "CREATE UNIQUE INDEX provenance_evidence_unique ON memory_provenance(side_id,record_id,version,evidence_id) WHERE evidence_id IS NOT NULL"
+          },
+          {
+            "seq": 4,
+            "name": "sqlite_autoindex_memory_provenance_1",
+            "unique": 1,
+            "origin": "pk",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 1,
+                "name": "record_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 2,
+                "name": "version"
+              },
+              {
+                "seqno": 3,
+                "cid": 3,
+                "name": "edge_id"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "edge_kind IN ('supports','context','contradicts')",
+          "require_current IN (0,1)",
+          "(evidence_id IS NOT NULL AND parent_record_id IS NULL AND parent_version IS NULL) OR\n        (evidence_id IS NULL AND parent_record_id IS NOT NULL AND parent_version IS NOT NULL)",
+          "parent_record_id IS NULL OR parent_record_id<>record_id OR parent_version<>version"
+        ],
+        "triggers": [
+          {
+            "name": "provenance_insert",
+            "sql": "CREATE TRIGGER provenance_insert BEFORE INSERT ON memory_provenance BEGIN\n  SELECT CASE WHEN EXISTS(SELECT 1 FROM memory_records r WHERE r.side_id=NEW.side_id AND r.record_id=NEW.record_id AND r.current_version>=NEW.version)\n    THEN RAISE(ABORT,'published provenance is immutable') END;\n  SELECT CASE WHEN NEW.parent_record_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM memory_records r\n    WHERE r.side_id=NEW.side_id AND r.record_id=NEW.parent_record_id AND r.current_version>=NEW.parent_version AND r.lifecycle='active')\n    THEN RAISE(ABORT,'parent must already be published and active') END;\n  SELECT CASE WHEN EXISTS(SELECT 1 FROM memory_blocked_versions b WHERE b.side_id=NEW.side_id AND b.record_id=NEW.parent_record_id AND b.version=NEW.parent_version)\n    THEN RAISE(ABORT,'forgotten parent source') END;\n  SELECT CASE WHEN EXISTS(SELECT 1 FROM evidence_snapshots e JOIN memory_sources s USING(side_id,source_id)\n    JOIN memory_forbidden_sources t ON t.side_id=s.side_id AND t.source_id=s.source_id\n    WHERE e.side_id=NEW.side_id AND e.evidence_id=NEW.evidence_id) THEN RAISE(ABORT,'forgotten external source') END;\n  SELECT CASE WHEN EXISTS(SELECT 1 FROM memory_versions v WHERE v.side_id=NEW.side_id AND v.record_id=NEW.record_id AND v.version=NEW.version\n    AND v.origin_job_id IS NOT NULL AND (\n      (NEW.evidence_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM memory_job_inputs i WHERE i.side_id=v.side_id AND i.job_id=v.origin_job_id AND i.evidence_id=NEW.evidence_id)) OR\n      (NEW.parent_record_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM memory_job_targets t WHERE t.side_id=v.side_id AND t.job_id=v.origin_job_id\n        AND t.record_id=NEW.parent_record_id AND t.expected_version=NEW.parent_version))))\n    THEN RAISE(ABORT,'output provenance outside frozen job manifest') END;\nEND"
+          },
+          {
+            "name": "provenance_no_delete",
+            "sql": "CREATE TRIGGER provenance_no_delete BEFORE DELETE ON memory_provenance BEGIN SELECT RAISE(ABORT,'immutable provenance'); END"
+          },
+          {
+            "name": "provenance_no_update",
+            "sql": "CREATE TRIGGER provenance_no_update BEFORE UPDATE ON memory_provenance BEGIN SELECT RAISE(ABORT,'immutable provenance'); END"
+          }
+        ]
+      },
+      "memory_publications": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "side_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "job_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 2,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "fence",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "attempt_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "call_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 5,
+            "name": "output_hash",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 6,
+            "name": "version_count",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 7,
+            "name": "verification_count",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 8,
+            "name": "published_at_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [
+          {
+            "id": 0,
+            "seq": 0,
+            "table": "memory_calls",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 0,
+            "seq": 1,
+            "table": "memory_calls",
+            "from": "call_id",
+            "to": "call_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 0,
+            "table": "memory_attempts",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 1,
+            "table": "memory_attempts",
+            "from": "job_id",
+            "to": "job_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 2,
+            "table": "memory_attempts",
+            "from": "fence",
+            "to": "fence",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 3,
+            "table": "memory_attempts",
+            "from": "attempt_id",
+            "to": "attempt_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          }
+        ],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "sqlite_autoindex_memory_publications_1",
+            "unique": 1,
+            "origin": "pk",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 1,
+                "name": "job_id"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "length(output_hash)=64 AND output_hash NOT GLOB '*[^0-9a-f]*'",
+          "version_count>=0",
+          "verification_count>=0",
+          "published_at_ms>=0",
+          "version_count+verification_count>0"
+        ],
+        "triggers": [
+          {
+            "name": "publication_validate",
+            "sql": "CREATE TRIGGER publication_validate BEFORE INSERT ON memory_publications BEGIN\n  SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM memory_jobs j JOIN memory_attempts a ON a.side_id=j.side_id AND a.job_id=j.job_id AND a.fence=j.fence\n    JOIN memory_calls c ON c.side_id=a.side_id AND c.attempt_id=a.attempt_id\n    WHERE j.side_id=NEW.side_id AND j.job_id=NEW.job_id AND j.state='running' AND j.fence=NEW.fence\n    AND j.lease_until_ms>NEW.published_at_ms AND j.lease_owner=a.owner AND a.state='running' AND a.attempt_id=NEW.attempt_id\n    AND c.call_id=NEW.call_id AND c.state='succeeded') THEN RAISE(ABORT,'stale or incomplete publication attempt') END;\n  SELECT CASE WHEN EXISTS(SELECT 1 FROM memory_job_inputs i JOIN evidence_snapshots e USING(side_id,evidence_id)\n    JOIN memory_sources s USING(side_id,source_id) LEFT JOIN memory_forbidden_sources t\n      ON t.side_id=s.side_id AND t.source_id=s.source_id\n    WHERE i.side_id=NEW.side_id AND i.job_id=NEW.job_id AND (t.source_id IS NOT NULL OR (i.require_current=1 AND s.current_revision IS NOT e.source_revision)))\n    THEN RAISE(ABORT,'forgotten or stale job evidence') END;\n  SELECT CASE WHEN EXISTS(SELECT 1 FROM memory_job_targets t JOIN memory_records r USING(side_id,record_id)\n    WHERE t.side_id=NEW.side_id AND t.job_id=NEW.job_id AND (r.lifecycle<>'active' OR r.current_version<>t.expected_version OR r.revision<>t.expected_revision\n      OR coalesce((SELECT max(k.verification_seq) FROM memory_verifications k WHERE k.side_id=t.side_id AND k.record_id=t.record_id AND k.version=t.expected_version),0)<>t.expected_verification_seq\n      OR EXISTS(SELECT 1 FROM memory_blocked_versions b WHERE b.side_id=t.side_id AND b.record_id=t.record_id AND b.version=t.expected_version)))\n    THEN RAISE(ABORT,'stale publication target') END;\nEND"
+          },
+          {
+            "name": "publications_no_delete",
+            "sql": "CREATE TRIGGER publications_no_delete BEFORE DELETE ON memory_publications BEGIN SELECT RAISE(ABORT,'immutable publication receipt'); END"
+          },
+          {
+            "name": "publications_no_update",
+            "sql": "CREATE TRIGGER publications_no_update BEFORE UPDATE ON memory_publications BEGIN SELECT RAISE(ABORT,'immutable publication receipt'); END"
+          }
+        ]
+      },
+      "memory_records": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "side_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "record_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 2,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "record_type",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "knowledge_kind",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "topic_key",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 5,
+            "name": "lifecycle",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 6,
+            "name": "current_version",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 7,
+            "name": "revision",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": "0",
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 8,
+            "name": "superseded_by",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 9,
+            "name": "forgotten_at_ms",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 10,
+            "name": "created_at_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [
+          {
+            "id": 0,
+            "seq": 0,
+            "table": "memory_records",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 0,
+            "seq": 1,
+            "table": "memory_records",
+            "from": "superseded_by",
+            "to": "record_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 0,
+            "table": "memory_versions",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 1,
+            "table": "memory_versions",
+            "from": "record_id",
+            "to": "record_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 2,
+            "table": "memory_versions",
+            "from": "current_version",
+            "to": "version",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          }
+        ],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "memory_records_topic",
+            "unique": 0,
+            "origin": "c",
+            "partial": 1,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 4,
+                "name": "topic_key"
+              },
+              {
+                "seqno": 2,
+                "cid": 3,
+                "name": "knowledge_kind"
+              },
+              {
+                "seqno": 3,
+                "cid": 5,
+                "name": "lifecycle"
+              }
+            ],
+            "sql": "CREATE INDEX memory_records_topic ON memory_records(side_id,topic_key,knowledge_kind,lifecycle) WHERE topic_key IS NOT NULL"
+          },
+          {
+            "seq": 1,
+            "name": "memory_records_active",
+            "unique": 0,
+            "origin": "c",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 5,
+                "name": "lifecycle"
+              },
+              {
+                "seqno": 2,
+                "cid": 2,
+                "name": "record_type"
+              },
+              {
+                "seqno": 3,
+                "cid": 10,
+                "name": "created_at_ms"
+              },
+              {
+                "seqno": 4,
+                "cid": 1,
+                "name": "record_id"
+              }
+            ],
+            "sql": "CREATE INDEX memory_records_active ON memory_records(side_id,lifecycle,record_type,created_at_ms DESC,record_id DESC)"
+          },
+          {
+            "seq": 2,
+            "name": "sqlite_autoindex_memory_records_1",
+            "unique": 1,
+            "origin": "pk",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 1,
+                "name": "record_id"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "record_type IN ('episode','knowledge')",
+          "knowledge_kind IN ('fact','rule','role','decision','procedure','pitfall','checkpoint')",
+          "lifecycle IN ('draft','active','superseded','forgotten')",
+          "current_version >= 1",
+          "revision >= 0",
+          "created_at_ms >= 0",
+          "(record_type='episode' AND knowledge_kind IS NULL) OR (record_type='knowledge' AND knowledge_kind IS NOT NULL)",
+          "(lifecycle='draft' AND current_version IS NULL) OR (lifecycle<>'draft' AND current_version IS NOT NULL)",
+          "(lifecycle='superseded' AND superseded_by IS NOT NULL) OR lifecycle<>'superseded'",
+          "lifecycle<>'active' OR superseded_by IS NULL",
+          "superseded_by IS NULL OR superseded_by<>record_id",
+          "(lifecycle='forgotten' AND forgotten_at_ms IS NOT NULL AND forgotten_at_ms>=0) OR (lifecycle<>'forgotten' AND forgotten_at_ms IS NULL)"
+        ],
+        "triggers": [
+          {
+            "name": "records_initial",
+            "sql": "CREATE TRIGGER records_initial BEFORE INSERT ON memory_records BEGIN\n  SELECT CASE WHEN NEW.lifecycle<>'draft' OR NEW.current_version IS NOT NULL OR NEW.revision<>0\n    THEN RAISE(ABORT,'record must begin as a transaction-local draft') END;\nEND"
+          },
+          {
+            "name": "records_no_delete",
+            "sql": "CREATE TRIGGER records_no_delete BEFORE DELETE ON memory_records BEGIN SELECT RAISE(ABORT,'use soft forget'); END"
+          },
+          {
+            "name": "records_update",
+            "sql": "CREATE TRIGGER records_update BEFORE UPDATE ON memory_records BEGIN\n  SELECT CASE WHEN NEW.side_id<>OLD.side_id OR NEW.record_id<>OLD.record_id OR NEW.record_type<>OLD.record_type\n    OR NEW.knowledge_kind IS NOT OLD.knowledge_kind OR NEW.topic_key IS NOT OLD.topic_key OR NEW.created_at_ms<>OLD.created_at_ms\n    OR NEW.revision<>OLD.revision+1 OR OLD.lifecycle='forgotten'\n    OR (OLD.lifecycle='superseded' AND NEW.lifecycle<>'forgotten')\n    OR (NEW.lifecycle='draft')\n    OR (NEW.current_version IS NOT OLD.current_version AND NEW.current_version<>coalesce(OLD.current_version,0)+1)\n    THEN RAISE(ABORT,'record identity/lifecycle/revision violation') END;\n  SELECT CASE WHEN NEW.current_version IS NOT OLD.current_version AND NOT EXISTS(SELECT 1 FROM memory_provenance p\n    WHERE p.side_id=NEW.side_id AND p.record_id=NEW.record_id AND p.version=NEW.current_version)\n    THEN RAISE(ABORT,'published version requires provenance') END;\n  SELECT CASE WHEN NEW.lifecycle='active' AND EXISTS(SELECT 1 FROM memory_blocked_versions b\n    WHERE b.side_id=NEW.side_id AND b.record_id=NEW.record_id AND b.version=NEW.current_version)\n    THEN RAISE(ABORT,'forgotten version cannot become active') END;\n  SELECT CASE WHEN NEW.lifecycle='forgotten' AND NOT EXISTS(SELECT 1 FROM memory_tombstones t\n    WHERE t.side_id=NEW.side_id AND t.target_record_id=NEW.record_id AND t.target_version IS NULL)\n    THEN RAISE(ABORT,'forget requires a persistent record tombstone') END;\nEND"
+          }
+        ]
+      },
+      "memory_sources": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "side_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "source_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 2,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "kind",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "canonical_key",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "fingerprint_version",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 5,
+            "name": "fingerprint",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 6,
+            "name": "source_ref_json",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 7,
+            "name": "current_revision",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 8,
+            "name": "revision",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": "0",
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 9,
+            "name": "created_at_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [
+          {
+            "id": 0,
+            "seq": 0,
+            "table": "evidence_snapshots",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 0,
+            "seq": 1,
+            "table": "evidence_snapshots",
+            "from": "source_id",
+            "to": "source_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 0,
+            "seq": 2,
+            "table": "evidence_snapshots",
+            "from": "current_revision",
+            "to": "source_revision",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          }
+        ],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "sqlite_autoindex_memory_sources_3",
+            "unique": 1,
+            "origin": "u",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 4,
+                "name": "fingerprint_version"
+              },
+              {
+                "seqno": 2,
+                "cid": 5,
+                "name": "fingerprint"
+              }
+            ],
+            "sql": null
+          },
+          {
+            "seq": 1,
+            "name": "sqlite_autoindex_memory_sources_2",
+            "unique": 1,
+            "origin": "u",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 2,
+                "name": "kind"
+              },
+              {
+                "seqno": 2,
+                "cid": 3,
+                "name": "canonical_key"
+              }
+            ],
+            "sql": null
+          },
+          {
+            "seq": 2,
+            "name": "sqlite_autoindex_memory_sources_1",
+            "unique": 1,
+            "origin": "pk",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 1,
+                "name": "source_id"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "kind IN ('task','event','commit','message','file','assertion','verification_report','legacy_import')",
+          "fingerprint_version IN (1,2)",
+          "length(fingerprint)=64 AND fingerprint NOT GLOB '*[^0-9a-f]*'",
+          "json_valid(source_ref_json) AND json_type(source_ref_json)='object'",
+          "current_revision >= 1",
+          "revision >= 0",
+          "created_at_ms >= 0"
+        ],
+        "triggers": [
+          {
+            "name": "sources_no_delete",
+            "sql": "CREATE TRIGGER sources_no_delete BEFORE DELETE ON memory_sources BEGIN SELECT RAISE(ABORT,'retain source identity'); END"
+          },
+          {
+            "name": "sources_update",
+            "sql": "CREATE TRIGGER sources_update BEFORE UPDATE ON memory_sources BEGIN\n  SELECT CASE WHEN NEW.side_id<>OLD.side_id OR NEW.source_id<>OLD.source_id OR NEW.kind<>OLD.kind OR NEW.canonical_key<>OLD.canonical_key\n    OR NEW.fingerprint_version<>OLD.fingerprint_version OR NEW.fingerprint<>OLD.fingerprint OR NEW.source_ref_json<>OLD.source_ref_json\n    OR NEW.created_at_ms<>OLD.created_at_ms OR NEW.revision<>OLD.revision+1\n    OR (OLD.current_revision IS NOT NULL AND (NEW.current_revision IS NULL OR NEW.current_revision<OLD.current_revision))\n    THEN RAISE(ABORT,'source identity/revision violation') END;\nEND"
+          }
+        ]
+      },
+      "memory_tombstones": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "side_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "fingerprint_version",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 2,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "fingerprint",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 3,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "source_ref_json",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "target_record_id",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 5,
+            "name": "target_version",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 6,
+            "name": "forgotten_at_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 7,
+            "name": "reason_code",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [
+          {
+            "id": 0,
+            "seq": 0,
+            "table": "memory_versions",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 0,
+            "seq": 1,
+            "table": "memory_versions",
+            "from": "target_record_id",
+            "to": "record_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 0,
+            "seq": 2,
+            "table": "memory_versions",
+            "from": "target_version",
+            "to": "version",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 0,
+            "table": "memory_records",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 1,
+            "table": "memory_records",
+            "from": "target_record_id",
+            "to": "record_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          }
+        ],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "tombstone_record",
+            "unique": 0,
+            "origin": "c",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 4,
+                "name": "target_record_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 5,
+                "name": "target_version"
+              }
+            ],
+            "sql": "CREATE INDEX tombstone_record ON memory_tombstones(side_id,target_record_id,target_version)"
+          },
+          {
+            "seq": 1,
+            "name": "sqlite_autoindex_memory_tombstones_1",
+            "unique": 1,
+            "origin": "pk",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 1,
+                "name": "fingerprint_version"
+              },
+              {
+                "seqno": 2,
+                "cid": 2,
+                "name": "fingerprint"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "fingerprint_version IN (1,2)",
+          "length(fingerprint)=64 AND fingerprint NOT GLOB '*[^0-9a-f]*'",
+          "json_valid(source_ref_json) AND json_type(source_ref_json)='object'",
+          "forgotten_at_ms>=0",
+          "target_version IS NULL OR (target_record_id IS NOT NULL AND target_version>=1)"
+        ],
+        "triggers": [
+          {
+            "name": "tombstones_no_delete",
+            "sql": "CREATE TRIGGER tombstones_no_delete BEFORE DELETE ON memory_tombstones BEGIN SELECT RAISE(ABORT,'permanent replay barrier'); END"
+          },
+          {
+            "name": "tombstones_no_update",
+            "sql": "CREATE TRIGGER tombstones_no_update BEFORE UPDATE ON memory_tombstones BEGIN SELECT RAISE(ABORT,'permanent replay barrier'); END"
+          }
+        ]
+      },
+      "memory_verifications": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "verification_seq",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "side_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "verification_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "record_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "version",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 5,
+            "name": "scope_hash",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 6,
+            "name": "result",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 7,
+            "name": "method",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 8,
+            "name": "verifier",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 9,
+            "name": "evidence_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 10,
+            "name": "basis_json",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 11,
+            "name": "checked_at_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 12,
+            "name": "valid_until_ms",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 13,
+            "name": "origin_job_id",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 14,
+            "name": "output_index",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [
+          {
+            "id": 0,
+            "seq": 0,
+            "table": "memory_jobs",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 0,
+            "seq": 1,
+            "table": "memory_jobs",
+            "from": "origin_job_id",
+            "to": "job_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 0,
+            "table": "evidence_snapshots",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 1,
+            "table": "evidence_snapshots",
+            "from": "evidence_id",
+            "to": "evidence_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 2,
+            "seq": 0,
+            "table": "memory_versions",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 2,
+            "seq": 1,
+            "table": "memory_versions",
+            "from": "record_id",
+            "to": "record_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 2,
+            "seq": 2,
+            "table": "memory_versions",
+            "from": "version",
+            "to": "version",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          }
+        ],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "verification_latest",
+            "unique": 0,
+            "origin": "c",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 1,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 3,
+                "name": "record_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 4,
+                "name": "version"
+              },
+              {
+                "seqno": 3,
+                "cid": 0,
+                "name": "verification_seq"
+              }
+            ],
+            "sql": "CREATE INDEX verification_latest ON memory_verifications(side_id,record_id,version,verification_seq DESC)"
+          },
+          {
+            "seq": 1,
+            "name": "sqlite_autoindex_memory_verifications_2",
+            "unique": 1,
+            "origin": "u",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 1,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 13,
+                "name": "origin_job_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 14,
+                "name": "output_index"
+              }
+            ],
+            "sql": null
+          },
+          {
+            "seq": 2,
+            "name": "sqlite_autoindex_memory_verifications_1",
+            "unique": 1,
+            "origin": "u",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 1,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 2,
+                "name": "verification_id"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "length(scope_hash)=64 AND scope_hash NOT GLOB '*[^0-9a-f]*'",
+          "result IN ('verified','stale','conflict','rejected')",
+          "method IN ('user_assertion','source_check','tool_check','invalidation','conflict_review')",
+          "json_valid(basis_json) AND json_type(basis_json)='object'",
+          "checked_at_ms>=0",
+          "valid_until_ms>checked_at_ms",
+          "output_index>=0",
+          "(origin_job_id IS NULL AND output_index IS NULL) OR (origin_job_id IS NOT NULL AND output_index IS NOT NULL)",
+          "result<>'verified' OR method IN ('user_assertion','source_check','tool_check')"
+        ],
+        "triggers": [
+          {
+            "name": "verification_proof_guard",
+            "sql": "CREATE TRIGGER verification_proof_guard BEFORE INSERT ON memory_verifications WHEN NEW.result='verified' BEGIN\n  SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM evidence_snapshots e JOIN memory_sources s USING(side_id,source_id)\n    WHERE e.side_id=NEW.side_id AND e.evidence_id=NEW.evidence_id AND\n      ((NEW.method='user_assertion' AND s.kind='assertion') OR\n       (NEW.method IN ('source_check','tool_check') AND s.kind='verification_report')))\n    THEN RAISE(ABORT,'verified result needs a typed trusted report') END;\nEND"
+          },
+          {
+            "name": "verifications_no_delete",
+            "sql": "CREATE TRIGGER verifications_no_delete BEFORE DELETE ON memory_verifications BEGIN SELECT RAISE(ABORT,'append-only verification'); END"
+          },
+          {
+            "name": "verifications_no_update",
+            "sql": "CREATE TRIGGER verifications_no_update BEFORE UPDATE ON memory_verifications BEGIN SELECT RAISE(ABORT,'append-only verification'); END"
+          },
+          {
+            "name": "verifications_scope",
+            "sql": "CREATE TRIGGER verifications_scope BEFORE INSERT ON memory_verifications BEGIN\n  SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM memory_versions v WHERE v.side_id=NEW.side_id AND v.record_id=NEW.record_id\n    AND v.version=NEW.version AND v.scope_hash=NEW.scope_hash) THEN RAISE(ABORT,'verification scope/version mismatch') END;\n  SELECT CASE WHEN NEW.origin_job_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM memory_publications p JOIN memory_jobs j USING(side_id,job_id)\n    WHERE p.side_id=NEW.side_id AND p.job_id=NEW.origin_job_id AND j.state='running')\n    THEN RAISE(ABORT,'verification output requires a publication transaction') END;\nEND"
+          }
+        ]
+      },
+      "memory_versions": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "side_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "record_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 2,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "version",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 3,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "content",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "payload_version",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 5,
+            "name": "details_json",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 6,
+            "name": "scope_kind",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 7,
+            "name": "scope_key",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 8,
+            "name": "conditions_json",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 9,
+            "name": "scope_hash",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 10,
+            "name": "content_hash",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 11,
+            "name": "valid_from_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 12,
+            "name": "valid_until_ms",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 13,
+            "name": "origin",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 14,
+            "name": "authored_by",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 15,
+            "name": "model_profile",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 16,
+            "name": "origin_job_id",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 17,
+            "name": "output_index",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 18,
+            "name": "created_at_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [
+          {
+            "id": 0,
+            "seq": 0,
+            "table": "memory_jobs",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 0,
+            "seq": 1,
+            "table": "memory_jobs",
+            "from": "origin_job_id",
+            "to": "job_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 0,
+            "table": "memory_records",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 1,
+            "seq": 1,
+            "table": "memory_records",
+            "from": "record_id",
+            "to": "record_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          }
+        ],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "sqlite_autoindex_memory_versions_2",
+            "unique": 1,
+            "origin": "u",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 16,
+                "name": "origin_job_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 17,
+                "name": "output_index"
+              }
+            ],
+            "sql": null
+          },
+          {
+            "seq": 1,
+            "name": "sqlite_autoindex_memory_versions_1",
+            "unique": 1,
+            "origin": "pk",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 1,
+                "name": "record_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 2,
+                "name": "version"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "version >= 1",
+          "length(trim(content))>0 AND length(CAST(content AS BLOB))<=131072",
+          "payload_version=1",
+          "json_valid(details_json) AND json_type(details_json)='object' AND length(CAST(details_json AS BLOB))<=131072",
+          "scope_kind IN ('side','host','repository')",
+          "json_valid(conditions_json) AND json_type(conditions_json)='object'",
+          "length(scope_hash)=64 AND scope_hash NOT GLOB '*[^0-9a-f]*'",
+          "length(content_hash)=64 AND content_hash NOT GLOB '*[^0-9a-f]*'",
+          "valid_from_ms>=0",
+          "valid_until_ms>valid_from_ms",
+          "origin IN ('manual','model','legacy')",
+          "output_index >= 0",
+          "created_at_ms>=0",
+          "(origin_job_id IS NULL AND output_index IS NULL) OR (origin_job_id IS NOT NULL AND output_index IS NOT NULL)",
+          "origin<>'model' OR (model_profile IS NOT NULL AND origin_job_id IS NOT NULL)"
+        ],
+        "triggers": [
+          {
+            "name": "version_target_guard",
+            "sql": "CREATE TRIGGER version_target_guard BEFORE INSERT ON memory_versions WHEN NEW.origin_job_id IS NOT NULL BEGIN\n  SELECT CASE WHEN EXISTS(SELECT 1 FROM memory_records r WHERE r.side_id=NEW.side_id AND r.record_id=NEW.record_id AND r.current_version IS NOT NULL)\n    AND NOT EXISTS(SELECT 1 FROM memory_job_targets t WHERE t.side_id=NEW.side_id AND t.job_id=NEW.origin_job_id AND t.record_id=NEW.record_id\n      AND t.expected_version=NEW.version-1)\n    THEN RAISE(ABORT,'model replacement needs a pinned target') END;\nEND"
+          },
+          {
+            "name": "versions_next",
+            "sql": "CREATE TRIGGER versions_next BEFORE INSERT ON memory_versions BEGIN\n  SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM memory_records r WHERE r.side_id=NEW.side_id AND r.record_id=NEW.record_id\n    AND r.lifecycle IN ('draft','active') AND NEW.version=coalesce(r.current_version,0)+1)\n    THEN RAISE(ABORT,'version is not next active revision') END;\n  SELECT CASE WHEN NEW.origin_job_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM memory_publications p JOIN memory_jobs j USING(side_id,job_id)\n    WHERE p.side_id=NEW.side_id AND p.job_id=NEW.origin_job_id AND j.state='running')\n    THEN RAISE(ABORT,'model output requires a publication transaction') END;\nEND"
+          },
+          {
+            "name": "versions_no_delete",
+            "sql": "CREATE TRIGGER versions_no_delete BEFORE DELETE ON memory_versions BEGIN SELECT RAISE(ABORT,'immutable content version'); END"
+          },
+          {
+            "name": "versions_no_update",
+            "sql": "CREATE TRIGGER versions_no_update BEFORE UPDATE ON memory_versions BEGIN SELECT RAISE(ABORT,'immutable content version'); END"
+          }
+        ]
+      },
+      "schema_migrations": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "version",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "predecessor",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "migration_key",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "checksum",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "applied_at_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "sqlite_autoindex_schema_migrations_1",
+            "unique": 1,
+            "origin": "u",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 2,
+                "name": "migration_key"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "version > 0",
+          "predecessor >= 0 AND predecessor < version",
+          "length(checksum)=64 AND checksum NOT GLOB '*[^0-9a-f]*'",
+          "applied_at_ms >= 0"
+        ],
+        "triggers": [
+          {
+            "name": "migrations_no_delete",
+            "sql": "CREATE TRIGGER migrations_no_delete BEFORE DELETE ON schema_migrations BEGIN SELECT RAISE(ABORT,'immutable migration ledger'); END"
+          },
+          {
+            "name": "migrations_no_update",
+            "sql": "CREATE TRIGGER migrations_no_update BEFORE UPDATE ON schema_migrations BEGIN SELECT RAISE(ABORT,'immutable migration ledger'); END"
+          }
+        ]
+      },
+      "source_barrier_aliases": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "side_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "source_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 2,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "fingerprint_version",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 3,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "fingerprint",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 4,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "reason",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [
+          {
+            "id": 0,
+            "seq": 0,
+            "table": "memory_sources",
+            "from": "side_id",
+            "to": "side_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          },
+          {
+            "id": 0,
+            "seq": 1,
+            "table": "memory_sources",
+            "from": "source_id",
+            "to": "source_id",
+            "on_update": "NO ACTION",
+            "on_delete": "NO ACTION",
+            "match": "NONE"
+          }
+        ],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "source_barrier_reverse",
+            "unique": 0,
+            "origin": "c",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 2,
+                "name": "fingerprint_version"
+              },
+              {
+                "seqno": 2,
+                "cid": 3,
+                "name": "fingerprint"
+              },
+              {
+                "seqno": 3,
+                "cid": 1,
+                "name": "source_id"
+              }
+            ],
+            "sql": "CREATE INDEX source_barrier_reverse ON source_barrier_aliases(side_id,fingerprint_version,fingerprint,source_id)"
+          },
+          {
+            "seq": 1,
+            "name": "sqlite_autoindex_source_barrier_aliases_1",
+            "unique": 1,
+            "origin": "pk",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 1,
+                "name": "source_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 2,
+                "name": "fingerprint_version"
+              },
+              {
+                "seqno": 3,
+                "cid": 3,
+                "name": "fingerprint"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "fingerprint_version IN (1,2)",
+          "length(fingerprint)=64 AND fingerprint NOT GLOB '*[^0-9a-f]*'",
+          "reason IN ('legacy_coverage','identity_upgrade')"
+        ],
+        "triggers": [
+          {
+            "name": "barrier_alias_no_delete",
+            "sql": "CREATE TRIGGER barrier_alias_no_delete BEFORE DELETE ON source_barrier_aliases BEGIN SELECT RAISE(ABORT,'permanent compatibility barrier'); END"
+          },
+          {
+            "name": "barrier_alias_no_update",
+            "sql": "CREATE TRIGGER barrier_alias_no_update BEFORE UPDATE ON source_barrier_aliases BEGIN SELECT RAISE(ABORT,'permanent compatibility barrier'); END"
+          }
+        ]
+      },
+      "source_streams": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "side_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "stream_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 2,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "stream_key",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "generation",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "source_kind",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 5,
+            "name": "cursor_kind",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 6,
+            "name": "session_id",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 7,
+            "name": "host_kind",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 8,
+            "name": "source_identity",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 9,
+            "name": "locator_json",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 10,
+            "name": "position",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": "0",
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 11,
+            "name": "revision",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": "0",
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 12,
+            "name": "state",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 13,
+            "name": "gap_code",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 14,
+            "name": "updated_at_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "source_streams_live_key",
+            "unique": 1,
+            "origin": "c",
+            "partial": 1,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 2,
+                "name": "stream_key"
+              }
+            ],
+            "sql": "CREATE UNIQUE INDEX source_streams_live_key ON source_streams(side_id,stream_key) WHERE state<>'retired'"
+          },
+          {
+            "seq": 1,
+            "name": "sqlite_autoindex_source_streams_2",
+            "unique": 1,
+            "origin": "u",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 2,
+                "name": "stream_key"
+              },
+              {
+                "seqno": 2,
+                "cid": 3,
+                "name": "generation"
+              }
+            ],
+            "sql": null
+          },
+          {
+            "seq": 2,
+            "name": "sqlite_autoindex_source_streams_1",
+            "unique": 1,
+            "origin": "pk",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "side_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 1,
+                "name": "stream_id"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "generation >= 1",
+          "source_kind IN ('task_created','task_events','commit_changes','host_log','manual','legacy')",
+          "cursor_kind IN ('sequence','byte','none')",
+          "host_kind IN ('pi','desktop','desktop-ssh','antigravity')",
+          "json_valid(locator_json) AND json_type(locator_json)='object'",
+          "position >= 0",
+          "revision >= 0",
+          "state IN ('ready','gap','retired')",
+          "updated_at_ms >= 0",
+          "(state='gap' AND gap_code IS NOT NULL) OR (state<>'gap' AND gap_code IS NULL)",
+          "source_kind<>'host_log' OR (session_id IS NOT NULL AND host_kind IS NOT NULL AND cursor_kind='byte')",
+          "cursor_kind<>'none' OR position=0"
+        ],
+        "triggers": [
+          {
+            "name": "streams_no_delete",
+            "sql": "CREATE TRIGGER streams_no_delete BEFORE DELETE ON source_streams BEGIN SELECT RAISE(ABORT,'retain stream incarnation'); END"
+          },
+          {
+            "name": "streams_update",
+            "sql": "CREATE TRIGGER streams_update BEFORE UPDATE ON source_streams BEGIN\n  SELECT CASE WHEN NEW.side_id<>OLD.side_id OR NEW.stream_id<>OLD.stream_id OR NEW.stream_key<>OLD.stream_key OR NEW.generation<>OLD.generation\n    OR NEW.source_identity<>OLD.source_identity OR NEW.source_kind<>OLD.source_kind OR NEW.cursor_kind<>OLD.cursor_kind\n    OR NEW.session_id IS NOT OLD.session_id OR NEW.host_kind IS NOT OLD.host_kind\n    OR NEW.position<OLD.position OR NEW.revision<>OLD.revision+1 OR OLD.state='retired'\n    THEN RAISE(ABORT,'stream identity/position/revision violation') END;\nEND"
+          }
+        ]
+      }
+    },
+    "views": [
+      {
+        "name": "memory_blocked_versions",
+        "sql": "CREATE VIEW memory_blocked_versions AS\nWITH RECURSIVE blocked(side_id,record_id,version) AS (\n  SELECT v.side_id,v.record_id,v.version FROM memory_versions v JOIN memory_records r USING(side_id,record_id)\n    WHERE r.lifecycle='forgotten'\n  UNION\n  SELECT v.side_id,v.record_id,v.version FROM memory_versions v JOIN memory_tombstones t\n    ON t.side_id=v.side_id AND t.target_record_id=v.record_id AND (t.target_version IS NULL OR t.target_version=v.version)\n  UNION\n  SELECT p.side_id,p.record_id,p.version FROM memory_effective_provenance p\n    JOIN evidence_snapshots e ON e.side_id=p.side_id AND e.evidence_id=p.evidence_id\n    JOIN memory_sources s ON s.side_id=e.side_id AND s.source_id=e.source_id\n    JOIN memory_forbidden_sources t ON t.side_id=s.side_id AND t.source_id=s.source_id\n  UNION\n  SELECT p.side_id,p.record_id,p.version FROM memory_effective_provenance p JOIN blocked b\n    ON p.side_id=b.side_id AND p.parent_record_id=b.record_id AND p.parent_version=b.version\n) SELECT side_id,record_id,version FROM blocked"
+      },
+      {
+        "name": "memory_current_versions",
+        "sql": "CREATE VIEW memory_current_versions AS\nSELECT r.side_id,r.record_id,r.record_type,r.knowledge_kind,r.topic_key,r.revision AS record_revision,r.created_at_ms,\n       v.version,v.content,v.details_json,v.scope_kind,v.scope_key,v.conditions_json,v.scope_hash,\n       v.valid_from_ms,v.valid_until_ms,coalesce(k.result,'candidate') AS declared_verification,\n       k.verification_seq,k.evidence_id AS verification_evidence_id,k.valid_until_ms AS verification_valid_until_ms\nFROM memory_records r JOIN memory_versions v ON v.side_id=r.side_id AND v.record_id=r.record_id AND v.version=r.current_version\nLEFT JOIN memory_verifications k ON k.verification_seq=(\n  SELECT max(x.verification_seq) FROM memory_verifications x WHERE x.side_id=v.side_id AND x.record_id=v.record_id AND x.version=v.version AND x.scope_hash=v.scope_hash)\nWHERE r.lifecycle='active' AND (v.origin_job_id IS NULL OR EXISTS(\n  SELECT 1 FROM memory_jobs j WHERE j.side_id=v.side_id AND j.job_id=v.origin_job_id AND j.state='succeeded')) AND NOT EXISTS(\n  SELECT 1 FROM memory_blocked_versions b WHERE b.side_id=v.side_id AND b.record_id=v.record_id AND b.version=v.version)"
+      },
+      {
+        "name": "memory_effective_provenance",
+        "sql": "CREATE VIEW memory_effective_provenance AS\nWITH edges(side_id,record_id,version,evidence_id,parent_record_id,parent_version,require_current) AS (\n  SELECT side_id,record_id,version,evidence_id,parent_record_id,parent_version,require_current FROM memory_provenance\n  UNION ALL\n  SELECT v.side_id,v.record_id,v.version,i.evidence_id,NULL,NULL,i.require_current\n    FROM memory_versions v JOIN memory_job_inputs i ON i.side_id=v.side_id AND i.job_id=v.origin_job_id\n  UNION ALL\n  SELECT v.side_id,v.record_id,v.version,NULL,t.record_id,t.expected_version,CASE WHEN t.record_id=v.record_id THEN 0 ELSE 1 END\n    FROM memory_versions v JOIN memory_job_targets t ON t.side_id=v.side_id AND t.job_id=v.origin_job_id\n)\nSELECT side_id,record_id,version,evidence_id,parent_record_id,parent_version,max(require_current) AS require_current,\n  CASE WHEN evidence_id IS NOT NULL THEN 'e:'||evidence_id ELSE 'p:'||parent_record_id||':'||parent_version END AS edge_id\nFROM edges GROUP BY side_id,record_id,version,evidence_id,parent_record_id,parent_version"
+      },
+      {
+        "name": "memory_forbidden_sources",
+        "sql": "CREATE VIEW memory_forbidden_sources AS\nSELECT s.side_id,s.source_id FROM memory_sources s JOIN memory_tombstones t\n  ON t.side_id=s.side_id AND t.fingerprint_version=s.fingerprint_version AND t.fingerprint=s.fingerprint\nUNION\nSELECT a.side_id,a.source_id FROM source_barrier_aliases a JOIN memory_tombstones t\n  ON t.side_id=a.side_id AND t.fingerprint_version=a.fingerprint_version AND t.fingerprint=a.fingerprint"
+      }
+    ]
+  },
+  "budget": {
+    "ddlSha256": "652aec8dfa420c5250c01a1a5ab29443f02971360d9ba8bf969ca799692820e9",
+    "tables": {
+      "db_meta": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "singleton",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "family",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "store_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "schema_version",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "min_reader",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 5,
+            "name": "min_writer",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 6,
+            "name": "mode",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 7,
+            "name": "created_at_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [],
+        "indexes": [],
+        "checks": [
+          "singleton=1",
+          "family='cowork-memory-budget'",
+          "schema_version=1",
+          "min_reader=1",
+          "min_writer=1",
+          "mode IN ('migrating','ready','read_only')",
+          "created_at_ms>=0"
+        ],
+        "triggers": []
+      },
+      "legacy_budget_balances": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "utc_day",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "calls",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "tokens",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "import_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "imported_at_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "sqlite_autoindex_legacy_budget_balances_1",
+            "unique": 1,
+            "origin": "pk",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "utc_day"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "length(utc_day)=10 AND date(utc_day) IS NOT NULL AND date(utc_day)=utc_day",
+          "calls>=0",
+          "tokens>=0",
+          "imported_at_ms>=0"
+        ],
+        "triggers": [
+          {
+            "name": "legacy_budget_no_delete",
+            "sql": "CREATE TRIGGER legacy_budget_no_delete BEFORE DELETE ON legacy_budget_balances BEGIN SELECT RAISE(ABORT,'immutable legacy opening balance'); END"
+          },
+          {
+            "name": "legacy_budget_no_update",
+            "sql": "CREATE TRIGGER legacy_budget_no_update BEFORE UPDATE ON legacy_budget_balances BEGIN SELECT RAISE(ABORT,'immutable legacy opening balance'); END"
+          }
+        ]
+      },
+      "model_call_ledger": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "call_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "channel_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "side_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "job_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "attempt_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 5,
+            "name": "ordinal",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 6,
+            "name": "profile_id",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 7,
+            "name": "runner",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 8,
+            "name": "provider_model",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 9,
+            "name": "config_hash",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 10,
+            "name": "request_hash",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 11,
+            "name": "reserved_input_tokens",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 12,
+            "name": "reserved_output_tokens",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 13,
+            "name": "reserved_tokens",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 3
+          },
+          {
+            "cid": 14,
+            "name": "actual_input_tokens",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 15,
+            "name": "actual_output_tokens",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 16,
+            "name": "usage_source",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 17,
+            "name": "state",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 18,
+            "name": "revision",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": "0",
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 19,
+            "name": "slot_owner",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 20,
+            "name": "slot_until_ms",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 21,
+            "name": "request_deadline_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 22,
+            "name": "reserved_at_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 23,
+            "name": "utc_day",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 3
+          },
+          {
+            "cid": 24,
+            "name": "dispatch_at_ms",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 25,
+            "name": "completed_at_ms",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 26,
+            "name": "error_code",
+            "type": "TEXT",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 27,
+            "name": "charged_calls",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 3
+          },
+          {
+            "cid": 28,
+            "name": "charged_tokens",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 3
+          }
+        ],
+        "foreignKeys": [],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "budget_job_audit",
+            "unique": 0,
+            "origin": "c",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 1,
+                "name": "channel_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 2,
+                "name": "side_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 3,
+                "name": "job_id"
+              },
+              {
+                "seqno": 3,
+                "cid": 4,
+                "name": "attempt_id"
+              },
+              {
+                "seqno": 4,
+                "cid": 5,
+                "name": "ordinal"
+              }
+            ],
+            "sql": "CREATE INDEX budget_job_audit ON model_call_ledger(channel_id,side_id,job_id,attempt_id,ordinal)"
+          },
+          {
+            "seq": 1,
+            "name": "budget_active_slots",
+            "unique": 0,
+            "origin": "c",
+            "partial": 1,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 17,
+                "name": "state"
+              },
+              {
+                "seqno": 1,
+                "cid": 20,
+                "name": "slot_until_ms"
+              }
+            ],
+            "sql": "CREATE INDEX budget_active_slots ON model_call_ledger(state,slot_until_ms) WHERE state IN ('reserved','dispatching')"
+          },
+          {
+            "seq": 2,
+            "name": "budget_day_admission",
+            "unique": 0,
+            "origin": "c",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 23,
+                "name": "utc_day"
+              },
+              {
+                "seqno": 1,
+                "cid": 17,
+                "name": "state"
+              },
+              {
+                "seqno": 2,
+                "cid": 0,
+                "name": "call_id"
+              }
+            ],
+            "sql": "CREATE INDEX budget_day_admission ON model_call_ledger(utc_day,state,call_id)"
+          },
+          {
+            "seq": 3,
+            "name": "sqlite_autoindex_model_call_ledger_2",
+            "unique": 1,
+            "origin": "u",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 1,
+                "name": "channel_id"
+              },
+              {
+                "seqno": 1,
+                "cid": 2,
+                "name": "side_id"
+              },
+              {
+                "seqno": 2,
+                "cid": 3,
+                "name": "job_id"
+              },
+              {
+                "seqno": 3,
+                "cid": 4,
+                "name": "attempt_id"
+              },
+              {
+                "seqno": 4,
+                "cid": 5,
+                "name": "ordinal"
+              }
+            ],
+            "sql": null
+          },
+          {
+            "seq": 4,
+            "name": "sqlite_autoindex_model_call_ledger_1",
+            "unique": 1,
+            "origin": "pk",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 0,
+                "name": "call_id"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "ordinal>=1",
+          "runner IN ('http','pi-cli')",
+          "length(config_hash)=64 AND config_hash NOT GLOB '*[^0-9a-f]*'",
+          "length(request_hash)=64 AND request_hash NOT GLOB '*[^0-9a-f]*'",
+          "reserved_input_tokens>=0",
+          "reserved_output_tokens>=1",
+          "actual_input_tokens>=0",
+          "actual_output_tokens>=0",
+          "usage_source IN ('unknown','provider','cli')",
+          "state IN ('reserved','dispatching','succeeded','failed','unknown','cancelled')",
+          "revision>=0",
+          "reserved_at_ms>=0",
+          "request_deadline_ms>reserved_at_ms",
+          "dispatch_at_ms IS NULL OR (dispatch_at_ms>=reserved_at_ms AND dispatch_at_ms<request_deadline_ms)",
+          "(state IN ('reserved','dispatching') AND slot_owner IS NOT NULL AND slot_until_ms IS NOT NULL\n    AND slot_until_ms>=request_deadline_ms AND completed_at_ms IS NULL) OR\n    (state IN ('succeeded','failed','unknown','cancelled') AND slot_owner IS NULL AND slot_until_ms IS NULL\n    AND completed_at_ms IS NOT NULL AND completed_at_ms>=reserved_at_ms)",
+          "state<>'reserved' OR dispatch_at_ms IS NULL",
+          "state NOT IN ('dispatching','succeeded','failed') OR dispatch_at_ms IS NOT NULL",
+          "state<>'cancelled' OR dispatch_at_ms IS NULL",
+          "(usage_source='unknown' AND actual_input_tokens IS NULL AND actual_output_tokens IS NULL) OR\n        (usage_source<>'unknown' AND (actual_input_tokens IS NOT NULL OR actual_output_tokens IS NOT NULL))"
+        ],
+        "triggers": [
+          {
+            "name": "budget_call_initial",
+            "sql": "CREATE TRIGGER budget_call_initial BEFORE INSERT ON model_call_ledger BEGIN\n  SELECT CASE WHEN NEW.state<>'reserved' OR NEW.revision<>0 OR NEW.usage_source<>'unknown'\n    THEN RAISE(ABORT,'call must begin as an uncharged-result reservation') END;\nEND"
+          },
+          {
+            "name": "budget_call_no_delete",
+            "sql": "CREATE TRIGGER budget_call_no_delete BEFORE DELETE ON model_call_ledger BEGIN SELECT RAISE(ABORT,'retain budget audit; archive requires approved retention'); END"
+          },
+          {
+            "name": "budget_call_update",
+            "sql": "CREATE TRIGGER budget_call_update BEFORE UPDATE ON model_call_ledger BEGIN\n  SELECT CASE WHEN NEW.call_id<>OLD.call_id OR NEW.channel_id<>OLD.channel_id OR NEW.side_id<>OLD.side_id\n    OR NEW.job_id<>OLD.job_id OR NEW.attempt_id<>OLD.attempt_id OR NEW.ordinal<>OLD.ordinal OR NEW.profile_id<>OLD.profile_id\n    OR NEW.runner<>OLD.runner OR NEW.provider_model<>OLD.provider_model OR NEW.config_hash<>OLD.config_hash OR NEW.request_hash<>OLD.request_hash\n    OR NEW.reserved_input_tokens<>OLD.reserved_input_tokens OR NEW.reserved_output_tokens<>OLD.reserved_output_tokens\n    OR NEW.request_deadline_ms<>OLD.request_deadline_ms OR NEW.reserved_at_ms<>OLD.reserved_at_ms OR NEW.revision<>OLD.revision+1\n    OR (OLD.dispatch_at_ms IS NOT NULL AND NEW.dispatch_at_ms IS NOT OLD.dispatch_at_ms)\n    OR (OLD.slot_owner IS NOT NULL AND NEW.slot_owner IS NOT NULL AND NEW.slot_owner<>OLD.slot_owner)\n    OR OLD.state IN ('succeeded','failed','cancelled')\n    OR NOT ((OLD.state='reserved' AND NEW.state IN ('dispatching','unknown','cancelled'))\n      OR (OLD.state='dispatching' AND NEW.state IN ('succeeded','failed','unknown'))\n      OR (OLD.state='unknown' AND NEW.state IN ('succeeded','failed')))\n    THEN RAISE(ABORT,'budget identity/state/revision violation') END;\nEND"
+          }
+        ]
+      },
+      "schema_migrations": {
+        "columns": [
+          {
+            "cid": 0,
+            "name": "version",
+            "type": "INTEGER",
+            "notnull": 0,
+            "dflt_value": null,
+            "pk": 1,
+            "hidden": 0
+          },
+          {
+            "cid": 1,
+            "name": "predecessor",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 2,
+            "name": "migration_key",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 3,
+            "name": "checksum",
+            "type": "TEXT",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          },
+          {
+            "cid": 4,
+            "name": "applied_at_ms",
+            "type": "INTEGER",
+            "notnull": 1,
+            "dflt_value": null,
+            "pk": 0,
+            "hidden": 0
+          }
+        ],
+        "foreignKeys": [],
+        "indexes": [
+          {
+            "seq": 0,
+            "name": "sqlite_autoindex_schema_migrations_1",
+            "unique": 1,
+            "origin": "u",
+            "partial": 0,
+            "columns": [
+              {
+                "seqno": 0,
+                "cid": 2,
+                "name": "migration_key"
+              }
+            ],
+            "sql": null
+          }
+        ],
+        "checks": [
+          "version>0",
+          "predecessor>=0 AND predecessor<version",
+          "length(checksum)=64 AND checksum NOT GLOB '*[^0-9a-f]*'",
+          "applied_at_ms>=0"
+        ],
+        "triggers": [
+          {
+            "name": "migrations_no_delete",
+            "sql": "CREATE TRIGGER migrations_no_delete BEFORE DELETE ON schema_migrations BEGIN SELECT RAISE(ABORT,'immutable migration ledger'); END"
+          },
+          {
+            "name": "migrations_no_update",
+            "sql": "CREATE TRIGGER migrations_no_update BEFORE UPDATE ON schema_migrations BEGIN SELECT RAISE(ABORT,'immutable migration ledger'); END"
+          }
+        ]
+      }
+    },
+    "views": [
+      {
+        "name": "daily_budget_usage",
+        "sql": "CREATE VIEW daily_budget_usage AS\nWITH entries(utc_day,calls,tokens) AS (\n  SELECT utc_day,charged_calls,charged_tokens FROM model_call_ledger\n  UNION ALL SELECT utc_day,calls,tokens FROM legacy_budget_balances\n)\nSELECT utc_day,sum(calls) AS calls,sum(tokens) AS tokens FROM entries GROUP BY utc_day"
+      }
+    ]
+  }
+}

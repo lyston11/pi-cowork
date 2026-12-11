@@ -138,7 +138,7 @@ test('signed SSH memory calls share side isolation, schema and one-shot binding 
   assert.equal((await call('cowork_memory', { action: 'expand', noteId: note.id })).note.content, 'SSH private decision');
   assert((await call('cowork_memory', { action: 'brief', budgetTokens: 500 })).handoffMemory.budget.serializedChars <= 2000);
   await call('cowork_memory', { action: 'forget', noteId: note.id });
-  assert.equal((await call('cowork_memory', { action: 'search' })).total, 0);
+  assert.equal((await call('cowork_memory', { action: 'search' })).items.length, 0);
 });
 
 test('signed forced takeover inherits a live SSH mailbox and revokes the replaced key across restart', unix, async t => {

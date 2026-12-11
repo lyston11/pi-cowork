@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { HandoffStore } from '../store.ts';
+import { HandoffStore, initializeHandoffSchema } from '../store.ts';
 import { taskLines } from '../ui.ts';
 
 const commit = 'a'.repeat(40);
@@ -141,6 +141,7 @@ test('archived creator does not block assignee cancellation, including upgraded 
         CREATE TRIGGER handoff_cancel_guard BEFORE INSERT ON handoff_task_events WHEN NEW.kind='cancel'
         BEGIN SELECT CASE WHEN NEW.actor<>(SELECT creator FROM handoff_tasks WHERE id=NEW.task_id)
           THEN RAISE(ABORT,'Only the creator can cancel a task') END; END;`);
+      raw.exec("BEGIN IMMEDIATE"); initializeHandoffSchema(raw); raw.exec("COMMIT"); // Explicit guard upgrade.
       const upgraded = new HandoffStore(f.root); upgraded.close();
       f.store.removeSide(f.store.sideById('c')!, 'a', 'a', 'archive creator with unfinished tasks');
       const cancelled = f.store.cancel(t.id, 'b', 'original task replaced; retain original files and history');

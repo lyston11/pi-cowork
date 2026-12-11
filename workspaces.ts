@@ -1,3 +1,4 @@
+import { openVersionedDatabase } from "./database.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readlinkSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
@@ -45,6 +46,7 @@ export function initializeWorkspaces(db: DatabaseSync): void {
       PRIMARY KEY(owner,repo)
     );
   `);
+    db.exec('CREATE TABLE IF NOT EXISTS handoff_branch_retirements(id TEXT PRIMARY KEY,repo TEXT NOT NULL,actor TEXT NOT NULL,branch TEXT NOT NULL,tip TEXT NOT NULL,ref TEXT NOT NULL,note TEXT NOT NULL,evidence_json TEXT NOT NULL)');
   for (const table of ['handoff_deliveries', 'handoff_workspace_events', 'handoff_target_events']) db.exec(`
     CREATE TRIGGER IF NOT EXISTS ${table}_no_update BEFORE UPDATE ON ${table} BEGIN SELECT RAISE(ABORT,'CoWork records are append-only'); END;
     CREATE TRIGGER IF NOT EXISTS ${table}_no_delete BEFORE DELETE ON ${table} BEGIN SELECT RAISE(ABORT,'CoWork records are append-only'); END;
@@ -111,9 +113,7 @@ export class WorkspaceLedger {
     this.beforeRetirement = beforeRetirement;
     this.beforeBranchWrite = beforeBranchWrite;
     this.store = store;
-    this.db = new DatabaseSync(store.dbPath);
-    this.db.exec('PRAGMA busy_timeout=30000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;');
-    this.db.exec('CREATE TABLE IF NOT EXISTS handoff_branch_retirements(id TEXT PRIMARY KEY,repo TEXT NOT NULL,actor TEXT NOT NULL,branch TEXT NOT NULL,tip TEXT NOT NULL,ref TEXT NOT NULL,note TEXT NOT NULL,evidence_json TEXT NOT NULL)');
+    this.db = openVersionedDatabase(store.dbPath, { family: 'cowork-handoff', version: 1, create: false, busyTimeoutMs: 30000 });
   }
   close() { this.db.close(); }
   async collectCommits(cwd: string, actor: string) {

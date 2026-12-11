@@ -189,3 +189,74 @@ test('symlinked common Git directory uses one canonical identity for scans, mate
     assert.equal(f.store.taskCommits(task.id, 'a').at(-1)!.repo, storage);
   } finally { f.close(); }
 });
+
+
+test('revision feed captures insert, delivery attribution and actual metadata changes once, without resume wakes', async () => {
+  const f = fixture();
+  try {
+    const first = f.task(), second = f.task();
+    f.store.check(first.id, 'b', 1, true);
+    await f.ledger.register(f.path, 'b', [first.id, second.id]);
+    const oid = f.commit('unattributed observation');
+    const wakes = f.db.prepare('SELECT * FROM handoff_resume_events').all();
+    await f.ledger.collectCommits(f.repo, 'b');
+    let page = f.store.memoryEvidencePage('b', 'commits');
+    assert.equal(page.length, 1); assert.equal(page[0].change_kind, 'insert'); assert.equal(page[0].task_id, null);
+    assert.equal(page[0].commit_oid, oid); assert.equal(page[0].ledger_id, f.rows()[0].id);
+    const position = Number(page[0].position), ledger = page[0].ledger_id;
+    await f.ledger.collectCommits(f.repo, 'b');
+    assert.deepEqual(f.store.memoryEvidencePage('b', 'commits', position), []);
+    const delivery = await f.ledger.snapshot(f.path, 'b', first.id, oid);
+    page = f.store.memoryEvidencePage('b', 'commits', position);
+    assert.equal(page.length, 1); assert.equal(page[0].change_kind, 'update'); assert.equal(page[0].task_id, first.id);
+    assert.equal(page[0].source_kind, 'delivery'); assert.equal(page[0].delivery_id, delivery.id); assert.equal(page[0].ledger_id, ledger);
+    const attributedPosition = Number(page[0].position);
+    await f.ledger.snapshot(f.path, 'b', first.id, oid);
+    assert.deepEqual(f.store.memoryEvidencePage('b', 'commits', attributedPosition), []);
+    f.db.prepare('UPDATE handoff_task_commits SET is_superseded=1 WHERE id=?').run(ledger);
+    f.db.prepare('UPDATE handoff_task_commits SET is_superseded=1 WHERE id=?').run(ledger);
+    page = f.store.memoryEvidencePage('b', 'commits', attributedPosition);
+    assert.equal(page.length, 1); assert.equal(page[0].is_superseded, 1);
+    assert.equal(page[0].ledger_id, ledger); assert.equal(page[0].task_id, first.id);
+    assert.deepEqual(f.db.prepare('SELECT * FROM handoff_resume_events').all(), wakes);
+    // Historical snapshots are not a join to today's mutable ledger row.
+    const initial = f.store.memoryEvidencePage('b', 'commits')[0];
+    assert.equal(initial.task_id, null); assert.equal(initial.source_kind, 'work'); assert.equal(initial.is_superseded, 0);
+    assert.equal(JSON.parse(String(initial.snapshot_json)).id, ledger);
+    assert.deepEqual(f.store.memoryEvidencePage('a', 'commits'), []);
+    assert.deepEqual(f.store.memoryEvidencePage('c', 'commits'), []);
+    assert.throws(() => f.db.exec("UPDATE handoff_commit_change_events SET change_kind='insert'"), /append-only/);
+    assert.throws(() => f.db.exec('DELETE FROM handoff_commit_change_events'), /append-only/);
+  } finally { f.close(); }
+});
+
+test('revision pages use stable seq keysets and snapshot task authorization, not current ledger attribution', async () => {
+  const f = fixture();
+  try {
+    const task = f.task(); await f.ledger.register(f.path, 'b', [task.id]); f.commit('original snapshot');
+    await f.ledger.collectCommits(f.repo, 'b'); const ledger = f.rows()[0].id;
+    const initial = f.store.memoryEvidencePage('b', 'commits')[0];
+    const wakes = f.db.prepare('SELECT * FROM handoff_resume_events').all();
+    for (let i = 0; i < 30; i++) f.db.prepare('UPDATE handoff_task_commits SET subject=?,author=?,files_stat_json=? WHERE id=?')
+      .run(`revision ${i}`, `author ${i}`, JSON.stringify([{ path: `file-${i}`, added: i, deleted: 0 }]), ledger);
+    const one = f.store.memoryEvidencePage('b', 'commits', Number(initial.position));
+    const two = f.store.memoryEvidencePage('b', 'commits', Number(one.at(-1)!.position));
+    assert.equal(one.length, 24); assert.equal(two.length, 6);
+    assert.deepEqual([...one, ...two].map(row => row.subject), Array.from({ length: 30 }, (_, i) => `revision ${i}`));
+    assert.equal(new Set([...one, ...two].map(row => row.position)).size, 30);
+    assert.ok([...one, ...two].every(row => row.ledger_id === ledger && row.task_id === task.id));
+    assert.equal(f.store.memoryEvidencePage('b', 'commits')[0].subject, 'original snapshot');
+    assert.deepEqual(f.db.prepare('SELECT * FROM handoff_resume_events').all(), wakes);
+    const last = Number(two.at(-1)!.position);
+    const hidden = f.store.create({ subject: 'not b task', body: 'private', items: ['done'] }, 'c');
+    f.db.prepare('UPDATE handoff_task_commits SET task_id=? WHERE id=?').run(hidden.id, ledger);
+    assert.deepEqual(f.store.memoryEvidencePage('b', 'commits', last), []);
+    assert.equal(f.store.memoryEvidencePage('b', 'commits')[0].task_id, task.id);
+    f.db.prepare('UPDATE handoff_task_commits SET task_id=NULL WHERE id=?').run(ledger);
+    const unclaimed = f.store.memoryEvidencePage('b', 'commits', last);
+    assert.equal(unclaimed.length, 1); assert.equal(unclaimed[0].task_id, null); assert.ok(Number(unclaimed[0].position) > last + 1);
+    // Trigger events roll back with the ledger mutation.
+    f.db.exec('BEGIN IMMEDIATE'); f.db.prepare("UPDATE handoff_task_commits SET subject='rolled back' WHERE id=?").run(ledger); f.db.exec('ROLLBACK');
+    assert.deepEqual(f.store.memoryEvidencePage('b', 'commits', Number(unclaimed[0].position)), []);
+  } finally { f.close(); }
+});

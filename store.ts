@@ -1,9 +1,10 @@
+import { openVersionedDatabase } from "./database.ts";
 import { initializeIntegration } from "./integration-store.ts";
 import { initializeWorkspaces } from "./workspaces.ts";
 import { initializeTaskCommits, readTaskCommits } from "./task-commits.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { lstatSync } from "node:fs";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { HANDOFF_EXTENSION_VERSION, type CreateInput, type HandoffTask, type PauseKind, type Side, type SideAvailability, type TaskEvent, type TaskPriority, type TaskSummary, type BackgroundResult, type UserAction, type BlockerAction, type BlockerActionInput } from "./types.ts";
 
@@ -134,33 +135,11 @@ export interface SidePage {
   matched: number;
 }
 
-export class HandoffStore {
-  readonly rootDir: string;
-  readonly dbPath: string;
-  private readonly db: DatabaseSync;
-  private closed = false;
-
-  constructor(channelDir: string, { readOnly = false } = {}) {
-    this.rootDir = join(channelDir, "pi-handoff");
-    this.dbPath = join(this.rootDir, "handoff.sqlite");
-    if (!readOnly) mkdirSync(this.rootDir, { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(this.dbPath, { readOnly });
-    try {
-      this.db.function('cowork_valid_user_request', (value) => {
-        try {
-          const data = JSON.parse(String(value));
-          validateUserRequest(data.userRequest, data.userAction, String(data.waitingFor ?? ''));
-          return 1;
-        } catch { return 0; }
-      });
-      if (readOnly) {
-        this.db.exec("PRAGMA busy_timeout=1500");
-        return;
-      }
-      this.db.exec("PRAGMA busy_timeout=30000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
-      // New tables preserve all V3 messages and any earlier board records unchanged.
-      this.transaction(() => {
-        this.db.exec(`
+/** Trusted hot-store DDL. Only call inside a fresh initialization or validated
+ * explicit maintenance transaction; never from an ordinary query. */
+export function initializeHandoffSchema(db: DatabaseSync): void {
+  if (!db.isTransaction) throw new Error('Handoff schema initialization requires a transaction');
+        db.exec(`
         CREATE TABLE IF NOT EXISTS handoff_sides (
           id TEXT PRIMARY KEY,
           name TEXT NOT NULL,
@@ -290,46 +269,40 @@ export class HandoffStore {
               THEN RAISE(ABORT, 'Cannot cancel queued/running or pushed code') END;
           END;
       `);
-      if (!(this.db.prepare("PRAGMA table_info(handoff_tasks)").all() as Array<{ name: string }>).some(column => column.name === "priority")) {
-        this.db.exec("ALTER TABLE handoff_tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'");
+      if (!(db.prepare("PRAGMA table_info(handoff_tasks)").all() as Array<{ name: string }>).some(column => column.name === "priority")) {
+        db.exec("ALTER TABLE handoff_tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'");
       }
-      });
-      this.transaction(() => {
-        const columns = this.db.prepare("PRAGMA table_info(handoff_sides)").all() as Array<{ name: string }>;
+        const columns = db.prepare("PRAGMA table_info(handoff_sides)").all() as Array<{ name: string }>;
         if (!columns.some(column => column.name === "client_kind")) {
-          this.db.exec("ALTER TABLE handoff_sides ADD COLUMN client_kind TEXT CHECK(client_kind IN ('pi','desktop','antigravity'))");
+          db.exec("ALTER TABLE handoff_sides ADD COLUMN client_kind TEXT CHECK(client_kind IN ('pi','desktop','antigravity'))");
         }
         if (!columns.some(column => column.name === "binding_generation")) {
-          this.db.exec("ALTER TABLE handoff_sides ADD COLUMN binding_generation INTEGER NOT NULL DEFAULT 1");
+          db.exec("ALTER TABLE handoff_sides ADD COLUMN binding_generation INTEGER NOT NULL DEFAULT 1");
           // Backfill archived sides too, under the same migration writer lock.
-          this.db.exec(`DROP TRIGGER handoff_removed_side_update;
+          db.exec(`DROP TRIGGER handoff_removed_side_update;
             UPDATE handoff_sides SET binding_generation=1+(
               SELECT COUNT(*) FROM handoff_side_transfers t WHERE t.side_id=handoff_sides.id);
             CREATE TRIGGER handoff_removed_side_update BEFORE UPDATE ON handoff_sides
               WHEN ${isArchivedSql("OLD.id")}
               BEGIN SELECT RAISE(ABORT,'Side was removed; it cannot register again'); END;`);
         }
-        this.db.exec(`
+        db.exec(`
           INSERT OR IGNORE INTO handoff_side_sessions(session_id,side_id,released_at)
             SELECT s.session_id,s.id,CASE WHEN EXISTS(SELECT 1 FROM handoff_side_bindings b WHERE b.side_id=s.id AND b.session_id=s.session_id) THEN NULL ELSE CURRENT_TIMESTAMP END FROM handoff_sides s;
           INSERT OR IGNORE INTO handoff_side_sessions(session_id,side_id,released_at) SELECT from_session,side_id,at FROM handoff_side_transfers;
           INSERT OR IGNORE INTO handoff_side_sessions(session_id,side_id,released_at) SELECT to_session,side_id,NULL FROM handoff_side_transfers;
         `);
-      });
-      this.initializeResume();
-      this.transaction(() => { initializeWorkspaces(this.db); initializeIntegration(this.db); initializeTaskCommits(this.db); });
-    } catch (error) {
-      this.db.close();
-      throw error;
-    }
-  }
+      initializeHandoffResume(db);
+      initializeWorkspaces(db); initializeIntegration(db); initializeTaskCommits(db);
+  db.exec(`CREATE TABLE IF NOT EXISTS desktop_ssh_receipts(session TEXT NOT NULL, nonce TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(session,nonce));
+    CREATE INDEX IF NOT EXISTS desktop_ssh_receipts_expiry ON desktop_ssh_receipts(expires)`);
+}
 
-  private initializeResume(): void {
-    this.transaction(() => {
-      const exists = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='handoff_resume_events'").get();
-      const blockerEscalationExists = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='handoff_resume_blocked'").get();
-      const userRequestNotificationsExist = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='handoff_user_request_notifications'").get();
-      this.db.exec(`
+function initializeHandoffResume(db: DatabaseSync): void {
+      const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='handoff_resume_events'").get();
+      const blockerEscalationExists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='handoff_resume_blocked'").get();
+      const userRequestNotificationsExist = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='handoff_user_request_notifications'").get();
+      db.exec(`
         CREATE TABLE IF NOT EXISTS handoff_resume_events (
           seq INTEGER PRIMARY KEY AUTOINCREMENT,
           recipient TEXT NOT NULL REFERENCES handoff_sides(id),
@@ -466,20 +439,20 @@ export class HandoffStore {
       `);
       // Bootstrap old clients' records once. Triggers also cover writes by Pi
       // processes still running an earlier extension version.
-      const resumeCols = new Set((this.db.prepare("PRAGMA table_info(handoff_resume_state)").all() as Array<{ name: string }>).map(column => column.name));
+      const resumeCols = new Set((db.prepare("PRAGMA table_info(handoff_resume_state)").all() as Array<{ name: string }>).map(column => column.name));
       if (!resumeCols.has("routing_paused")) {
-        this.db.exec("ALTER TABLE handoff_resume_state ADD COLUMN routing_paused INTEGER NOT NULL DEFAULT 0");
+        db.exec("ALTER TABLE handoff_resume_state ADD COLUMN routing_paused INTEGER NOT NULL DEFAULT 0");
       }
       if (!resumeCols.has("pause_kind")) {
-        this.db.exec("ALTER TABLE handoff_resume_state ADD COLUMN pause_kind TEXT DEFAULT NULL");
+        db.exec("ALTER TABLE handoff_resume_state ADD COLUMN pause_kind TEXT DEFAULT NULL");
       }
       if (!resumeCols.has("retry_after")) {
-        this.db.exec("ALTER TABLE handoff_resume_state ADD COLUMN retry_after INTEGER NOT NULL DEFAULT 0");
+        db.exec("ALTER TABLE handoff_resume_state ADD COLUMN retry_after INTEGER NOT NULL DEFAULT 0");
       }
       if (!resumeCols.has("error_streak")) {
-        this.db.exec("ALTER TABLE handoff_resume_state ADD COLUMN error_streak INTEGER NOT NULL DEFAULT 0");
+        db.exec("ALTER TABLE handoff_resume_state ADD COLUMN error_streak INTEGER NOT NULL DEFAULT 0");
       }
-      if (!exists) this.db.exec(`
+      if (!exists) db.exec(`
         INSERT OR IGNORE INTO handoff_resume_events(recipient,task_id,kind,source)
           SELECT assignee,id,'created','task:'||id FROM handoff_tasks WHERE creator<>assignee;
         INSERT OR IGNORE INTO handoff_resume_events(recipient,task_id,kind,source)
@@ -489,7 +462,7 @@ export class HandoffStore {
       `);
       // Notify creators of existing active blocker episodes once on upgrade.
       // Reopening the store or revising the reason must not repeat escalation.
-      if (!blockerEscalationExists) this.db.exec(`
+      if (!blockerEscalationExists) db.exec(`
         INSERT OR IGNORE INTO handoff_resume_events(recipient,task_id,kind,source)
           SELECT t.creator,t.id,'blocked','blocked:'||e.seq FROM handoff_tasks t JOIN handoff_task_events e
             ON e.task_id=t.id AND e.kind='block'
@@ -506,7 +479,7 @@ export class HandoffStore {
           OR lower(COALESCE(json_extract(e.data_json,'$.waitingFor'),'')) LIKE '%manual test%'
           OR COALESCE(json_extract(e.data_json,'$.waitingFor'),'') LIKE '%人工测试%'
           OR COALESCE(json_extract(e.data_json,'$.waitingFor'),'') LIKE '%手工测试%')`;
-        this.db.exec(`
+        db.exec(`
           INSERT OR IGNORE INTO handoff_user_request_notifications(task_id,block_seq,side_id)
             SELECT t.id,e.seq,t.creator FROM handoff_tasks t JOIN handoff_task_events e ON e.task_id=t.id
             WHERE t.creator<>t.assignee AND e.kind='block' AND ${userRequest}
@@ -520,7 +493,31 @@ export class HandoffStore {
         `);
       }
 
-    });
+}
+
+export class HandoffStore {
+  readonly rootDir: string;
+  readonly dbPath: string;
+  private readonly db: DatabaseSync;
+  private closed = false;
+
+  constructor(channelDir: string, { readOnly = false } = {}) {
+    this.rootDir = join(channelDir, "pi-handoff");
+    this.dbPath = join(this.rootDir, "handoff.sqlite");
+    this.db = openVersionedDatabase(this.dbPath, { family: 'cowork-handoff', version: 1,
+      readOnly, channelId: basename(resolve(channelDir)), busyTimeoutMs: 30000, initialize: initializeHandoffSchema });
+    try {
+      this.db.function('cowork_valid_user_request', (value) => {
+        try {
+          const data = JSON.parse(String(value));
+          validateUserRequest(data.userRequest, data.userAction, String(data.waitingFor ?? ''));
+          return 1;
+        } catch { return 0; }
+      });
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
   }
 
   claimUserRequestNotification(sideId: string, taskId: number, blockSeq: number): HandoffTask | undefined {
@@ -1480,9 +1477,36 @@ export class HandoffStore {
     if (kind === "events") return this.db.prepare(`SELECT e.seq AS position,e.task_id,e.kind,e.data_json,e.at,t.subject FROM handoff_task_events e
       JOIN handoff_tasks t ON t.id=e.task_id WHERE e.seq>? AND (t.creator=? OR t.assignee=?) ORDER BY e.seq LIMIT 24`).all(after, actor, actor);
     if (kind !== "commits") throw new Error("Invalid memory source feed");
-    return this.db.prepare(`SELECT c.rowid AS position,c.task_id,c.commit_oid,c.parent_oids_json,c.subject,c.author,c.authored_at,c.files_stat_json,c.is_superseded
-      FROM handoff_task_commits c LEFT JOIN handoff_tasks t ON t.id=c.task_id
-      WHERE c.rowid>? AND c.side_id=? AND (c.task_id IS NULL OR t.creator=? OR t.assignee=?) ORDER BY c.rowid LIMIT 24`).all(after, actor, actor, actor);
+    return this.db.prepare(`SELECT c.seq AS position,c.seq,c.ledger_id,c.side_id,c.change_kind,c.snapshot_json,c.at,
+        json_extract(c.snapshot_json,'$.task_id') AS task_id,
+        json_extract(c.snapshot_json,'$.workspace_id') AS workspace_id,
+        json_extract(c.snapshot_json,'$.delivery_id') AS delivery_id,
+        json_extract(c.snapshot_json,'$.source_kind') AS source_kind,
+        json_extract(c.snapshot_json,'$.repo') AS repo,
+        json_extract(c.snapshot_json,'$.commit_oid') AS commit_oid,
+        json_extract(c.snapshot_json,'$.parent_oids_json') AS parent_oids_json,
+        json_extract(c.snapshot_json,'$.subject') AS subject,
+        json_extract(c.snapshot_json,'$.author') AS author,
+        json_extract(c.snapshot_json,'$.authored_at') AS authored_at,
+        json_extract(c.snapshot_json,'$.files_stat_json') AS files_stat_json,
+        json_extract(c.snapshot_json,'$.is_superseded') AS is_superseded,
+        json_extract(c.snapshot_json,'$.observed_at') AS observed_at
+      FROM handoff_commit_change_events c LEFT JOIN handoff_tasks t ON t.id=json_extract(c.snapshot_json,'$.task_id')
+      WHERE c.seq>? AND c.side_id=? AND (json_extract(c.snapshot_json,'$.task_id') IS NULL OR t.creator=? OR t.assignee=?)
+      ORDER BY c.seq LIMIT 24`).all(after, actor, actor, actor);
+  }
+
+  /** Keyset candidates for on-demand memory queries; never reads another side's commits. */
+  memoryCommitPage(actor: string, options: {taskId?: number; before?: {at: string; id: string}; limit?: number} = {}) {
+    const limit=integer(options.limit??100,"memory commit limit",1,301),params:(string|number)[]=[actor,actor,actor];
+    const filters=["c.side_id=?","(c.task_id IS NULL OR t.creator=? OR t.assignee=?)"];
+    if(options.taskId!==undefined){this.read(options.taskId,actor);filters.push("c.task_id=?");params.push(options.taskId);}
+    if(options.before){filters.push("(c.observed_at<? OR (c.observed_at=? AND c.id<?))");params.push(text(options.before.at,"commit cursor time",64),options.before.at,text(options.before.id,"commit cursor id",128));}
+    return this.db.prepare(`SELECT c.* FROM handoff_task_commits c LEFT JOIN handoff_tasks t ON t.id=c.task_id WHERE ${filters.join(" AND ")}
+      ORDER BY c.observed_at DESC,c.id DESC LIMIT ?`).all(...params,limit).map(r=>({
+        id:String(r.id),taskId:r.task_id===null?null:Number(r.task_id),sideId:String(r.side_id),workspaceId:r.workspace_id as string|null,repo:String(r.repo),
+        commitOid:String(r.commit_oid),parentOids:JSON.parse(String(r.parent_oids_json)),subject:String(r.subject),author:String(r.author),authoredAt:String(r.authored_at),
+        filesStat:JSON.parse(String(r.files_stat_json)),sourceKind:r.source_kind,deliveryId:r.delivery_id,isSuperseded:!!r.is_superseded,observedAt:String(r.observed_at)}));
   }
 
   taskCommits(id: number, actor: string) {

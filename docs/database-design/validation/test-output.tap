@@ -1,0 +1,400 @@
+TAP version 13
+# Subtest: both reference schemas create with STRICT tables, expected versions and valid foreign keys
+ok 1 - both reference schemas create with STRICT tables, expected versions and valid foreign keys
+  ---
+  duration_ms: 5.89679
+  type: 'test'
+  ...
+# Subtest: normal open rejects wrong family, version and migrating mode without auto-DDL
+ok 2 - normal open rejects wrong family, version and migrating mode without auto-DDL
+  ---
+  duration_ms: 3.124617
+  type: 'test'
+  ...
+# Subtest: composite ownership prevents cross-side evidence and internal version references
+ok 3 - composite ownership prevents cross-side evidence and internal version references
+  ---
+  duration_ms: 6.085268
+  type: 'test'
+  ...
+# Subtest: streams have one live incarnation, monotonic positions and CAS revisions
+ok 4 - streams have one live incarnation, monotonic positions and CAS revisions
+  ---
+  duration_ms: 3.383523
+  type: 'test'
+  ...
+# Subtest: evidence insertion and cursor advance roll back together; retries do not duplicate
+ok 5 - evidence insertion and cursor advance roll back together; retries do not duplicate
+  ---
+  duration_ms: 3.767005
+  type: 'test'
+  ...
+# Subtest: snapshot bodies are immutable, no-op observations deduplicate and changes create new revisions
+ok 6 - snapshot bodies are immutable, no-op observations deduplicate and changes create new revisions
+  ---
+  duration_ms: 3.36724
+  type: 'test'
+  ...
+# Subtest: published content and its provenance cannot be mutated or extended later
+ok 7 - published content and its provenance cannot be mutated or extended later
+  ---
+  duration_ms: 5.460616
+  type: 'test'
+  ...
+# Subtest: empty-source versions cannot publish, and draft parents cannot form a provenance cycle
+ok 8 - empty-source versions cannot publish, and draft parents cannot form a provenance cycle
+  ---
+  duration_ms: 5.164751
+  type: 'test'
+  ...
+# Subtest: manual and model notes remain candidates until a typed report verifies their exact version/scope
+ok 9 - manual and model notes remain candidates until a typed report verifies their exact version/scope
+  ---
+  duration_ms: 6.793651
+  type: 'test'
+  ...
+# Subtest: evidence changes, expiry and content versions invalidate verification without fabricating confidence
+ok 10 - evidence changes, expiry and content versions invalidate verification without fabricating confidence
+  ---
+  duration_ms: 7.546305
+  type: 'test'
+  ...
+# Subtest: conflict and stale decisions are append-only; duplicate topics are not silently overwritten
+ok 11 - conflict and stale decisions are append-only; duplicate topics are not silently overwritten
+  ---
+  duration_ms: 5.388586
+  type: 'test'
+  ...
+# Subtest: forget preserves bodies but hides transitive dependents and blocks re-learning
+ok 12 - forget preserves bodies but hides transitive dependents and blocks re-learning
+  ---
+  duration_ms: 6.418823
+  type: 'test'
+  ...
+# Subtest: forget rollback keeps both the active record and the absence of tombstones
+ok 13 - forget rollback keeps both the active record and the absence of tombstones
+  ---
+  duration_ms: 5.100885
+  type: 'test'
+  ...
+# Subtest: two connections enforce one running job per side and do not hold a writer lock during model wait
+ok 14 - two connections enforce one running job per side and do not hold a writer lock during model wait
+  ---
+  duration_ms: 22.635363
+  type: 'test'
+  ...
+# Subtest: a simultaneous writer is busy instead of causing a lost claim; input manifest stays frozen
+ok 15 - a simultaneous writer is busy instead of causing a lost claim; input manifest stays frozen
+  ---
+  duration_ms: 25.245003
+  type: 'test'
+  ...
+# Subtest: expired final attempt becomes terminal failed; no-send claims do not consume model attempt cap
+ok 16 - expired final attempt becomes terminal failed; no-send claims do not consume model attempt cap
+  ---
+  duration_ms: 4.513665
+  type: 'test'
+  ...
+# Subtest: publication is atomic, idempotent and produces no handoff resume tables/events
+ok 17 - publication is atomic, idempotent and produces no handoff resume tables/events
+  ---
+  duration_ms: 6.907563
+  type: 'test'
+  ...
+# Subtest: expired worker cannot publish after a newer fencing generation claims the job
+ok 18 - expired worker cannot publish after a newer fencing generation claims the job
+  ---
+  duration_ms: 19.390545
+  type: 'test'
+  ...
+# Subtest: publication checks every input, including an input not cited by the model
+ok 19 - publication checks every input, including an input not cited by the model
+  ---
+  duration_ms: 5.162304
+  type: 'test'
+  ...
+# Subtest: freshness rejects changed input but unrelated side notes do not invalidate a batch
+ok 20 - freshness rejects changed input but unrelated side notes do not invalidate a batch
+  ---
+  duration_ms: 7.173863
+  type: 'test'
+  ...
+# Subtest: invented citations and unpinned replacement targets are rejected inside publication transaction
+ok 21 - invented citations and unpinned replacement targets are rejected inside publication transaction
+  ---
+  duration_ms: 5.891839
+  type: 'test'
+  ...
+# Subtest: target version and verification changes reject a stale publication, not all side writes
+ok 22 - target version and verification changes reject a stale publication, not all side writes
+  ---
+  duration_ms: 5.419788
+  type: 'test'
+  ...
+# Subtest: binding receipt preserves one-shot triple and never changes its first hash/time
+ok 23 - binding receipt preserves one-shot triple and never changes its first hash/time
+  ---
+  duration_ms: 2.806932
+  type: 'test'
+  ...
+# Subtest: stable keyset paging handles equal timestamps and topic query uses an ownership-first index
+ok 24 - stable keyset paging handles equal timestamps and topic query uses an ownership-first index
+  ---
+  duration_ms: 6.517905
+  type: 'test'
+  ...
+# Subtest: budget reservation is idempotent and reused IDs cannot change the charge identity
+ok 25 - budget reservation is idempotent and reused IDs cannot change the charge identity
+  ---
+  duration_ms: 1.594348
+  type: 'test'
+  ...
+# Subtest: global budget concurrency and daily limits span channels and survive a second connection
+ok 26 - global budget concurrency and daily limits span channels and survive a second connection
+  ---
+  duration_ms: 14.878914
+  type: 'test'
+  ...
+# Subtest: reservation deadline blocks late or repeated dispatch; unknown results retain the charge
+ok 27 - reservation deadline blocks late or repeated dispatch; unknown results retain the charge
+  ---
+  duration_ms: 1.710439
+  type: 'test'
+  ...
+# Subtest: known pre-dispatch cancellation can release a reservation; a sent request cannot be refunded
+ok 28 - known pre-dispatch cancellation can release a reservation; a sent request cannot be refunded
+  ---
+  duration_ms: 1.536603
+  type: 'test'
+  ...
+# Subtest: settlement is idempotent, missing usage stays NULL, and actual overage is not hidden
+ok 29 - settlement is idempotent, missing usage stays NULL, and actual overage is not hidden
+  ---
+  duration_ms: 1.242207
+  type: 'test'
+  ...
+# Subtest: fallback calls use distinct ordinals and UTC admission-day accounting
+ok 30 - fallback calls use distinct ordinals and UTC admission-day accounting
+  ---
+  duration_ms: 1.188142
+  type: 'test'
+  ...
+# Subtest: cross-store crash after reservation is reconciled without a second charge or automatic resend
+ok 31 - cross-store crash after reservation is reconciled without a second charge or automatic resend
+  ---
+  duration_ms: 4.888205
+  type: 'test'
+  ...
+# Subtest: cross-store crash after memory publication settles budget from receipt without republishing
+ok 32 - cross-store crash after memory publication settles budget from receipt without republishing
+  ---
+  duration_ms: 6.395366
+  type: 'test'
+  ...
+# Subtest: legacy task-wide tombstone still blocks a finer-grained new event identity
+ok 33 - legacy task-wide tombstone still blocks a finer-grained new event identity
+  ---
+  duration_ms: 2.99163
+  type: 'test'
+  ...
+# Subtest: late legacy coverage tombstone hides already-published event-derived memory
+ok 34 - late legacy coverage tombstone hides already-published event-derived memory
+  ---
+  duration_ms: 4.325426
+  type: 'test'
+  ...
+# Subtest: real five-table v0 and distinct six/ten-table v2 shapes are identified by columns as well as version
+ok 35 - real five-table v0 and distinct six/ten-table v2 shapes are identified by columns as well as version
+  ---
+  duration_ms: 3.165735
+  type: 'test'
+  ...
+# Subtest: unknown columns and fake legacy-v0 nine-table fixtures are refused without modifying the source
+ok 36 - unknown columns and fake legacy-v0 nine-table fixtures are refused without modifying the source
+  ---
+  duration_ms: 5.824678
+  type: 'test'
+  ...
+# Subtest: legacy IDs, replacement relation and source-free records survive without being declared verified
+ok 37 - legacy IDs, replacement relation and source-free records survive without being declared verified
+  ---
+  duration_ms: 14.521056
+  type: 'test'
+  ...
+# Subtest: acyclic old internal references are mapped to precise version edges rather than JSON-only IDs
+ok 38 - acyclic old internal references are mapped to precise version edges rather than JSON-only IDs
+  ---
+  duration_ms: 6.984725
+  type: 'test'
+  ...
+# Subtest: cross-side and cyclic legacy source references are quarantined by failing atomically
+ok 39 - cross-side and cyclic legacy source references are quarantined by failing atomically
+  ---
+  duration_ms: 5.44284
+  type: 'test'
+  ...
+# Subtest: migration interruption rolls back records and import digest; the same snapshot can be retried
+ok 40 - migration interruption rolls back records and import digest; the same snapshot can be retried
+  ---
+  duration_ms: 9.089814
+  type: 'test'
+  ...
+# Subtest: v0 forgotten records backfill exact v1 source/self fingerprints and preserve original forget time
+ok 41 - v0 forgotten records backfill exact v1 source/self fingerprints and preserve original forget time
+  ---
+  duration_ms: 5.997779
+  type: 'test'
+  ...
+# Subtest: v2 tombstones and original injection triple/hash/time migrate without duplicate receipts
+ok 42 - v2 tombstones and original injection triple/hash/time migrate without duplicate receipts
+  ---
+  duration_ms: 7.050464
+  type: 'test'
+  ...
+# Subtest: conflicting cursors never choose the larger offset and all imported bindings start untrusted
+ok 43 - conflicting cursors never choose the larger offset and all imported bindings start untrusted
+  ---
+  duration_ms: 0.15615
+  type: 'test'
+  ...
+# Subtest: old done/running jobs retain status/counts without invented attempts or reusable leases
+ok 44 - old done/running jobs retain status/counts without invented attempts or reusable leases
+  ---
+  duration_ms: 4.16885
+  type: 'test'
+  ...
+# Subtest: legacy daily totals remain charged exactly once without fabricating model calls
+ok 45 - legacy daily totals remain charged exactly once without fabricating model calls
+  ---
+  duration_ms: 1.2815
+  type: 'test'
+  ...
+# Subtest: all 18 documented queries compile against the reference schemas
+ok 46 - all 18 documented queries compile against the reference schemas
+  ---
+  duration_ms: 6.453689
+  type: 'test'
+  ...
+# Subtest: keyset search does not skip matches beyond the return limit or stall on empty scan pages
+ok 47 - keyset search does not skip matches beyond the return limit or stall on empty scan pages
+  ---
+  duration_ms: 9.160979
+  type: 'test'
+  ...
+# Subtest: task expansion follows normalized task evidence through parent versions and stays side-scoped
+ok 48 - task expansion follows normalized task evidence through parent versions and stays side-scoped
+  ---
+  duration_ms: 5.645969
+  type: 'test'
+  ...
+# Subtest: attempt binding snapshot cannot be edited after claim
+ok 49 - attempt binding snapshot cannot be edited after claim
+  ---
+  duration_ms: 3.510494
+  type: 'test'
+  ...
+# Subtest: representative SQL invariants reject bad hashes, negative counters, backward fences and empty manifests
+ok 50 - representative SQL invariants reject bad hashes, negative counters, backward fences and empty manifests
+  ---
+  duration_ms: 3.990625
+  type: 'test'
+  ...
+# Subtest: SQLite backup includes committed WAL content without copying only the main file
+ok 51 - SQLite backup includes committed WAL content without copying only the main file
+  ---
+  duration_ms: 26.168817
+  type: 'test'
+  ...
+# Subtest: a memory-after/publication and budget-before/reservation snapshot pair exposes a missing call
+ok 52 - a memory-after/publication and budget-before/reservation snapshot pair exposes a missing call
+  ---
+  duration_ms: 42.559469
+  type: 'test'
+  ...
+# Subtest: migrating stores refuse ordinary open until an explicit ready transition
+ok 53 - migrating stores refuse ordinary open until an explicit ready transition
+  ---
+  duration_ms: 2.903646
+  type: 'test'
+  ...
+# Subtest: logical page quota can roll back source growth without moving a stream cursor
+ok 54 - logical page quota can roll back source growth without moving a stream cursor
+  ---
+  duration_ms: 3.416397
+  type: 'test'
+  ...
+# Subtest: published model output is hidden when any supplied input is forgotten, even an uncited one
+ok 55 - published model output is hidden when any supplied input is forgotten, even an uncited one
+  ---
+  duration_ms: 12.025283
+  type: 'test'
+  ...
+# Subtest: published output also retains uncited parent-version inputs and does not mistake old self-version for current truth
+ok 56 - published output also retains uncited parent-version inputs and does not mistake old self-version for current truth
+  ---
+  duration_ms: 6.547394
+  type: 'test'
+  ...
+# Subtest: known actual usage survives publication-before-settlement crash and is reconstructed only from durable rows
+ok 57 - known actual usage survives publication-before-settlement crash and is reconstructed only from durable rows
+  ---
+  duration_ms: 6.908629
+  type: 'test'
+  ...
+# Subtest: response usage without published output is billable but cannot fabricate an output to resume
+ok 58 - response usage without published output is billable but cannot fabricate an output to resume
+  ---
+  duration_ms: 5.105419
+  type: 'test'
+  ...
+# Subtest: unchanged evidence text with changed task association creates a new immutable snapshot
+ok 59 - unchanged evidence text with changed task association creates a new immutable snapshot
+  ---
+  duration_ms: 3.846754
+  type: 'test'
+  ...
+# Subtest: invalidation records observed stale pins instead of requiring freshness to report staleness
+ok 60 - invalidation records observed stale pins instead of requiring freshness to report staleness
+  ---
+  duration_ms: 7.239327
+  type: 'test'
+  ...
+# Subtest: invalid calendar dates and timezone-free legacy timestamps abort import without rewriting history
+ok 61 - invalid calendar dates and timezone-free legacy timestamps abort import without rewriting history
+  ---
+  duration_ms: 7.836026
+  type: 'test'
+  ...
+# Subtest: quarantined empty manifests cannot bypass the queue admission guard
+ok 62 - quarantined empty manifests cannot bypass the queue admission guard
+  ---
+  duration_ms: 3.33648
+  type: 'test'
+  ...
+# Subtest: verification-only publication loses verified status when any uncited job input is forgotten
+ok 63 - verification-only publication loses verified status when any uncited job input is forgotten
+  ---
+  duration_ms: 9.257822
+  type: 'test'
+  ...
+# Subtest: model versions remain invisible until the publication job reaches succeeded
+ok 64 - model versions remain invisible until the publication job reaches succeeded
+  ---
+  duration_ms: 5.99716
+  type: 'test'
+  ...
+# Subtest: pinned replacement preserves its old self-version as history without an impossible current-parent requirement
+ok 65 - pinned replacement preserves its old self-version as history without an impossible current-parent requirement
+  ---
+  duration_ms: 9.104027
+  type: 'test'
+  ...
+1..65
+# tests 65
+# suites 0
+# pass 65
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 272.171956

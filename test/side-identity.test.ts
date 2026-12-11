@@ -1,3 +1,4 @@
+import { migrateLegacyHandoff, MigrationRequiredError } from "../database.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -109,8 +110,10 @@ test("legacy database migration backfills transfer generations, including archiv
     f.board.removeSide(owner, final.id, final.sessionId, "archive finished side");
     f.board.close();
     const legacy = new DatabaseSync(f.board.dbPath);
-    try { legacy.exec("ALTER TABLE handoff_sides DROP COLUMN client_kind; ALTER TABLE handoff_sides DROP COLUMN binding_generation"); }
+    try { legacy.exec("DROP TRIGGER handoff_commit_changes_insert; DROP TRIGGER handoff_commit_changes_update; DROP TABLE handoff_commit_change_events; DROP INDEX handoff_commit_side_page; DROP TABLE db_meta; DROP TABLE schema_migrations; PRAGMA user_version=0; ALTER TABLE handoff_sides DROP COLUMN client_kind; ALTER TABLE handoff_sides DROP COLUMN binding_generation"); }
     finally { legacy.close(); }
+    assert.throws(() => new HandoffStore(f.root), MigrationRequiredError);
+    migrateLegacyHandoff(f.board.dbPath);
     for (let i = 0; i < 2; i++) {
       const upgraded = new HandoffStore(f.root);
       try {

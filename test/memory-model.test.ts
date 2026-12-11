@@ -311,6 +311,7 @@ const fs = require("node:fs"), path = require("node:path"), { pathToFileURL } = 
     captured.payload = hooks.before_provider_request({ payload: mode === "bad-payload" ? null : payload }, ctx); save();
     if (mode === "twice") hooks.before_provider_request({ payload }, ctx);
     if (mode === "tool") hooks.tool_call({}, ctx);
+    if (mode === "usage") hooks.message_end({ message:{ role:"assistant",usage:{ input:7,output:3,cacheRead:2 } } },ctx);
   }
   if (mode === "error") { process.stderr.write("DO-NOT-EXPOSE-test-secret"); process.exitCode = 2; return; }
   if (mode === "stdout-limit") { process.stdout.write("x".repeat(512 * 1024 + 1)); return; }
@@ -422,4 +423,29 @@ test("pi-cli reuses native user auth and models by same-machine links without co
   assert.equal(seen.authTarget, join(user, "auth.json")); assert.equal(seen.modelsLinked, true);
   assert.equal(readFileSync(join(user, "auth.json"), "utf8"), auth);
   assert(!JSON.stringify(seen).includes(secret)); assert(!existsSync(seen.cwd));
+});
+
+
+test("provider usage is optional, partial counts remain partial and malformed counts are not invented", async t => {
+  for (const [usage, expected] of [
+    [undefined, undefined], [{ prompt_tokens:7,completion_tokens:3 },{ inputTokens:7,outputTokens:3,source:"provider" }],
+    [{ completion_tokens:0 },{ inputTokens:null,outputTokens:0,source:"provider" }],
+    [{ prompt_tokens:-1,completion_tokens:"3" },undefined],
+  ] as const) {
+    const mock = t.mock.method(globalThis,"fetch",async () => Response.json({ choices:[{ message:{ content:"result" } }],usage }));
+    assert.deepEqual((await runMemoryModel(http(),"input",10)).usage,expected); mock.mock.restore();
+  }
+  t.mock.method(globalThis,"fetch",async () => Response.json({ content:[{ type:"text",text:"result" }],usage:{ input_tokens:7,output_tokens:3,cache_read_input_tokens:2,cache_creation_input_tokens:4 } }));
+  assert.deepEqual((await runMemoryModel(http({ protocol:"anthropic" }),"input",10)).usage,{ inputTokens:13,outputTokens:3,source:"provider" });
+});
+
+test("CLI only reports explicit usage captured by its trusted extension", async t => {
+  cliFixture(t); env(t,"MEMORY_TEST_PI_MODE","usage");
+  assert.deepEqual((await runMemoryModel(cli(),"input",10)).usage,{ inputTokens:9,outputTokens:3,source:"cli" });
+});
+
+test("expired absolute deadline prevents dispatch", async t => {
+  const mock = t.mock.method(globalThis,"fetch",async () => ok());
+  await assert.rejects(runMemoryModel(http(),"input",10,{ deadlineMs:Date.now()-1 }),/deadline expired/);
+  assert.equal(mock.mock.callCount(),0);
 });

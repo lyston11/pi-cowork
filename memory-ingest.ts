@@ -44,8 +44,8 @@ export function collectTaskEvidence(board: HandoffStore, memory: MemoryStore): n
     const records: MemoryEvidence[] = rows.map(row => {
       const taskId = Number(row.task_id ?? row.id);
       const sourceRefs: MemorySourceRef[] = kind === "commits"
-        ? [{ kind: "commit", commitOid: String(row.commit_oid), ...(row.task_id ? { taskId } : {}) }]
-        : [{ kind: "task", taskId }];
+        ? [{ kind: "commit", commitOid: String(row.commit_oid), ledgerId: String(row.ledger_id), ...(row.task_id ? { taskId } : {}) }]
+        : kind === "events" ? [{ kind: "event", taskId, eventSeq: Number(row.position) }] : [{ kind: "task", taskId }];
       const data = kind === "events" ? { ...row, data_json: undefined, data: JSON.parse(String(row.data_json)) } : row;
       return { key: `${key}:${row.position}`, content: boundedText(data), sourceRefs,
         milestone: kind === "commits" || ["complete", "close", "reopen", "block"].includes(String(row.kind)) };

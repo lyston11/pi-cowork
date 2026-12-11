@@ -1,3 +1,4 @@
+import { databaseSchemaInfo, migrateLegacyHandoff, MigrationRequiredError } from "../database.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -98,8 +99,10 @@ test("legacy append-only errors adopt CoWork names without changing tasks or wea
     const task = f.store.create(input, A.id);
     f.store.close();
     const raw = new DatabaseSync(f.store.dbPath);
-    try { raw.exec("DROP TRIGGER handoff_tasks_no_delete; CREATE TRIGGER handoff_tasks_no_delete BEFORE DELETE ON handoff_tasks BEGIN SELECT RAISE(ABORT, 'Handoff records are append-only'); END;"); }
+    try { raw.exec("DROP TRIGGER handoff_commit_changes_insert; DROP TRIGGER handoff_commit_changes_update; DROP TABLE handoff_commit_change_events; DROP INDEX handoff_commit_side_page; DROP TABLE db_meta; DROP TABLE schema_migrations; PRAGMA user_version=0; DROP TRIGGER handoff_tasks_no_delete; CREATE TRIGGER handoff_tasks_no_delete BEFORE DELETE ON handoff_tasks BEGIN SELECT RAISE(ABORT, 'Handoff records are append-only'); END;"); }
     finally { raw.close(); }
+    assert.throws(() => new HandoffStore(f.root), MigrationRequiredError);
+    migrateLegacyHandoff(f.store.dbPath);
     const reopened = new HandoffStore(f.root);
     try {
       assert.equal(reopened.read(task.id, A.id).body, input.body);
@@ -271,7 +274,13 @@ test("original V3/board records are retained and never published to new unrelate
   const f = fixture(); f.store.close();
   const db = new DatabaseSync(f.store.dbPath);
   db.exec("CREATE TABLE messages(body TEXT); INSERT INTO messages VALUES('old private'); CREATE TABLE board_entries(body TEXT); INSERT INTO board_entries VALUES('original board');");
+  const preservedTables = Object.fromEntries(databaseSchemaInfo(db)
+    .filter(row => ['messages', 'board_entries'].includes(row.name)).map(row => [row.name, row.checksum]));
+  db.exec('DROP TRIGGER handoff_commit_changes_insert; DROP TRIGGER handoff_commit_changes_update; DROP TABLE handoff_commit_change_events; DROP INDEX handoff_commit_side_page; DROP TABLE db_meta; DROP TABLE schema_migrations; PRAGMA user_version=0');
   db.close();
+  assert.throws(() => new HandoffStore(f.root), MigrationRequiredError);
+  assert.throws(() => migrateLegacyHandoff(f.store.dbPath), MigrationRequiredError);
+  migrateLegacyHandoff(f.store.dbPath, undefined, { preservedTables });
   const reopened = new HandoffStore(f.root);
   try {
     assert.equal(reopened.list(C.id).tasks.length, 0);

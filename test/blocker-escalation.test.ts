@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { HandoffStore } from "../store.ts";
+import { HandoffStore, initializeHandoffSchema } from "../store.ts";
 
 const inputAction = { kind: 'input' as const, limitation: 'The missing credential is held only by the user; project inputs do not contain it' };
 const request = 'Provide the missing test credential using the private input channel';
@@ -66,6 +66,7 @@ test("upgrade backfills existing active blockers once without enabling paused cr
     const before = f.store.pendingResume("a", "a")!;
     f.store.acknowledgeResume("a", "a", before.throughSeq);
     f.store.setResumeEnabled("a", false, "user paused");
+    sql.exec("BEGIN IMMEDIATE"); initializeHandoffSchema(sql); sql.exec("COMMIT"); // Explicit offline fixture maintenance.
     const upgraded = new HandoffStore(f.root);
     upgraded.close();
     assert.equal(f.store.pendingResume("a", "a"), null);

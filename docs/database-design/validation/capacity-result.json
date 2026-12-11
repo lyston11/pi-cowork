@@ -1,0 +1,28 @@
+{
+  "label": "synthetic in-memory size sample; NOT production measurement",
+  "node": "v24.22.0",
+  "sqlite": "3.53.4",
+  "assumptions": {
+    "sides": 5,
+    "sources": 1000,
+    "snapshots": 1000,
+    "sourceTextBytes": 1024,
+    "records": 100,
+    "versions": 100
+  },
+  "pageSize": 4096,
+  "beforePages": 82,
+  "afterPages": 562,
+  "growthBytes": 1966080,
+  "totalLogicalBytes": 2301952,
+  "storedPayloadBytes": 1035000,
+  "excludes": [
+    "WAL peak",
+    "raw host logs",
+    "Git objects",
+    "production task data",
+    "all historical jobs/calls",
+    "large recursive graphs",
+    "encryption/backup overhead"
+  ]
+}
