@@ -337,3 +337,11 @@ test("late worker response persists real usage after lease recovery without rest
     try { assert.equal(budget.read(String(call.call_id))!.actualInputTokens,123); } finally { budget.close(); }
   } finally { db.close(); }
 });
+
+test("parseCompression accepts cleanly fenced JSON while rejecting malformed or trailing prose", () => {
+  const payload = JSON.stringify(output());
+  const fenced = parseCompression("```json\n" + payload + "\n```", "mock");
+  assert.equal(fenced.episode.summaryShort, "Historical result");
+  assert.equal(fenced.notes.length, 1);
+  assert.throws(() => parseCompression("Here is JSON:\n```json\n" + payload + "\n```", "mock"), /invalid JSON/i);
+});
