@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { acquireMaintenance, backupDatabase, backupMaintenanceSet, buildMaintenanceShadows,
   captureProcessIdentity, cutoverMaintenanceSet, diagnoseDatabase, prepareMaintenance,
-  readMaintenanceManifest, recoverMaintenanceLock, releaseMaintenanceWriters } from './database-maintenance.ts';
+  readMaintenanceManifest, recoverMaintenanceLock, releaseMaintenanceWriters, renewProductionAuthorization } from './database-maintenance.ts';
 
 export async function main(args=process.argv.slice(2)) {
   const [command,...values]=args;
@@ -21,6 +21,7 @@ Commands:
   capture PID                       # capture while writer/supervisor is STILL RUNNING
   prepare ABSOLUTE_SPEC_JSON         # {stateRoot,directory,databases:[{path,family,channelId?}]}
   status ABSOLUTE_RUN_DIRECTORY
+  authorize ABSOLUTE_RUN_DIRECTORY ABSOLUTE_AUTHORIZATION_JSON # renew identical scope only
   acquire ABSOLUTE_RUN_DIRECTORY ABSOLUTE_PROOF_JSON
   backup-set ABSOLUTE_RUN_DIRECTORY ABSOLUTE_PROOF_JSON
   shadow ABSOLUTE_RUN_DIRECTORY ABSOLUTE_PROOF_JSON
@@ -33,6 +34,7 @@ No rollback command exists. After writer release, old snapshots must NEVER overw
     case 'backup': arity(2);result=await backupDatabase(values[0],values[1]);break;
     case 'capture': arity(1);if(!/^[1-9][0-9]*$/.test(values[0]))throw new Error('Positive PID required');result=captureProcessIdentity(Number(values[0]));break;
     case 'prepare': arity(1);result=prepareMaintenance(json(values[0]));break;
+    case 'authorize': arity(2);result=renewProductionAuthorization(values[0],json(values[1]));break;
     case 'status': arity(1);result=readMaintenanceManifest(values[0]);break;
     case 'acquire': arity(2);result=acquireMaintenance(values[0],json(values[1]));break;
     case 'backup-set': arity(2);result=await backupMaintenanceSet(values[0],json(values[1]));break;

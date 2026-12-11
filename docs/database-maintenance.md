@@ -1,10 +1,10 @@
 # Explicit database maintenance
 
-Implementation tooling, not permission to operate on production. This task authorizes **implementation and temporary-fixture tests only**. No deployment, process stopping, production backup/migration, restart, paid-model request, or Git operation is performed by these commands. Ordinary database opens, queries, and status do not call the importer.
+Maintenance tooling is not permission to operate on production. Every real cutover requires a separate explicit user/operator authorization. Commands do not stop processes, deploy code, restart services, call models, or perform Git operations. Ordinary opens, queries, and status never call the importer.
 
 ## Source-tree CLI and API
 
-Requires Node >=24 with `node:sqlite` backup support. Run `node database-maintenance.mjs --help`. All database/run/root paths are explicit canonical absolute paths. Files must not be symlinks or hardlinks. The filesystem root `/`, the home directory itself, and the default-state subtrees under home `.pi` and `.config/pi-cowork` are refused as maintenance roots. There is deliberately no session-specific project path hardcoded in generic runtime code. **This implementation is staging-only for those default production locations:** it has no override that authorizes their cutover. A later approved production workflow must add/review an exact-root authorization contract or operate on a separately approved offline staging set. The refusals do **not** discover every production location: selecting any other state root still requires separate authorization.
+Requires Node >=24 with `node:sqlite` backup support. Run `node database-maintenance.mjs --help`. All database/run/root paths are explicit canonical absolute paths. Files must not be symlinks or hardlinks. The filesystem root `/`, the home directory itself, and the broad home `.pi` / `.config/pi-cowork` roots are always refused. Descendant default-state locations are refused unless `prepare` receives a `productionAuthorization` bound to the exact real root, run directory, complete database specs, host, UID and a validity window of at most 24 hours. No generic `force` flag or environment bypass exists. This explicit authorization does not replace stopped-writer proof or any backup/cutover check. Other locations still require separate operational authorization; path classification cannot discover every production deployment.
 
 | Command | API | Effect |
 |---|---|---|
@@ -12,6 +12,7 @@ Requires Node >=24 with `node:sqlite` backup support. Run `node database-mainten
 | `backup SOURCE NEW_BACKUP` | `backupDatabase(source,destination)` | SQLite online backup, integrity, SHA-256 and logical digest; never a main-file-only copy |
 | `capture PID` | `captureProcessIdentity(pid)` | Read Linux `/proc` start ticks, boot ID and UID while the process is running |
 | `prepare SPEC_JSON` | `prepareMaintenance({stateRoot,directory,databases})` | Create a private run manifest; no sentinel, DB write, or writer stop |
+| `authorize RUN_DIRECTORY AUTH_JSON` | `renewProductionAuthorization(directory,auth)` | Renew an existing, unreleased authorization for exactly the same root/run/database scope; retain authorization history |
 | `status RUN_DIRECTORY` | `readMaintenanceManifest(directory)` | Read the journal only; does not repair anything |
 | `acquire RUN_DIRECTORY PROOF_JSON` | `acquireMaintenance(directory,proof)` | Verify offline contract, acquire exclusive root lock, then fence compatible openers |
 | `backup-set RUN_DIRECTORY PROOF_JSON` | `backupMaintenanceSet(directory,proof)` | Back up the whole declared set under a common stopped-writer boundary |
@@ -19,6 +20,30 @@ Requires Node >=24 with `node:sqlite` backup support. Run `node database-mainten
 | `recover-lock RUN_DIRECTORY PROOF_JSON` | `recoverMaintenanceLock(directory,proof)` | Recover a dead operation coordinator; refuse any live/inaccessible recorded PID |
 | `cutover RUN_DIRECTORY PROOF_JSON CUTOVER:RUN_ID` | `cutoverMaintenanceSet(directory,proof,confirmation)` | Explicit, separately authorized, journaled whole-set replacement |
 | `release RUN_DIRECTORY PROOF_JSON RELEASE:RUN_ID` | `releaseMaintenanceWriters(directory,proof,confirmation)` | Persist irreversible release mark, then remove compatible-client gates |
+
+### Explicit production authorization
+
+Add this field to the preparation spec only after the user has authorized that exact operational migration:
+
+```json
+{
+  "productionAuthorization": {
+    "version": 1,
+    "stateRoot": "/exact/state/root",
+    "directory": "/exact/state/root/maintenance-run",
+    "databases": [{"path":"/exact/state/root/channels.sqlite","family":"registry"}],
+    "host": "actual hostname",
+    "uid": 1000,
+    "issuedAtMs": 0,
+    "expiresAtMs": 0,
+    "approvedBy": "operator / change ticket",
+    "userRequest": "verbatim explicit operational authorization",
+    "acknowledgement": "AUTHORIZE_EXACT_DATABASE_SET_CUTOVER_NO_POST_RELEASE_ROLLBACK"
+  }
+}
+```
+
+Replace timestamps with real current/future milliseconds (at most 24 hours apart), and include **every** declared member, family and channel identity. The root/run/spec set must match `prepare` exactly. The durable manifest retains the authorization and renewal history; it is an operator attestation, not a cryptographic permission or an automatically granted user approval. Authorization is checked again for mutation phases. Expired journals remain readable with `status`; use `authorize` with fresh explicit authorization for the same scope. It cannot widen scope, undo writer release, bypass a live coordinator lock, or substitute for fresh offline proof. After a crash following irreversible release, repeated release only finishes removing matching gates.
 
 Database specs use `family: "memory" | "budget" | "registry" | "handoff"`; memory/handoff require an explicit `channelId`. Include every related user-level budget/registry and channel-level hot/memory database. The tool cannot infer an omitted database or a remote host. All members and the new run directory must be under one explicit real root, on the same filesystem. Use the same maintenance root for every run covering that state set; do not create overlapping maintenance scopes.
 
@@ -59,6 +84,8 @@ Lock files and `.cowork-maintenance` are cooperative same-UID coordination, not 
 
 ## Conversion rules
 
+Hot-store migration additionally recognizes six reviewed complete historical schema fingerprints from `database-legacy.ts`. The schema-only fixtures document the exact tables/indexes/triggers; runtime never derives trust from these fixtures or a supplied arbitrary checksum. Notification delivery receipts and all original columns/rowids remain intact. Old extra-check fields are historical evidence only; no queued/running integration may be carried into a runtime that cannot execute those extra checks.
+
 `memory-migration.ts` is independent of `memory-store.ts` and imports no test/design fixtures. Its reviewed legacy DDL is pinned in runtime code, including exact approved table constraints and optional historical indexes/revision triggers. It recognizes only v0/five-table, v2/six-table, v2/ten-table memory and v0 `daily`/`leases` budget. Wrong version/shape combinations, altered constraints, unknown columns/tables/indexes/triggers, application IDs, and future versions refuse conversion. Missing optional historical indexes are tolerated; present ones must match exactly. The historical revision-trigger suite must be absent or complete; a partial suite is rejected. Low-level import APIs establish their own consistent source read transaction when the caller has not already opened one.
 
 - All sides are retained. One valid old episode/note becomes one independent record/version 1. Superseded old IDs are **not merged**; `legacy_record_ids` and parent provenance point to the exact old version.
@@ -76,7 +103,7 @@ Validation checks integrity, foreign keys, every original archive row's reconstr
 
 ## Cutover, crash recovery and release
 
-Stop after `shadow` for this implementation task. A later authorized cutover requires fresh offline proof and `CUTOVER:<runId>`; it revalidates the complete set before changing any live path.
+A separately authorized cutover requires fresh offline proof, a valid production authorization when applicable, and `CUTOVER:<runId>`; it revalidates the complete set before changing any live path.
 
 The root lock is exclusive (`wx`); the sentinel fences compatible opens. Each operation additionally has a PID-bearing exclusive coordinator lock. Manifest updates are temp-write/fsync/rename/directory-fsync. Before source replacement, the source logical digest must still match the common offline backup; SQLite is checkpointed only in this explicitly confirmed offline cutover. Any remaining SQLite sidecar refuses replacement.
 
@@ -88,7 +115,7 @@ Partial **backup or shadow construction** with no completed checksum is intentio
 
 ## Limits and validation scope
 
-The tests use only fresh temporary fixture directories inside the authorized worktree; they cover all three memory shapes, malformed/newer shapes, invalid dates, all sides, exact old-ID/supersession semantics, full payloads, v1 barriers, opening balances, WAL backup, real PID absence and a real subprocess exit between cutover renames. No real-world writer inventory or operational production drill has been performed.
+The tests use fresh system temporary fixture directories and an isolated subprocess HOME for protected-root authorization; they cover all three memory shapes, malformed/newer shapes, invalid dates, all sides, exact old-ID/supersession semantics, full payloads, v1 barriers, opening balances, WAL backup, real PID absence and a real subprocess exit between cutover renames. These automated tests do not certify an operational production rollout; actual inventory and cutover receipts are separate delivery artifacts.
 
 The importer materializes rows and a fresh in-memory target before SQLite-backing it to a shadow. This favors isolation and correctness, not large-database streaming; measure memory for large datasets before a separately authorized rehearsal. Remote host discovery, Git object/ref preservation, external log reachability, hot/stream watermark reconciliation, ACL verification on Windows/WSL, and deployment packaging are operator/integration gates, not automatic features.
 

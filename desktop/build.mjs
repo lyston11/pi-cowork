@@ -7,7 +7,7 @@ import { buildSync } from "esbuild";
 
 export const runtimeFiles = [
   "desktop.ts", "tools.ts", "channel.ts", "store.ts", "repository.ts",
-  "database.ts", "memory-types.ts", "memory-validation.ts", "memory-graph.ts", "memory-sources.ts", "memory-records.ts", "memory-jobs.ts", "memory-budget.ts", "memory-facts.ts",
+  "database.ts", "database-legacy.ts", "memory-types.ts", "memory-validation.ts", "memory-graph.ts", "memory-sources.ts", "memory-records.ts", "memory-jobs.ts", "memory-budget.ts", "memory-facts.ts",
   "schema/memory.sql", "schema/budget.sql",
   "workspaces.ts", "task-commits.ts", "memory-store.ts", "memory-tools.ts", "memory-config.ts", "memory-model.ts", "memory-worker.ts", "memory-ingest.ts", "integration-store.ts", "integration.ts", "types.ts",
   "instructions.ts", "user-notification.ts", "resume.ts", "desktop-ssh-session.cjs",

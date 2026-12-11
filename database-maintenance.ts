@@ -9,6 +9,13 @@ import type { ImportReport } from './memory-migration.ts';
 
 export type MaintenanceFamily = 'memory' | 'budget' | 'registry' | 'handoff';
 export interface DatabaseSpec { path: string; family: MaintenanceFamily; channelId?: string }
+/** Explicit operator authorization, not a substitute for stopped-writer proof. */
+export interface ProductionAuthorization {
+  version: 1; stateRoot: string; directory: string; databases: DatabaseSpec[];
+  host: string; uid: number; issuedAtMs: number; expiresAtMs: number;
+  approvedBy: string; userRequest: string;
+  acknowledgement: 'AUTHORIZE_EXACT_DATABASE_SET_CUTOVER_NO_POST_RELEASE_ROLLBACK';
+}
 export interface ProcessIdentity { pid: number; startTicks: string; bootId: string; uid: number }
 export interface OfflineProof {
   version: 1; runId: string; host: string; bootId: string; issuedAtMs: number;
@@ -32,6 +39,8 @@ export interface MaintenanceManifest {
   state: 'prepared' | 'offline' | 'backed_up' | 'shadow_validated' | 'cutting_over' | 'installed' | 'writers_released';
   writersReleased: boolean; files: FileEntry[]; proof?: OfflineProof;
   toolHash: string;
+  productionAuthorization?: ProductionAuthorization;
+  authorizationHistory?: ProductionAuthorization[];
   limitations: string[];
 }
 const families = {memory:['cowork-memory',3],budget:['cowork-memory-budget',1],registry:['cowork-channels',1],handoff:['cowork-handoff',1]} as const;
@@ -41,6 +50,7 @@ const definitionHash = () => sha256(Buffer.concat([
   readFileSync(new URL('./memory-validation.ts',import.meta.url)),
   readFileSync(new URL('./schema/memory.sql',import.meta.url)),readFileSync(new URL('./schema/budget.sql',import.meta.url)),
   readFileSync(new URL('./database.ts',import.meta.url)),readFileSync(new URL('./store.ts',import.meta.url)),
+  readFileSync(new URL('./database-legacy.ts',import.meta.url)),
   readFileSync(new URL('./channel.ts',import.meta.url)),readFileSync(new URL('./task-commits.ts',import.meta.url)),
 ]));
 const fileHash = (path:string) => sha256(readFileSync(path));
@@ -52,10 +62,26 @@ function explicitPath(path:string, existing=true):string {
   else if(existsSync(path))throw new Error('Destination already exists');
   return path;
 }
-function safeRoot(root:string):string {
+function authorizationScope(specs: DatabaseSpec[]): string {
+  return canonical(specs.map(s=>({path:s.path,family:s.family,...(s.channelId?{channelId:s.channelId}:{})})).sort((a,b)=>a.path.localeCompare(b.path)));
+}
+function validateAuthorization(auth:ProductionAuthorization,root:string,directory:string,specs:DatabaseSpec[],fresh:boolean):void {
+  if(!auth||auth.version!==1||auth.stateRoot!==root||auth.directory!==directory||auth.host!==hostname()||auth.uid!==process.getuid?.()
+    ||!Array.isArray(auth.databases)||auth.databases.some(s=>!s||typeof s.path!=='string'||!families[s.family])
+    ||authorizationScope(auth.databases)!==authorizationScope(specs)
+    ||!Number.isSafeInteger(auth.issuedAtMs)||!Number.isSafeInteger(auth.expiresAtMs)||auth.issuedAtMs<0
+    ||auth.expiresAtMs<=auth.issuedAtMs||auth.expiresAtMs-auth.issuedAtMs>86400000
+    ||typeof auth.approvedBy!=='string'||!auth.approvedBy.trim()||auth.approvedBy.length>512
+    ||typeof auth.userRequest!=='string'||!auth.userRequest.trim()||auth.userRequest.length>4000
+    ||auth.acknowledgement!=='AUTHORIZE_EXACT_DATABASE_SET_CUTOVER_NO_POST_RELEASE_ROLLBACK')throw new Error('Invalid or wrong-scope production authorization');
+  if(fresh&&(auth.issuedAtMs>Date.now()||auth.expiresAtMs<=Date.now()))throw new Error('Production authorization expired or not yet valid; explicitly renew the same scope');
+}
+function safeRoot(root:string,auth?:ProductionAuthorization,directory?:string,specs?:DatabaseSpec[],fresh=false):string {
   if(!isAbsolute(root)||realpathSync(root)!==root||!statSync(root).isDirectory())throw new Error('Explicit real state root required');
-  const forbidden=[join(homedir(),'.pi'),join(homedir(),'.config','pi-cowork')];
-  if(root==='/'||root===homedir()||forbidden.some(p=>inside(p,root)))throw new Error('Protected/default production root refused');
+  const protectedRoots=[join(homedir(),'.pi'),join(homedir(),'.config','pi-cowork')];
+  if(root==='/'||root===homedir()||protectedRoots.includes(root))throw new Error('Protected/default production root refused');
+  if(auth)validateAuthorization(auth,root,directory!,specs!,fresh);
+  else if(protectedRoots.some(p=>inside(p,root)))throw new Error('Protected/default production root refused: exact authorization required');
   return root;
 }
 function syncDirectory(path:string):void {const fd=openSync(path,'r');try{fsyncSync(fd);}finally{closeSync(fd);}}
@@ -147,7 +173,7 @@ export function readMaintenanceManifest(directory:string):MaintenanceManifest {
   if(m.format!==1||m.directory!==directory||!m.runId||typeof m.writersReleased!=='boolean'||!Array.isArray(m.files)||!m.files.length
     ||!['prepared','offline','backed_up','shadow_validated','cutting_over','installed','writers_released'].includes(m.state)
     ||m.writersReleased!==(m.state==='writers_released'))throw new Error('Invalid journal; release history uncertain, fail closed');
-  safeRoot(m.stateRoot);if(!inside(m.stateRoot,directory)||realpathSync(directory)!==directory)throw new Error('Invalid journal directory');
+  safeRoot(m.stateRoot,m.productionAuthorization,m.directory,m.files);if(!inside(m.stateRoot,directory)||realpathSync(directory)!==directory)throw new Error('Invalid journal directory');
   const paths=new Set<string>();
   for(const [i,f] of m.files.entries()){
     if(!families[f.family]||!inside(m.stateRoot,f.path)||!isAbsolute(f.path)||resolve(f.path)!==f.path||inside(directory,f.path)||paths.has(f.path))throw new Error('Invalid journal member');
@@ -171,6 +197,7 @@ async function asyncCoordinator<T>(directory:string,fn:(m:MaintenanceManifest)=>
 }
 function requireHeld(m:MaintenanceManifest,proof:OfflineProof):void {
   if(m.writersReleased||m.state==='writers_released')throw new Error('Writers released: snapshot overwrite/rollback prohibited');
+  safeRoot(m.stateRoot,m.productionAuthorization,m.directory,m.files,true);
   verifyOfflineProof(m,proof);
   for(const path of [join(m.stateRoot,'.cowork-maintenance.lock'),join(m.stateRoot,'.cowork-maintenance')]){
     if(!existsSync(path)||readJSON(path).runId!==m.runId)throw new Error('Exclusive maintenance lock/sentinel missing or foreign');
@@ -178,8 +205,8 @@ function requireHeld(m:MaintenanceManifest,proof:OfflineProof):void {
   if(m.writersReleased||m.state==='writers_released')throw new Error('Writers released: snapshot overwrite/rollback prohibited');
   if(m.toolHash!==definitionHash())throw new Error('Migration definition changed; review a new plan');
 }
-export function prepareMaintenance(options:{stateRoot:string;directory:string;databases:DatabaseSpec[]}):MaintenanceManifest {
-  const root=safeRoot(options.stateRoot),directory=options.directory;
+export function prepareMaintenance(options:{stateRoot:string;directory:string;databases:DatabaseSpec[];productionAuthorization?:ProductionAuthorization}):MaintenanceManifest {
+  const root=safeRoot(options.stateRoot,options.productionAuthorization,options.directory,options.databases,true),directory=options.directory;
   explicitPath(directory,false);if(!inside(root,directory)||!Array.isArray(options.databases)||!options.databases.length)throw new Error('Run directory and database set required inside explicit root');
   const paths=new Set<string>();const specs=options.databases.map(s=>{
     explicitPath(s.path);if(!inside(root,s.path)||inside(directory,s.path)||paths.has(s.path)||!families[s.family])throw new Error('Invalid/duplicate set member');
@@ -192,6 +219,7 @@ export function prepareMaintenance(options:{stateRoot:string;directory:string;da
   mkdirSync(directory,{mode:0o700});syncDirectory(dirname(directory));
   const manifest:MaintenanceManifest={format:1,runId:randomUUID(),stateRoot:root,directory,createdAtMs:Date.now(),state:'prepared',writersReleased:false,toolHash:definitionHash(),
     files:specs.map((s,i)=>({...s,backupPath:join(directory,`${i}.backup.sqlite`),shadowPath:join(directory,`${i}.shadow.sqlite`),savedPath:join(directory,`${i}.original.sqlite`),reportPath:join(directory,`${i}.report.json`),phase:'prepared'})),
+    ...(options.productionAuthorization?{productionAuthorization:JSON.parse(JSON.stringify(options.productionAuthorization)),authorizationHistory:[JSON.parse(JSON.stringify(options.productionAuthorization))]}:{}),
     limitations:['No automatic writer/supervisor discovery. Offline proof completeness is an operator attestation.',
       'Database snapshots do not back up Git objects or external logs. Revalidate bindings/watermarks before collection.',
       'No rollback API: recovery is forward-only while fenced; after release never overwrite an old snapshot.']};
@@ -199,6 +227,7 @@ export function prepareMaintenance(options:{stateRoot:string;directory:string;da
 }
 export function acquireMaintenance(directory:string,proof:OfflineProof):MaintenanceManifest {
   return coordinator(directory,m=>{
+    safeRoot(m.stateRoot,m.productionAuthorization,m.directory,m.files,true);
     verifyOfflineProof(m,proof);if(m.state!=='prepared')throw new Error('Maintenance already acquired');
     const record={runId:m.runId,directory:m.directory,coordinator:captureProcessIdentity(process.pid),acquiredAtMs:Date.now()};
     privateFile(join(m.stateRoot,'.cowork-maintenance.lock'),canonical(record));
@@ -207,9 +236,20 @@ export function acquireMaintenance(directory:string,proof:OfflineProof):Maintena
     m.proof=proof;m.state='offline';persist(m);return m;
   });
 }
+/** An expired authorization never expands scope or bypasses offline/recovery gates. */
+export function renewProductionAuthorization(directory:string,auth:ProductionAuthorization):MaintenanceManifest {
+  return coordinator(directory,m=>{
+    if(!m.productionAuthorization||m.writersReleased)throw new Error('Only an existing unreleased production authorization can be renewed');
+    validateAuthorization(auth,m.stateRoot,m.directory,m.files,true);
+    if(auth.issuedAtMs<m.productionAuthorization.issuedAtMs)throw new Error('Authorization renewal cannot move backwards');
+    m.productionAuthorization=JSON.parse(JSON.stringify(auth));
+    m.authorizationHistory=[...(m.authorizationHistory??[]),m.productionAuthorization!];persist(m);return m;
+  });
+}
 /** Explicitly recover a dead coordinator; never steal a lock from a live or inaccessible PID. */
 export function recoverMaintenanceLock(directory:string,proof:OfflineProof):MaintenanceManifest {
-  const m=readMaintenanceManifest(directory);verifyOfflineProof(m,proof);
+  const m=readMaintenanceManifest(directory);
+  safeRoot(m.stateRoot,m.productionAuthorization,m.directory,m.files,true);verifyOfflineProof(m,proof);
   if(m.writersReleased)throw new Error('Writers already released');
   const operation=join(directory,'operation.lock');
   if(existsSync(operation)){const owner=readJSON(operation);if(!Number.isSafeInteger(owner.pid)||owner.pid<1)throw new Error('Invalid lock owner');absent(owner.pid);unlinkSync(operation);syncDirectory(directory);}

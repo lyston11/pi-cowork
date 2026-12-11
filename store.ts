@@ -1026,6 +1026,14 @@ export class HandoffStore {
     const pauseKind = !enabled ? ((state?.pause_kind as PauseKind | null) ?? (routingPaused ? "manual" : "abort")) : null;
     const retryAfterNum = !enabled && pauseKind === "error" ? Number(state?.retry_after ?? 0) : 0;
     const transientCooldown = !enabled && !routingPaused && pauseKind === "error" && retryAfterNum > 0;
+    const pending=this.db.prepare("SELECT COUNT(*) AS total,coalesce(MAX(seq),0) AS last FROM handoff_resume_events WHERE recipient=? AND seq>?").get(actor,ackSeq)!;
+    // Read-only hint for the installed SSH notifier; never materialize or acknowledge events here.
+    const actionSources=this.actionRows('active','a.owner=? OR t.assignee=?',actor,actor).flatMap(row=>{
+      const event=this.actionEvent(row,actor);
+      return event&&!this.db.prepare('SELECT 1 FROM handoff_resume_events WHERE source=?').get(event.source)?[event.source]:[];
+    }).sort();
+    const pendingEvents=Number(pending.total)+actionSources.length;
+    const pendingToken=pendingEvents?createHash("sha256").update(JSON.stringify([Number(pending.last),actionSources])).digest("hex").slice(0,16):undefined;
     return {
       enabled,
       routingPaused,
@@ -1035,7 +1043,7 @@ export class HandoffStore {
       errorStreak: Number(state?.error_streak ?? 0),
       ackSeq,
       reason: state?.reason ?? null,
-      pendingEvents: Number(this.db.prepare("SELECT COUNT(*) AS total FROM handoff_resume_events WHERE recipient=? AND seq>?").get(actor, ackSeq)!.total),
+      pendingEvents, ...(pendingToken?{pendingToken}:{}),
     };
   }
 

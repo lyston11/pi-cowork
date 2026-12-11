@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const source = import.meta.dirname;
 const agent = join(homedir(), ".pi", "agent");
 const destination = join(agent, "extensions", "pi-cowork");
 const legacyDestination = join(agent, "extensions", "pi-handoff");
-const files = ["index.ts", "tools.ts", "resume.ts", "channel.ts", "store.ts", "repository.ts", "workspaces.ts", "integration-store.ts", "integration.ts", "types.ts", "ui.ts", "side-panel.ts", "branch-panel.ts", "instructions.ts", "user-notification.ts", "README.md", "package.json"];
+const files = ["index.ts", "tools.ts", "resume.ts", "channel.ts", "store.ts", "repository.ts", "workspaces.ts", "integration-store.ts", "integration.ts", "types.ts", "ui.ts", "side-panel.ts", "branch-panel.ts", "instructions.ts", "user-notification.ts", "README.md", "package.json", "task-commits.ts", "database.ts", "database-legacy.ts", "memory-types.ts", "memory-validation.ts", "memory-graph.ts", "memory-sources.ts", "memory-records.ts", "memory-jobs.ts", "memory-budget.ts", "memory-facts.ts", "memory-store.ts", "memory-tools.ts", "memory-config.ts", "memory-model.ts", "memory-ingest.ts", "memory-worker.ts", "schema/memory.sql", "schema/budget.sql"];
 const dependencySource = join(source, "node_modules", "typebox");
 const checkOnly = process.argv.includes("--check");
 const version = JSON.parse(readFileSync(join(source, "package.json"), "utf8")).version;
@@ -38,7 +38,7 @@ mkdirSync(archive, { recursive: true, mode: 0o700 });
 const staging = mkdtempSync(join(archive, 'staging-'));
 const backups = [];
 try {
-  for (const name of files) cpSync(join(source, name), join(staging, name));
+  for (const name of files) { mkdirSync(dirname(join(staging, name)), { recursive: true }); cpSync(join(source, name), join(staging, name)); }
   mkdirSync(join(staging, 'node_modules'), { recursive: true });
   cpSync(dependencySource, join(staging, 'node_modules', 'typebox'), { recursive: true });
   mkdirSync(join(agent, 'extensions'), { recursive: true });

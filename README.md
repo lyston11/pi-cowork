@@ -498,7 +498,7 @@ Agent 调用工具时，扩展从真实 Pi 会话获取本侧身份。工具不�
 - `note` 支持 `kind:"fact"|"rule"`。`facts` 返回候选/已核验/过期/冲突状态；`active`、旧 `verifiedBy` 和模型 JSON 都不是核验凭据。`verify` 只检查 `runtime.node`、`runtime.platform`、`package.engine.node`、`package.script`，读取受信工作树配置但**不执行脚本**。正文必须严格等于结构化命题 `subject = JSON.stringify(expected)`（脚本为 `package.script[JSON.stringify(script)] = JSON.stringify(expected)`）；无关正文会被拒绝核验并保留为 candidate，不能借一个真实命题为部署许可或测试通过声明背书。结果绑定精确版本、scope、来源依赖摘要和核验报告；内容、配置、宿主或来源变化会使旧核验失效。
 - 搜索使用有界 keyset `cursor`，每次最多扫描 300 个记录候选，返回 `total:null,totalExact:false`。默认混合搜索先记录后提交，每段单独有界。旧 `offset>0` 明确拒绝，调用方须从第一页改用 `nextCursor`。接班最多选取 200 条记忆候选，`coverage` 标明未覆盖内容；有效已核验事实放入单独 `verifiedFacts`，不自动注入候选事实。
 - 遗忘保留永久墓碑与 v1 兼容别名；完整依赖包括模型读取的**全部**输入及目标版本，不只看模型选取的引用。发布后遗忘未引用输入仍会隐藏派生输出。它是软遗忘和防重学，不是物理擦除，不能撤回已发送给外部模型的数据，也不清除备份。
-- 显式维护工具与操作约束见 [数据库维护说明](docs/database-maintenance.md)，原始模型及协议设计见 [数据库设计包](docs/database-design/README.md)。迁移需停下全部 writer/supervisor、取得 WAL 一致备份、验证影子库和整组切换日志；放行写入后禁止旧备份覆盖回滚。旧 scope/核验声明不会自动升级为可信事实，未核对的旧采集水位保留为可见 gap 并阻止自动推进。
+- 显式维护工具与操作约束见 [数据库维护说明](docs/database-maintenance.md)，原始模型及协议设计见 [数据库设计包](docs/database-design/README.md)。迁移需停下全部 writer/supervisor、取得 WAL 一致备份、验证影子库和整组切换日志；放行写入后禁止旧备份覆盖回滚。旧 scope/核验声明不会自动升级为可信事实，未核对的旧采集水位保留为可见 gap 并阻止自动推进。 默认生产根目录还需绑定准确根、运行目录、全库集合、宿主/UID和最长24小时期限的显式授权；到期只允许同范围续期，不替代停写证明。
 
 示例（只读本机事实，不调用模型）：
 

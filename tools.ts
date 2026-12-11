@@ -670,6 +670,7 @@ export function createCoworkTools(): CoworkToolSpec[] {
         })),
         retry: Type.Optional(Type.Boolean()) }),
       async execute(input, rt) {
+        if (Object.hasOwn(input, "extraChecks")) throw new Error("This runtime does not support extraChecks; include all required commands in the reviewed project checks policy before integrating");
         const board = rt.board(), actor = rt.identity().id;
         const repository = integrationRepository(rt.cwd), delivered = resolveCommitHash(input.commit, rt.cwd), base = resolveCommitHash(input.reviewedBase, rt.cwd);
         const ledger = new WorkspaceLedger(board);

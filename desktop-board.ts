@@ -46,10 +46,11 @@ function projectSide(store: HandoffStore, side: Side, current: boolean, conversa
     alive, current, archived: !!side.removedAt, openTasks, totalTasks, workspaces,
     ...(bound && current && side.sessionId.startsWith("desktop:ssh:") && { sshBinding: ssh.sshBoardBinding(side.sessionId) }),
     version: boardSideVersion(side, autoResume, bound),
-    autoResumeEnabled: clientKind !== "desktop" && current && !!autoResume.enabled,
+    autoResumeEnabled: (clientKind !== "desktop" || side.sessionId.startsWith("desktop:ssh:")) && current && !!autoResume.enabled,
     transientCooldown: Boolean(autoResume.transientCooldown),
     ...(autoResume.retryAfter ? { retryAfter: String(autoResume.retryAfter) } : {}),
     routingPaused: current && !!autoResume.routingPaused, pendingEvents: Number(autoResume.pendingEvents),
+    ...(autoResume.pendingToken?{pendingToken:String(autoResume.pendingToken)}:{}),
     ...(autoResume.reason && { reason: String(autoResume.reason) }) };
 }
 
