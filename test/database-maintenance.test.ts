@@ -1,9 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readdirSync, rmSync, readFileSync, existsSync, writeFileSync, statSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { hostname } from 'node:os';
+import { join } from 'node:path';
+import { hostname, tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
@@ -14,9 +13,8 @@ import { importLegacyMemory, importLegacyBudget, insertRow, legacyFingerprint, r
 import { acquireMaintenance, backupDatabase, backupMaintenanceSet, buildMaintenanceShadows, captureProcessIdentity, cutoverMaintenanceSet, diagnoseDatabase,
   prepareMaintenance, readMaintenanceManifest, recoverMaintenanceLock, releaseMaintenanceWriters, verifyOfflineProof } from '../database-maintenance.ts';
 import type { MaintenanceManifest, OfflineProof } from '../database-maintenance.ts';
-const base=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const at='2026-03-01T12:30:15.000Z', later='2026-03-02T12:30:15.000Z', now=Date.parse(later), fp='a'.repeat(64);
-function dir(t:any){const d=mkdtempSync(join(base,'.maintenance-test-'));t.after(()=>rmSync(d,{recursive:true,force:true}));return d;}
+function dir(t:any){const d=mkdtempSync(join(tmpdir(),'cowork-maintenance-test-'));t.after(()=>rmSync(d,{recursive:true,force:true}));return d;}
 function oldMemory(path:string,shape='v0-five'){
   const template=legacyFixture(shape),db=new DatabaseSync(path);
   for(const o of schemaObjects(template))db.exec(o.sql);
