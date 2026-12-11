@@ -7,7 +7,9 @@ import { buildSync } from "esbuild";
 
 export const runtimeFiles = [
   "desktop.ts", "tools.ts", "channel.ts", "store.ts", "repository.ts",
-  "workspaces.ts", "integration-store.ts", "integration.ts", "types.ts",
+  "database.ts", "database-legacy.ts", "memory-types.ts", "memory-validation.ts", "memory-graph.ts", "memory-sources.ts", "memory-records.ts", "memory-jobs.ts", "memory-budget.ts", "memory-facts.ts",
+  "schema/memory.sql", "schema/budget.sql",
+  "workspaces.ts", "task-commits.ts", "memory-store.ts", "memory-tools.ts", "memory-config.ts", "memory-model.ts", "memory-worker.ts", "memory-ingest.ts", "integration-store.ts", "integration.ts", "types.ts",
   "instructions.ts", "user-notification.ts", "resume.ts", "desktop-ssh-session.cjs",
 ];
 
@@ -20,7 +22,7 @@ export function buildDesktop(destination = join(import.meta.dirname, "runtime"))
   // sources, user installations or the CLI extension directory.
   rmSync(destination, { recursive: true, force: true });
   mkdirSync(destination, { recursive: true });
-  for (const name of runtimeFiles) cpSync(join(source, name), join(destination, name));
+  for (const name of runtimeFiles) { mkdirSync(dirname(join(destination, name)), { recursive: true }); cpSync(join(source, name), join(destination, name)); }
   // Electron's plugin process loads plain CommonJS, while the agent has a TS loader.
   buildSync({ entryPoints: [join(source, "desktop-board.ts")], outfile: join(destination, "board.cjs"),
     bundle: true, platform: "node", format: "cjs", target: "node22", logLevel: "silent" });

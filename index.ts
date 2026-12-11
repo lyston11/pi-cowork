@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { backgroundMemoryTick } from "./memory-worker.ts";
 import { resolve } from "node:path";
 import { Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { HandoffStore, type HumanTaskSnapshot } from "./store.ts";
@@ -67,6 +68,7 @@ export default function piCowork(pi: ExtensionAPI): void {
     board: peekBoard(),
     cwd,
     sessionId: ctx.sessionManager.getSessionId(),
+    clientKind: "pi",
     sessionName: ctx.sessionManager.getSessionName(),
   });
 
@@ -92,7 +94,9 @@ export default function piCowork(pi: ExtensionAPI): void {
     // Closing a task on another side or releasing a worktree must not require
     // a new model turn. Reuse the serialized audit; never wake a paused Agent.
     auditTimer = setInterval(() => {
-      if (ctx.isIdle() && activeSide && !activeSide.removedAt && board().resumeStatus(activeSide.id).enabled) {
+      if (!ctx.isIdle() || !activeSide || activeSide.removedAt || !isCoworkEnabled(cwd)) return;
+      void backgroundMemoryTick(board(), activeSide, "pi", ctx.sessionManager.getSessionFile?.());
+      if (board().resumeStatus(activeSide.id).enabled) {
         audit(ctx, activeSide);
       }
     }, 60_000);
@@ -126,6 +130,7 @@ export default function piCowork(pi: ExtensionAPI): void {
       board: board(),
       cwd,
       sessionId: ctx.sessionManager.getSessionId(),
+      clientKind: "pi",
       sessionName: options?.name ?? ctx.sessionManager.getSessionName(),
     });
     if (!side.removedAt) activateBoundSide(ctx, side);

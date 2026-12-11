@@ -24,6 +24,14 @@ const watchedRuntimeFiles = [
   'integration-store.ts',
   'tools.ts',
   'store.ts',
+  'database.ts', 'database-legacy.ts', 'memory-types.ts', 'memory-validation.ts', 'memory-graph.ts',
+  'memory-sources.ts', 'memory-records.ts', 'memory-jobs.ts', 'memory-budget.ts', 'memory-facts.ts', 'memory-tools.ts',
+  'schema/memory.sql', 'schema/budget.sql',
+  'memory-store.ts',
+  'memory-ingest.ts',
+  'memory-worker.ts',
+  'memory-model.ts',
+  'memory-config.ts',
   'board-side-actions.ts',
   'board-branch-actions.ts',
   'agy/board-state.ts',
@@ -457,6 +465,7 @@ async function main(args) {
           if (stopping) return;
           try {
             publish(root, entry.service);
+            entry.service?.memoryTick();
           } catch (error) {
             console.error(`Board refresh failed (${root}): ${error.message}`);
           }
@@ -520,6 +529,7 @@ async function main(args) {
         throw new Error('The named Git worktree was replaced');
       }
       publish(root, service);
+      service?.memoryTick();
     } catch (error) { console.error(`Board refresh failed: ${error.message}`); }
   };
   timer = setInterval(tick, refreshMs);

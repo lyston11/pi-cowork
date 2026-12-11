@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { HandoffStore } from "../store.ts";
+import { HandoffStore, initializeHandoffSchema } from "../store.ts";
 import { EventResume } from "../resume.ts";
 
 const manualAction = { kind: 'manual' as const, limitation: 'Only the user can operate the physical Windows test device; no remote interface exists' };
@@ -128,6 +128,7 @@ test("first upgrade backfills actionable old records and triggers catch old writ
     const task = f.create();
     const sql = new DatabaseSync(f.store.dbPath);
     sql.exec("DROP TRIGGER handoff_resume_created; DROP TRIGGER handoff_resume_changed; DROP TRIGGER handoff_resume_dependency; DROP TRIGGER handoff_resume_integration; DROP TRIGGER handoff_resume_blocked; DROP TRIGGER handoff_resume_reply; DROP TRIGGER handoff_resume_priority; DROP TABLE handoff_resume_events; DROP TABLE handoff_resume_state;");
+    sql.exec("BEGIN IMMEDIATE"); initializeHandoffSchema(sql); sql.exec("COMMIT"); // Explicit fixture backfill.
     const upgraded = new HandoffStore(f.root);
     try {
       assert(upgraded.acquireResume(f.b.id, f.b.sessionId, "upgraded"));
@@ -242,6 +243,7 @@ test("user requests notify once even when resume is paused and are backfilled fo
   const request = "Open the saved build on Windows and report the exact startup error";
   f.peer.block(task.id, f.b.id, "Need a real user test", "user", [], request, manualAction);
   (f.store as any).db.exec("DROP TABLE handoff_user_request_notifications");
+  const maintenance=(f.store as any).db as DatabaseSync; maintenance.exec("BEGIN IMMEDIATE"); initializeHandoffSchema(maintenance); maintenance.exec("COMMIT");
   const upgraded = new HandoffStore(f.root);
   try {
     assert.deepEqual(upgraded.pendingUserRequestNotifications(f.a.id), [{ taskId: task.id, blockSeq: f.store.read(task.id, f.a.id).events.findLast((event) => event.kind === "block")!.seq }]);
@@ -576,4 +578,16 @@ test("storage failure stops the scheduler locally without repeated timer errors"
     assert.equal(d.notices.length, 1);
     assert.equal(d.sent.length, 0);
   } finally { d.resume.stop(); f.cleanup(); }
+});
+
+test("stable pending snapshot token survives reads and changes only with pending events",()=>{
+  const f=fixture();try{
+    assert.equal(f.store.resumeStatus(f.b.id).pendingToken,undefined);
+    const first=f.create();const token=f.store.resumeStatus(f.b.id).pendingToken;
+    assert.match(String(token),/^[a-f0-9]{16}$/);assert.equal(f.store.resumeStatus(f.b.id).pendingToken,token);
+    f.store.check(first.id,f.b.id,1,true);assert.equal(f.store.resumeStatus(f.b.id).pendingToken,token);
+    f.create();assert.notEqual(f.store.resumeStatus(f.b.id).pendingToken,token);
+    assert(f.store.acquireResume(f.b.id,f.b.sessionId,"reader"));const batch=f.store.pendingResume(f.b.id,"reader")!;
+    f.store.acknowledgeResume(f.b.id,"reader",batch.throughSeq);assert.equal(f.store.resumeStatus(f.b.id).pendingToken,undefined);
+  }finally{f.cleanup();}
 });

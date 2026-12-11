@@ -173,3 +173,11 @@ test('watch refreshes unchanged data and stops on SIGTERM', async t => {
     assert.deepEqual(await exited, [0, null]);
   }
 });
+
+test('snapshot pending token is bounded and invalid tokens never leak',()=>{
+  const row={id:'ssh',name:'side',clientKind:'desktop',pendingEvents:2,pendingToken:'a'.repeat(16),autoResumeEnabled:true};
+  const first=JSON.parse(serializeBoard({status:'ready',interactive:true,sides:[row]})).board.sides[0];
+  assert.equal(first.pendingToken,row.pendingToken);assert.equal(first.autoResumeEnabled,true);
+  const bad=JSON.parse(serializeBoard({status:'ready',interactive:true,sides:[{...row,pendingToken:'secret invalid'}]})).board.sides[0];
+  assert.equal(bad.pendingToken,undefined);
+});

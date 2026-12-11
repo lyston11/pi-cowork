@@ -88,6 +88,7 @@ test("Desktop gates on ctx.cwd, not process.cwd, and leaves disabled/non-Git pro
     assert(!existsSync(f.state), "factory registration creates no channel or identity");
     await enabled.start();
     assert(enabled.tools.has("cowork_list"));
+    assert(enabled.tools.has("cowork_takeover"));
     assert.deepEqual([...enabled.tools.keys()], createCoworkTools().map(spec => spec.name));
     assert(!existsSync(f.state), "opening a new Desktop session must not create channel or register a side");
     const unbound = payload(await enabled.execute("cowork_identity"));
@@ -99,6 +100,7 @@ test("Desktop gates on ctx.cwd, not process.cwd, and leaves disabled/non-Git pro
     assert.equal(identity.bound, true);
     assert.equal(identity.self.worktree, f.repo);
     assert.equal(identity.self.sessionId, "desktop:enabled");
+    assert.equal(identity.self.clientKind, "desktop");
     assert.equal(identity.self.name, "Desktop enabled");
     assert.notEqual(f.repo, process.cwd(), "sidecar cwd intentionally differs");
     assert.deepEqual([...enabled.hooks.keys()], ["session_start", "before_agent_start", "agent_settled", "session_shutdown"]);
@@ -237,6 +239,38 @@ test("Desktop rejects another session/workspace and restores its own identity on
   } finally { await f.cleanup(); }
 });
 
+test("Desktop inherits another client's stable side id while keeping Desktop identity and shutdown binding", async () => {
+  const f = fixture();
+  let peer: HandoffStore | undefined;
+  try {
+    peer = new HandoffStore(resolveChannel(f.repo).rootDir);
+    const target = resolveSideIdentity({ board: peer, cwd: f.repo, sessionId: "agy:stopped-desktop-target",
+      clientKind: "antigravity", defaultName: "Inherited side", pid: 2147483647 });
+    const task = peer.create({ subject: "Inherited task", body: "Keep original access", items: ["Verify"], requiresIntegration: false }, target.id);
+    const h = f.host("inheritor"); await h.start();
+    const inherited = payload(await h.execute("cowork_takeover", {
+      from: target.id, expectedSessionId: target.sessionId, reason: "User requested inheritance",
+    })).self;
+    assert.equal(inherited.id, target.id);
+    assert.equal(inherited.name, target.name);
+    const identity = payload(await h.execute("cowork_identity")).self;
+    assert.equal(identity.id, target.id);
+    assert.equal(identity.clientKind, "desktop");
+    assert.equal(identity.supportsAutoResume, true);
+    assert.equal(identity.capabilities.sshBridge, false);
+    assert.equal(identity.capabilities.integration, true);
+    assert.equal(payload(await h.execute("cowork_read", { id: task.id })).task.body, task.body);
+    await h.execute("cowork_check", { id: task.id, item: 1, checked: true });
+    assert.equal(payload(await h.execute("cowork_complete", { id: task.id, artifactRef: "report.md", summary: "Verified" })).task.state, "completed");
+    await h.shutdown();
+    assert.equal(peer.sessionSide(inherited.sessionId), undefined);
+    assert.throws(() => peer!.sessionSide(target.sessionId), /replaced.*takeover/i);
+    const restored = f.host("inheritor"); await restored.start();
+    assert.equal(payload(await restored.execute("cowork_identity")).self.id, target.id);
+    assert.equal(payload(await restored.execute("cowork_identity")).self.clientKind, "desktop");
+  } finally { peer?.close(); await f.cleanup(); }
+});
+
 test("Desktop auto control toggles real background auto-resume and participation state", async () => {
   const f = fixture();
   try {
@@ -324,7 +358,7 @@ test("Desktop slash command uses native paginated dialogs and preserves particip
   } finally { await f.cleanup(); }
 });
 
-test("SSH slash command forwards natural language, injects SSH rules, exposes cowork_workspace, and pre-flight validates Bash tickets", async () => {
+test("SSH slash command forwards natural language, injects SSH rules, exposes full SSH tools, and pre-flight validates Bash tickets", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "pi-cowork-ssh-desktop-"));
   const oldDataDir = process.env.PI_DESKTOP_DATA_DIR;
   process.env.PI_DESKTOP_DATA_DIR = dataDir;
@@ -359,10 +393,9 @@ test("SSH slash command forwards natural language, injects SSH rules, exposes co
     const promptResult = hooks.get("before_agent_start")?.({ systemPrompt: "BASE" }, ctx);
     assert.match(promptResult.systemPrompt, /PI-Desktop \(SSH\) 宿主约定/);
     assert.doesNotMatch(promptResult.systemPrompt, /\/reload|notify_user/);
-    for (const name of ["cowork_block", "cowork_unblock", "cowork_action", "cowork_workspace", "cowork_reconcile", "cowork_auto", "cowork_integration_policy", "cowork_integrate"]) {
+    for (const name of ["cowork_block", "cowork_unblock", "cowork_action", "cowork_workspace", "cowork_reconcile", "cowork_auto", "cowork_integration_policy", "cowork_integrate", "cowork_takeover", "cowork_memory"]) {
       assert(tools.has(name), `SSH should register ${name}`);
     }
-    assert.equal(tools.has("cowork_takeover"), false);
     assert.equal(tools.has("cowork_remove_side"), false);
 
     // SSH tool returns unescaped verbatim command text while preserving structured details.
@@ -445,8 +478,9 @@ test("Desktop build includes the agent runtime and a standalone docked board rea
   try {
     const runtime = join(root, "runtime");
     const result = buildDesktop(runtime);
-    assert.equal(result.version, "5.4.13");
-    assert.deepEqual(readdirSync(runtime).sort(), [...runtimeFiles, "board.cjs", "package.json"].sort());
+    assert.equal(result.version, "5.5.0");
+    assert.deepEqual(readdirSync(runtime).sort(), [...new Set(runtimeFiles.map(file => file.split("/")[0])), "board.cjs", "package.json"].sort());
+    assert.deepEqual(readdirSync(join(runtime,"schema")).sort(),["budget.sql","memory.sql"]);
     for (const file of runtimeFiles) {
       const source = readFileSync(join(runtime, file), "utf8");
       assert(!source.includes("@earendil-works/pi-tui"), file);

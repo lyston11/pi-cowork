@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { visibleWidth } from '@earendil-works/pi-tui';
-import { HandoffStore } from '../store.ts';
+import { HandoffStore, initializeHandoffSchema } from '../store.ts';
 import { showSides } from '../side-panel.ts';
 import type { Side } from '../types.ts';
 
@@ -38,6 +38,7 @@ test('opening a legacy directory with many side rows counts only recorded active
  const legacy=new DatabaseSync(initial.dbPath);
  try {
   for(let i=0;i<1200;i++) legacy.prepare('INSERT INTO handoff_sides(id,name,session_id,pid,worktree,branch) VALUES(?,?,?,?,?,?)').run(`legacy-${i}`,`旧会话 ${i}`,`legacy-session-${i}`,2147483647,`/old/${i}`,'main');
+  legacy.exec("BEGIN IMMEDIATE");initializeHandoffSchema(legacy);legacy.exec("COMMIT"); // Explicit binding backfill.
  }finally{legacy.close();initial.close();}
  const upgraded=new HandoffStore(root);
  try{

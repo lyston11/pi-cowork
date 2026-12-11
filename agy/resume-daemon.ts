@@ -1,3 +1,4 @@
+import { backgroundMemoryTick } from "../memory-worker.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -7,6 +8,7 @@ import { inferSideClientKind, isCoworkEnabled } from "../tools.ts";
 import { CoworkMcpServer } from "./mcp-server.ts";
 import {
   listActiveAgySides,
+  loadAgyConversationMeta,
   listKnownChannels,
   saveAgyConversationMeta,
   touchSidecarHeartbeat,
@@ -128,6 +130,7 @@ export class ResumeDaemon {
 
   private lastDiscoveryAt = 0;
   private lastHeartbeatAt = 0;
+  private lastMemoryTick = new Map<string, number>();
 
   private discoverPreexistingAgySides(now: number): void {
     if (now - this.lastDiscoveryAt < 10_000) return;
@@ -179,6 +182,7 @@ export class ResumeDaemon {
     }
 
     const sides = listActiveAgySides();
+    const memoryMeta = loadAgyConversationMeta();
     for (const side of sides) {
       if (this.stopped) return;
       if ([...this.inflight.values()].some((item) => item.side.sideId === side.sideId)) continue;
@@ -212,6 +216,10 @@ export class ResumeDaemon {
           try { store.register({ ...bound, pid: process.pid }); } catch {}
         }
 
+        if ((!memoryMeta[side.conversationId]?.runState || memoryMeta[side.conversationId].runState === "RUN_STATE_IDLE") && now - (this.lastMemoryTick.get(side.sideId) ?? 0) >= 60_000) {
+          this.lastMemoryTick.set(side.sideId, now);
+          void backgroundMemoryTick(store, bound, "antigravity", side.transcriptPath);
+        }
         // Auto-recover transient model error cooldowns once retry_after elapses.
         store.maybeRecoverTransientPause(side.sideId, now);
         if (!store.resumeStatus(side.sideId).enabled) continue;

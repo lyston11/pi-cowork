@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { HandoffStore } from '../store.ts';
+import { HandoffStore, initializeHandoffSchema } from '../store.ts';
 import { taskLines } from '../ui.ts';
 import type { UserAction } from '../types.ts';
 
@@ -138,6 +138,7 @@ test('upgrade replaces the old exact-word guard and consumes queued explanatory 
   const action:UserAction={kind:'manual',limitation:'Only the user has the physical device'};
   f.store.block(valid.id,'b','Need physical test','user',[],'Operate the device and return the screen',action);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM handoff_user_request_notifications WHERE task_id=? AND delivered_at IS NULL').get(wrong.id)!.n,2);
+  db.exec("BEGIN IMMEDIATE"); initializeHandoffSchema(db); db.exec("COMMIT"); // Explicit legacy guard callback.
   const upgraded=new HandoffStore(f.root);
   try {
    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM handoff_user_request_notifications WHERE task_id=? AND delivered_at IS NULL').get(wrong.id)!.n,0);

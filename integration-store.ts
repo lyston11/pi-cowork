@@ -1,3 +1,4 @@
+import { openVersionedDatabase } from "./database.ts";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
@@ -77,8 +78,7 @@ export class IntegrationQueue {
   private store: HandoffStore;
   constructor(store: HandoffStore) {
     this.store = store;
-    this.db = new DatabaseSync(store.dbPath);
-    this.db.exec("PRAGMA busy_timeout=30000; PRAGMA foreign_keys=ON");
+    this.db = openVersionedDatabase(store.dbPath, { family: 'cowork-handoff', version: 1, create: false, busyTimeoutMs: 30000 });
   }
   close(): void { this.db.close(); }
   private transaction<T>(fn: () => T): T {

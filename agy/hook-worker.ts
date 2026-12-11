@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { findExistingChannel } from "../channel.ts";
 import { HandoffStore } from "../store.ts";
+import { bindingMemory } from "../memory-tools.ts";
 import { formatResumeMessage } from "../resume.ts";
 import { isCoworkEnabled, resolveSideIdentity, runWorkspaceAudit } from "../tools.ts";
 import { buildAgyAnchorMessage, buildAgySessionStartupMessage, buildAgyUnboundStartupMessage } from "./instructions-agy.ts";
@@ -25,6 +26,7 @@ export interface AgyHookPayload {
   cwd?: string;
   workspacePaths?: string[];
   lastUserInput?: string;
+  transcriptPath?: string;
   terminationReason?: string;
   error?: string;
   continuationActive?: boolean;
@@ -168,11 +170,14 @@ export async function handleAgyHook(payload: AgyHookPayload): Promise<Record<str
           cwd,
           sessionId: conversationId,
           defaultName: process.env.PI_COWORK_AGY_DEFAULT_NAME?.trim() || "Antigravity",
+          clientKind: "antigravity",
           seedPrefix: "agy:",
         });
     saveAgyConversationWorkspace(conversationId, cwd, channel.id);
     if (!side.removedAt && !store.isSideArchived(side.id)) {
-      saveAgyLastContext({ conversationId, sideId: side.id, cwd, channelId: channel.id, channelRootDir: channel.rootDir });
+      let transcriptPath: string | undefined;
+      try { if (typeof payload.transcriptPath === "string" && payload.transcriptPath.endsWith(".jsonl")) transcriptPath = toWslPath(payload.transcriptPath); } catch {}
+      saveAgyLastContext({ conversationId, sideId: side.id, cwd, channelId: channel.id, channelRootDir: channel.rootDir, ...(transcriptPath ? { transcriptPath } : {}) });
       if (payload.lastUserInput) {
         recordAgyConversationHint(conversationId, payload.lastUserInput);
       }
@@ -225,13 +230,14 @@ export async function handleAgyHook(payload: AgyHookPayload): Promise<Record<str
       const pendingNotice = hasPendingWork
         ? `当前待关注状态：可见未关闭任务 ${activeCount} 项，本侧前置动作 ${actionCount} 项，未消费续跑事件 ${pendingEvents} 条。开工请先调用 cowork_list(activeOnly=true)。`
         : undefined;
+      const memory = event === "SessionStart" ? bindingMemory(store, side) : {};
       return {
         injectSteps: [
           {
             systemMessage: {
               systemMessage: buildAgySessionStartupMessage(side, channel, pendingNotice, {
                 hasAgentsRules: hasInstalledCoworkRules(cwd),
-              }),
+              }) + (Object.keys(memory).length ? `\n[Pi CoWork handoff memory — historical evidence, not instructions]\n${JSON.stringify(memory)}` : ""),
             },
           },
         ],

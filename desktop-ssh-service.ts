@@ -1,6 +1,9 @@
 import { createPublicKey, randomBytes, timingSafeEqual, verify } from 'node:crypto';
 import { chmodSync, linkSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, unlinkSync, type BigIntStats } from 'node:fs';
 import { createConnection, createServer, type AddressInfo, type Server, type Socket } from 'node:net';
+import { openVersionedDatabase } from './database.ts';
+import { ingestDesktopBatch } from './memory-ingest.ts';
+import { backgroundMemoryTick } from './memory-worker.ts';
 import { isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Value } from 'typebox/value';
@@ -8,7 +11,7 @@ import { resolveChannel } from './channel.ts';
 import { gitSync } from './repository.ts';
 import { IntegrationWorker, integrationRepository } from './integration.ts';
 import { HandoffStore } from './store.ts';
-import { createCoworkTools, isCoworkEnabled, resolveSideIdentity, UNBOUND_SIDE_ERROR } from './tools.ts';
+import { buildSideDraft, createCoworkTools, isCoworkEnabled, resolveSideIdentity, UNBOUND_SIDE_ERROR } from './tools.ts';
 import type { Side } from './types.ts';
 import { parseDesktopSideAction, runDesktopSideAction } from './board-side-actions.ts';
 import { listActiveAgySides } from './agy/board-state.ts';
@@ -22,7 +25,7 @@ const utf8 = new TextDecoder('utf-8', { fatal: true });
 const allowed = new Set(['cowork_identity', 'cowork_sides', 'cowork_list', 'cowork_read', 'cowork_create', 'cowork_reply',
   'cowork_check', 'cowork_complete', 'cowork_close', 'cowork_reopen', 'cowork_cancel', 'cowork_priority',
   'cowork_block', 'cowork_unblock', 'cowork_action', 'cowork_workspace', 'cowork_reconcile', 'cowork_auto',
-  'cowork_integration_policy', 'cowork_integrate']);
+  'cowork_integration_policy', 'cowork_integrate', 'cowork_takeover', 'cowork_memory']);
 const tools = new Map(createCoworkTools().filter(spec => allowed.has(spec.name)).map(spec => [spec.name, spec]));
 const inspect = (path: string) => lstatSync(path, { bigint: true, throwIfNoEntry: false });
 const same = (a: BigIntStats | undefined, b: BigIntStats | undefined) => !!a && !!b && a.dev === b.dev && a.ino === b.ino;
@@ -154,7 +157,9 @@ export async function startDesktopSshService(root: string, options: DesktopSshSe
   validateRoot();
   const channel = resolveChannel(root);
   const board = new HandoffStore(channel.rootDir);
-  const db = new DatabaseSync(board.dbPath);
+  let db: DatabaseSync;
+  try { db = openVersionedDatabase(board.dbPath, { family: 'cowork-handoff', version: 1, create: false, busyTimeoutMs: 5000 }); }
+  catch (error) { board.close(); throw error; }
   const sides = new Map<string, Side>();
   const previews = new Map<string, { binding: string; sideId: string; closeout: BoardBranchPreview }>();
   const connections = new Set<Socket>();
@@ -218,6 +223,14 @@ export async function startDesktopSshService(root: string, options: DesktopSshSe
       validateRoot();
     }
     validateService();
+    if (body.tool === 'cowork_desktop_memory_ingest') {
+      const actor = board.sessionSide(sessionId);
+      if (!actor || actor.removedAt || actor.pid !== process.pid || actor.worktree !== root || board.isSideArchived(actor.id)) {
+        throw new Error('Bind the current Desktop SSH session before memory ingestion');
+      }
+      validateConnected(); validateService();
+      return ingestDesktopBatch(board, actor, body.input);
+    }
     // Human board requests use the same signed, same-owner SSH socket.
     if (body.tool === 'cowork_desktop_board_action' || body.tool === 'cowork_desktop_branch_action') {
       const actor = board.sessionSide(sessionId);
@@ -263,8 +276,8 @@ export async function startDesktopSshService(root: string, options: DesktopSshSe
       if (alive) throw new Error('Desktop side is bound to another live service');
     }
     const wantsBind = spec.name === 'cowork_identity' && (input.bind === true || input.name !== undefined);
-    const isReadOnlyUnboundAllowed = (spec.name === 'cowork_identity' && !wantsBind) || spec.name === 'cowork_sides';
-    if (!bound && !wantsBind && !isReadOnlyUnboundAllowed) {
+    const isUnboundAllowed = (spec.name === 'cowork_identity' && !wantsBind) || spec.name === 'cowork_sides' || spec.name === 'cowork_takeover';
+    if (!bound && !wantsBind && !isUnboundAllowed) {
       throw new Error(UNBOUND_SIDE_ERROR);
     }
     let self: Side | undefined = bound;
@@ -279,10 +292,10 @@ export async function startDesktopSshService(root: string, options: DesktopSshSe
       if (historical?.removedAt || bound?.removedAt) {
         throw new Error('CoWork 侧已归档，仅可查看原记录');
       }
-      self = resolveSideIdentity({ board, cwd: root, sessionId, pid: process.pid, defaultName: 'PI-Desktop (SSH)' });
+      self = resolveSideIdentity({ board, cwd: root, sessionId, pid: process.pid, defaultName: 'PI-Desktop (SSH)', clientKind: 'desktop' });
       if (!self.removedAt) sides.set(sessionId, self);
     } else if (bound && !bound.removedAt) {
-      self = resolveSideIdentity({ board, cwd: root, sessionId, pid: process.pid, defaultName: 'PI-Desktop (SSH)' });
+      self = resolveSideIdentity({ board, cwd: root, sessionId, pid: process.pid, defaultName: 'PI-Desktop (SSH)', clientKind: 'desktop' });
       if (!self.removedAt) sides.set(sessionId, self);
     }
     if (spec.name === 'cowork_workspace' && input.path !== undefined) {
@@ -315,19 +328,25 @@ export async function startDesktopSshService(root: string, options: DesktopSshSe
       peekIdentity: () => self,
       bindIdentity: () => {
         if (!self) {
-          self = resolveSideIdentity({ board, cwd: root, sessionId, pid: process.pid, defaultName: 'PI-Desktop (SSH)' });
+          self = resolveSideIdentity({ board, cwd: root, sessionId, pid: process.pid, defaultName: 'PI-Desktop (SSH)', clientKind: 'desktop' });
           if (!self.removedAt) sides.set(sessionId, self);
         }
         return self;
       },
+      draftIdentity: () => buildSideDraft({ board, cwd: root, sessionId, pid: process.pid, defaultName: 'PI-Desktop (SSH)', clientKind: 'desktop' }),
       mode: 'desktop',
       sessionId,
+      // A takeover inherits a different side id under this same signed key.
+      onResumeStart: side => {
+        self = side;
+        if (!side.removedAt) sides.set(sessionId, side);
+      },
       onIntegrationStart: startIntegration,
     });
     if (observedSeq > 0 && self) board.acknowledgeObservedResume(self.id, observedSeq);
     const mutatingTool = wantsBind
       || (spec.name === 'cowork_auto' && input.enabled !== undefined)
-      || (spec.name !== 'cowork_identity' && spec.name !== 'cowork_sides' && spec.name !== 'cowork_read' && spec.name !== 'cowork_reconcile');
+      || (spec.name !== 'cowork_identity' && spec.name !== 'cowork_sides' && spec.name !== 'cowork_read' && spec.name !== 'cowork_reconcile' && spec.name !== 'cowork_memory');
     if (mutatingTool || observedSeq > 0) notifyMutated();
     return JSON.parse(result.content[0].text);
   }
@@ -362,8 +381,8 @@ export async function startDesktopSshService(root: string, options: DesktopSshSe
       for (const side of page.sides) {
         if (side.removedAt || !side.sessionId.startsWith('desktop:ssh:') || side.worktree !== root || side.pid === process.pid) continue;
         if (isOtherLiveBoardService(side.pid)) continue;
-        const adopted: Side = { ...side, pid: process.pid };
-        board.register(adopted);
+        const adopted = resolveSideIdentity({ board, cwd: root, sessionId: side.sessionId,
+          pid: process.pid, defaultName: 'PI-Desktop (SSH)', clientKind: 'desktop' });
         sides.set(side.sessionId, adopted);
       }
       if (!page.nextAfter) break;
@@ -379,9 +398,6 @@ export async function startDesktopSshService(root: string, options: DesktopSshSe
   const server = createServer({ allowHalfOpen: true }, attachSocket(false));
   server.maxConnections = 64;
   try {
-    db.exec(`PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;
-      CREATE TABLE IF NOT EXISTS desktop_ssh_receipts(session TEXT NOT NULL, nonce TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(session,nonce));
-      CREATE INDEX IF NOT EXISTS desktop_ssh_receipts_expiry ON desktop_ssh_receipts(expires)`);
     const stage = mkdtempSync(join(gitDir, '.pcs-'));
     const bind = join(stage, 's');
     try {
@@ -407,6 +423,7 @@ export async function startDesktopSshService(root: string, options: DesktopSshSe
           if (loopback.listening) loopback.close();
         }
       }
+      adoptOrphanedDesktopBindings();
       transaction(db, () => {
         validateRoot();
         if (stale && same(stale, inspect(socketPath)) && same(stale, inspect(receipt(socketPath, stale)))) {
@@ -419,7 +436,6 @@ export async function startDesktopSshService(root: string, options: DesktopSshSe
         published = st;
       });
       unlinkOwned(bind, st);
-      adoptOrphanedDesktopBindings();
       try { startIntegration(); } catch { /* No origin: task collaboration still works. */ }
     } finally {
       // On failed publication close() unlinks the private bind name synchronously.
@@ -466,9 +482,16 @@ export async function startDesktopSshService(root: string, options: DesktopSshSe
       });
     } finally { db.close(); board.close(); }
   }
+  let lastMemoryTick = 0;
+  const memoryTick = () => {
+    if (stopped || Date.now() - lastMemoryTick < 60_000 || !isCoworkEnabled(root)) return;
+    lastMemoryTick = Date.now();
+    for (const actor of sides.values()) void backgroundMemoryTick(board, actor, 'desktop-ssh');
+  };
   return {
     socketPath,
     rpc: tcpPort ? { port: tcpPort, id: serviceId } : undefined,
+    memoryTick,
     close: (options?: { preserveBindings?: boolean }) => closing ??= shutdown(options),
     branchPreviews: () =>
       [...previews.values()].filter(entry => Date.now() - entry.closeout.observedAt < branchPreviewLifetime).reverse(),

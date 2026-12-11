@@ -1,5 +1,6 @@
+import { openVersionedDatabase } from "./database.ts";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,7 +51,7 @@ function remoteInfo(raw: string, repoRoot: string): { alias: string; legacy: str
 function legacyDatabase(stateBase: string, id: string, commonDir?: string): { id: string; populated: boolean } | undefined {
   const path = join(stateBase, id, "pi-handoff", "handoff.sqlite");
   if (!existsSync(path)) return;
-  const db = new DatabaseSync(path, { readOnly: true });
+  const db = openVersionedDatabase(path, { family: 'cowork-handoff', version: 1, readOnly: true, channelId: id });
   try {
     const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((row) => String(row.name)));
     const populated = ["handoff_tasks", "messages", "board_entries"].some((table) => tables.has(table) && Number(db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()!.n) > 0);
@@ -107,6 +108,12 @@ export function findExistingChannel(cwd: string, stateBase = process.env.PI_COWO
   }
 }
 
+/** Fresh initialization and explicit, validated registry maintenance only. */
+export function initializeRegistrySchema(db: DatabaseSync): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS project_bindings (project TEXT PRIMARY KEY, channel TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS remote_aliases (alias TEXT PRIMARY KEY, channel TEXT NOT NULL);`);
+}
+
 export function resolveChannel(cwd: string, stateBase = process.env.PI_COWORK_STATE_DIR || join(homedir(), ".pi", "agent", "state", "pi-handoff")): ChannelInfo {
   const directory = realPath(cwd);
   let repoRoot: string | undefined;
@@ -128,15 +135,11 @@ export function resolveChannel(cwd: string, stateBase = process.env.PI_COWORK_ST
   }
   const repoKey = commonDir ? `git:${commonDir}` : `cwd:${directory}`;
   const source = remote ? "remote" : commonDir ? "git" : "cwd";
-  mkdirSync(stateBase, { recursive: true, mode: 0o700 });
-  const registry = new DatabaseSync(join(stateBase, "channels.sqlite"));
+  const registry = openVersionedDatabase(join(stateBase, "channels.sqlite"), {
+    family: 'cowork-channels', version: 1, busyTimeoutMs: 30000, initialize: initializeRegistrySchema,
+  });
   let id: string;
   try {
-    // This small registry only runs at startup. Keep SQLite's default journal
-    // mode: concurrent first opens must not race a journal-mode transition.
-    registry.exec(`PRAGMA busy_timeout=30000; PRAGMA synchronous=FULL;
-      CREATE TABLE IF NOT EXISTS project_bindings (project TEXT PRIMARY KEY, channel TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS remote_aliases (alias TEXT PRIMARY KEY, channel TEXT NOT NULL);`);
     registry.exec("BEGIN IMMEDIATE");
     try {
       const bound = registry.prepare("SELECT channel FROM project_bindings WHERE project=?").get(repoKey);

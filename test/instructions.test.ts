@@ -78,7 +78,9 @@ test("tiered prompt design stays compact, deduplicates AGENTS.md, and isolates h
   assert.match(deskSsh, /cowork_integration_policy/);
   assert.match(deskSsh, /cowork_integrate/);
   assert.doesNotMatch(deskSsh, /不开放.*cowork_integrate/);
-  assert.match(deskSsh, /不开放.*cowork_takeover.*cowork_remove_side/);
+  assert.match(deskSsh, /cowork_takeover/);
+  assert.match(deskSsh, /cowork_memory/);
+  assert.match(deskSsh, /不开放.*cowork_remove_side/);
 
   // Unbound notice is compact across all 4 hosts and suppresses unsolicited cowork_list calls.
   for (const host of ["pi", "antigravity", "desktop-local", "desktop-ssh"] as const) {

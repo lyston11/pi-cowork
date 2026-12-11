@@ -1,3 +1,4 @@
+import { backgroundMemoryTick } from "./memory-worker.ts";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -98,7 +99,7 @@ function matchMintedTicket(recent: MintedSshTicket[], rawTicket: string, parsed:
 }
 
 function registerSsh(pi: DesktopAPI) {
-  const allowed = new Set(["identity", "sides", "list", "read", "create", "reply", "check", "complete", "close", "reopen", "cancel", "priority", "block", "unblock", "action", "workspace", "reconcile", "auto", "integration_policy", "integrate"]);
+  const allowed = new Set(["identity", "sides", "list", "read", "create", "reply", "check", "complete", "close", "reopen", "cancel", "priority", "block", "unblock", "action", "workspace", "reconcile", "auto", "integration_policy", "integrate", "takeover", "memory"]);
   const directory = join(process.env.PI_DESKTOP_DATA_DIR || join(homedir(), ".pi-desktop"), "plugins", "data", "pi.cowork");
   let binding: { cwd: string; sessionId: string } | undefined;
   const recentTickets: MintedSshTicket[] = [];
@@ -157,7 +158,7 @@ function registerSsh(pi: DesktopAPI) {
     const side = sshSession.sessionKey(directory, ctx.cwd, binding.sessionId, true);
     if (!side) throw new Error("Desktop did not provide an SSH session and absolute project path");
     const reqInput = input as Record<string, unknown>;
-    if (name === "identity" && (reqInput.bind === true || reqInput.name !== undefined)) {
+    if ((name === "identity" && (reqInput.bind === true || reqInput.name !== undefined)) || name === "takeover") {
       sshSession.setSshSessionBound(directory, side.id, true);
     }
     const ticket = sshSession.requestTicket(side, ctx.cwd, `cowork_${name}`, input);
@@ -286,6 +287,7 @@ export default async function piCoworkDesktop(pi: DesktopAPI): Promise<void> {
       sessionId: sessionId!,
       sessionName: options?.name ?? pi.getSessionName(),
       defaultName: "PI-Desktop",
+      clientKind: "desktop",
     });
     if (!bound.removedAt) activateBoundSide(bound);
     else self = bound;
@@ -299,6 +301,7 @@ export default async function piCoworkDesktop(pi: DesktopAPI): Promise<void> {
       sessionId: sessionId!,
       sessionName: pi.getSessionName(),
       defaultName: "PI-Desktop",
+      clientKind: "desktop",
     });
   };
   const identity = (ctx: DesktopContext): Side => {
@@ -330,7 +333,12 @@ export default async function piCoworkDesktop(pi: DesktopAPI): Promise<void> {
   // Only SQLite on empty ticks. Never retain a hook context or ask the host
   // to wake the model; full Git reconciliation stays single-flight per session.
   const pollCloseout = () => {
-    if (stopped || agentActive || auditRun || !store || !repo || !self) return;
+    if (stopped || agentActive || !store || !self || !cwd || !isCoworkEnabled(cwd)) return;
+    const rawId = sessionId?.slice("desktop:".length);
+    const log = rawId && /^[a-zA-Z0-9_-]+$/.test(rawId)
+      ? join(process.env.PI_DESKTOP_DATA_DIR || join(homedir(), ".pi-desktop"), "sessions", `${rawId}.jsonl`) : undefined;
+    void backgroundMemoryTick(store, self, "desktop", log);
+    if (auditRun || !repo) return;
     try { if (store.hasWorkspaceCloseoutCandidate(repo, self.id)) audit(); }
     catch { /* Retry a busy/unavailable board on a later tick. */ }
   };

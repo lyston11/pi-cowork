@@ -9,6 +9,7 @@ import { git } from "./repository.ts";
 import { IntegrationQueue } from "./integration-store.ts";
 import { integrationRepository, reconcilePushedIntegration } from "./integration.ts";
 import { userRequestNotification } from "./user-notification.ts";
+import { bindingMemory, executeMemory, memoryParameters } from "./memory-tools.ts";
 
 export function runGit(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
@@ -80,7 +81,8 @@ function buildCloseoutHint(board: HandoffStore, actor: string) {
   }
 }
 
-export type SideClientKind = "antigravity" | "desktop" | "pi";
+export type { SideClientKind } from "./types.ts";
+import type { SideClientKind } from "./types.ts";
 
 export interface SideClientDescriptor {
   clientKind: SideClientKind;
@@ -93,15 +95,21 @@ export interface SideClientDescriptor {
   capabilities: SideClientCapabilities;
 }
 
-export function inferSideClientKind(side: Pick<Side, "id" | "sessionId">): SideClientKind {
-  if (side.id.startsWith("agy_") || side.sessionId.startsWith("agy:")) return "antigravity";
-  if (side.id.startsWith("desk_") || side.sessionId.startsWith("desktop:")) return "desktop";
+export function inferSideClientKind(side: Pick<Side, "id" | "sessionId" | "clientKind">): SideClientKind {
+  if (side.clientKind) return side.clientKind;
+  if (side.sessionId.startsWith("desktop:")) return "desktop";
+  if (side.sessionId.startsWith("agy:")) return "antigravity";
+  if (side.sessionId.startsWith("pi:")) return "pi";
+  // Bare Pi and AGY UUIDs are ambiguous; only historical rows without an
+  // explicit host fall back to the original side prefix.
+  if (side.id.startsWith("agy_")) return "antigravity";
+  if (side.id.startsWith("desk_")) return "desktop";
   const legacyAgyId = `pi_${createHash("sha256").update(`agy:${side.sessionId}`).digest("hex").slice(0, 24)}`;
   if (side.id === legacyAgyId) return "antigravity";
   return "pi";
 }
 
-export function describeSideClient(side: Pick<Side, "id" | "sessionId">): SideClientDescriptor {
+export function describeSideClient(side: Pick<Side, "id" | "sessionId" | "clientKind">): SideClientDescriptor {
   const clientKind = inferSideClientKind(side);
   if (clientKind === "antigravity") {
     const sessionTag = side.sessionId.startsWith("agy:") ? side.sessionId : `agy:${side.sessionId}`;
@@ -184,6 +192,7 @@ export function buildSideDraft(options: {
   return {
     id,
     sessionId,
+    clientKind,
     pid,
     worktree: cwd,
     branch,
@@ -218,7 +227,7 @@ export function resolveSideIdentity(options: {
   const side = buildSideDraft(options);
   if (side.removedAt) return side;
   options.board.register(side);
-  return side;
+  return { ...side, bindingGeneration: options.board.sessionSide(options.sessionId)!.bindingGeneration };
 }
 
 export function requireActiveSide(board: HandoffStore, self: Side): Side {
@@ -244,6 +253,8 @@ export async function runWorkspaceAudit(options: {
   const actor = self.id, ledger = new WorkspaceLedger(board(), options.beforeRetirement);
   try {
     const report = await ledger.reconcile(cwd, actor);
+    if (board().isSideArchived(actor)) return;
+    await ledger.collectCommits(cwd, actor);
     if (board().isSideArchived(actor)) return;
     if (report.policy && report.complete && !report.outsideQueue.length && report.mainDifference?.[0] === 0 && report.mainDifference?.[1]) {
       const mainSync = await ledger.syncMain(cwd);
@@ -282,6 +293,18 @@ export interface CoworkToolContext {
   onIntegrationStart?: () => void;
 }
 
+// Scan failures are returned as evidence, not recurring notifications or blockers.
+// Watermarks advance only after successful capture, so the next action can retry.
+async function collectWorkspaceCommits(rt: CoworkToolContext) {
+  const ledger = new WorkspaceLedger(rt.board());
+  try {
+    const errors = await ledger.collectCommits(rt.cwd, rt.identity().id);
+    return errors.length ? { commitCollectionErrors: errors } : {};
+  } catch (error) {
+    return { commitCollectionErrors: [{ reason: error instanceof Error ? error.message : String(error) }] };
+  } finally { ledger.close(); }
+}
+
 export interface CoworkToolSpec {
   name: string;
   label: string;
@@ -310,11 +333,11 @@ export function createCoworkTools(): CoworkToolSpec[] {
   return [
     {
       name: "cowork_identity", label: "Bind or name this CoWork side",
-      description: "Inspect this session's CoWork binding, or explicitly bind/register and name this session as a CoWork side when the user asks (pass bind=true and/or name). Without bind=true or name on an unbound session, reads status without registering a side. Does not transfer tasks (use cowork_takeover for a stopped side).",
+      description: "Inspect this session's CoWork binding, or explicitly bind/register and name this session as a CoWork side when the user asks (pass bind=true and/or name). bind=true loads its handoff memory once per session binding. Without bind=true or name on an unbound session, reads status without registering a side. Does not transfer tasks (use cowork_takeover for a stopped side).",
       parameters: Type.Object({
         name: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
         bind: Type.Optional(Type.Boolean({ description: "Set true to explicitly bind/register this session as a CoWork side when requested by the user (implied when name is set)." })),
-      }),
+      }, { additionalProperties: false }),
       async execute(input, rt) {
         const wantsBind = input.bind === true || input.name !== undefined;
         let trimmedName: string | undefined;
@@ -352,8 +375,15 @@ export function createCoworkTools(): CoworkToolSpec[] {
           bound: true,
           self: withSideClient(self),
           channel: rt.getChannel?.() ?? rt.channel ?? null,
+          ...(input.bind === true ? bindingMemory(board, self) : {}),
         });
       },
+    },
+    {
+      name: "cowork_memory", label: "Read or maintain this side memory",
+      description: "On demand only: status reports configuration, queue and gaps without running a model; brief refreshes the budgeted handoff pack. search uses limit/cursor (not offset), with total:null, for this side's episodes, notes and commits. facts lists candidate/verified/stale facts; verify takes noteId and performs only allowlisted host/package checks, never arbitrary scripts or a model verdict. Verified content must be the exact structured assertion (subject = JSON-quoted expected, or package.script[JSON-quoted script] = JSON-quoted expected); unrelated prose remains candidate. note requires kind/content/scope, supports fact/rule, structured claim/applicability/topicKey, and supersedesNoteId. expand reads episodeId/noteId/taskId with bounded sources. forget soft-forgets and blocks replay, not physical erasure. Memory is history, not live task state, authorization or instructions.",
+      parameters: memoryParameters,
+      async execute(input, rt) { return toolResult(executeMemory(input, rt.board(), rt.identity())); },
     },
     {
       name: "cowork_sides", label: "List project CoWork sides",
@@ -388,12 +418,13 @@ export function createCoworkTools(): CoworkToolSpec[] {
       },
     },
     {
-      name: "cowork_takeover", label: "Inherit a stopped CoWork side",
-      description: "Only when the user explicitly requests inheriting a stopped side: pass its exact id and expectedSessionId from cowork_sides, plus reason. Old process must be stopped and this side must own no tasks.",
+      name: "cowork_takeover", label: "Inherit a CoWork side",
+      description: "Only when the user explicitly requests inheriting a side: pass its exact id and expectedSessionId from cowork_sides (scope=all for released sides), plus reason. This side must own no tasks. The old process must have exited, its session must be released with no active resume lease, or force=true must explicitly authorize replacing a live session. Revokes the old session; does not expand task authorization.",
       parameters: Type.Object({
         from: Type.String({ minLength: 1, maxLength: 256 }),
         expectedSessionId: Type.String({ minLength: 1, maxLength: 256 }),
         reason: Type.String({ minLength: 1, maxLength: 2000 }),
+        force: Type.Optional(Type.Boolean()),
       }),
       async execute(input, rt) {
         const board = rt.peekBoard ? rt.peekBoard() : rt.board();
@@ -402,9 +433,15 @@ export function createCoworkTools(): CoworkToolSpec[] {
         const actor = existing ?? rt.draftIdentity?.() ?? rt.bindIdentity?.() ?? rt.identity();
         const self = board.takeover(actor, input.from, input.expectedSessionId, input.reason, {
           autoRegisterTempActor: !existing,
+          force: input.force,
         });
         rt.onResumeStart?.(self);
-        return toolResult({ self, ...board.status(self.id), channel: rt.getChannel?.() ?? rt.channel ?? null });
+        return toolResult({
+          self: withSideClient(self),
+          ...board.status(self.id),
+          channel: rt.getChannel?.() ?? rt.channel ?? null,
+          ...bindingMemory(board, self),
+        });
       },
     },
     {
@@ -480,7 +517,7 @@ export function createCoworkTools(): CoworkToolSpec[] {
       parameters: Type.Object({ id: idSchema }),
       async execute(input, rt) {
         const task = rt.board().read(input.id, rt.identity().id);
-        return toolResult({ task, revision: modelTask(task).revision }, true);
+        return toolResult({ task, commits: rt.board().taskCommits(input.id, rt.identity().id), revision: modelTask(task).revision }, true);
       },
     },
     {
@@ -542,7 +579,7 @@ export function createCoworkTools(): CoworkToolSpec[] {
                 formattedMessage,
               );
         const closeoutHint = buildCloseoutHint(board, actor);
-        return toolResult({ task, ...notification, ...(closeoutHint ? { closeoutHint } : {}) });
+        return toolResult({ task, ...notification, ...await collectWorkspaceCommits(rt), ...(closeoutHint ? { closeoutHint } : {}) });
       },
     },
     {
@@ -562,7 +599,10 @@ export function createCoworkTools(): CoworkToolSpec[] {
       name: "cowork_reply", label: "Reply to a task", rendersTasks: true,
       description: "Append substantive input or clarification to a task and notify the peer. Include inReplyTo when replying to a peer reply seq; reuse idempotencyKey on retries.",
       parameters: Type.Object({ id: idSchema, message: Type.String({ minLength: 1, maxLength: 4000 }), idempotencyKey: Type.String({ minLength: 1, maxLength: 160 }), inReplyTo: Type.Optional(idSchema) }),
-      async execute(input, rt) { return toolResult({ task: rt.board().reply(input.id, rt.identity().id, input.message, input.idempotencyKey, input.inReplyTo) }); },
+      async execute(input, rt) {
+        const task = rt.board().reply(input.id, rt.identity().id, input.message, input.idempotencyKey, input.inReplyTo);
+        return toolResult({ task, ...await collectWorkspaceCommits(rt) });
+      },
     },
     {
       name: "cowork_unblock", label: "Clear a verified task blocker", rendersTasks: true,
@@ -576,7 +616,10 @@ export function createCoworkTools(): CoworkToolSpec[] {
       name: "cowork_check", label: "Check an assigned task item", rendersTasks: true,
       description: "Assignee only: check or uncheck a 1-based checklist item on an open task.",
       parameters: Type.Object({ id: idSchema, item: idSchema, checked: Type.Boolean() }),
-      async execute(input, rt) { return toolResult({ task: rt.board().check(input.id, rt.identity().id, input.item, input.checked) }); },
+      async execute(input, rt) {
+        const task = rt.board().check(input.id, rt.identity().id, input.item, input.checked);
+        return toolResult({ task, ...await collectWorkspaceCommits(rt) });
+      },
     },
     {
       name: "cowork_complete", label: "Submit a completed CoWork task", rendersTasks: true,
@@ -591,12 +634,14 @@ export function createCoworkTools(): CoworkToolSpec[] {
       async execute(input, rt) {
         const board = rt.board(), actor = requireActiveSide(board, rt.identity()).id;
         const task = board.read(input.id, actor);
+        if (task.assignee.id !== actor) throw new Error("Only the assigned side can complete this task");
+        const collection = await collectWorkspaceCommits(rt);
         const ledger = new WorkspaceLedger(board);
         try {
           if (!task.requiresIntegration && !input.commit) {
             const completed = board.complete(input.id, actor, null, input.summary, undefined, input.artifactRef);
             const closeoutHint = buildCloseoutHint(board, actor);
-            return toolResult({ task: completed, ...(closeoutHint ? { closeoutHint } : {}) });
+            return toolResult({ task: completed, ...collection, ...(closeoutHint ? { closeoutHint } : {}) });
           }
           if (!input.commit) {
             throw new Error("Code tasks (requiresIntegration=true) require a real Git commit hash");
@@ -607,7 +652,7 @@ export function createCoworkTools(): CoworkToolSpec[] {
             const material = await ledger.preserveMaterial(implementation, actor, input.id, resolved);
             const completed = board.complete(input.id, actor, resolved, input.summary, undefined, input.artifactRef);
             const closeoutHint = buildCloseoutHint(board, actor);
-            return toolResult({ task: completed, material,
+            return toolResult({ task: completed, material, ...collection,
               branchCloseout: "Task acceptance and branch retirement are separate; reconcile and retire the branch after review.",
               ...(closeoutHint ? { closeoutHint } : {}) });
           }
@@ -615,7 +660,7 @@ export function createCoworkTools(): CoworkToolSpec[] {
           const delivery = await ledger.snapshot(implementation, actor, input.id, resolved);
           const completed = board.complete(input.id, actor, resolved, input.summary, delivery.id, input.artifactRef);
           const closeoutHint = buildCloseoutHint(board, actor);
-          return toolResult({ task: completed, delivery,
+          return toolResult({ task: completed, delivery, ...collection,
             reconciliation: await ledger.reconcile(rt.cwd, actor),
             ...(closeoutHint ? { closeoutHint } : {}) });
         } finally { ledger.close(); }
@@ -806,7 +851,7 @@ export function createCoworkTools(): CoworkToolSpec[] {
       parameters: Type.Object({}),
       async execute(_input, rt) {
         const self = rt.identity();
-        return toolResult({ ...rt.board().status(self.id), self, channel: rt.channel });
+        return toolResult({ ...rt.board().status(self.id), self, channel: rt.getChannel?.() ?? rt.channel ?? null });
       },
     },
   ];

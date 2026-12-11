@@ -998,6 +998,7 @@ export class CoworkMcpServer {
           sessionId: session.conversationId,
           sessionName: options?.name ?? session.sessionName,
           defaultName: this.defaultSideName,
+          clientKind: "antigravity",
           seedPrefix: "agy:",
         });
         saveAgyConversationWorkspace(session.conversationId, session.cwd, m.channel.id);
@@ -1021,6 +1022,7 @@ export class CoworkMcpServer {
         sessionId: session.conversationId,
         sessionName: session.sessionName,
         defaultName: this.defaultSideName,
+        clientKind: "antigravity",
         seedPrefix: "agy:",
       });
       const getIdentity = (): Side => {
