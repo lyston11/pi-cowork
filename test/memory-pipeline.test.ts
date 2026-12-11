@@ -9,7 +9,7 @@ import test, { type TestContext } from "node:test";
 import { MemoryStore, type MemoryEvidence } from "../memory-store.ts";
 import { HandoffStore } from "../store.ts";
 import { collectTaskEvidence, collectHostLog, readLogBatch, visibleMessage, redactMemory, ingestDesktopBatch } from "../memory-ingest.ts";
-import { MemoryBudget, parseCompression, runMemoryWorker } from "../memory-worker.ts";
+import { estimateConservativeTokens, MemoryBudget, parseCompression, runMemoryWorker } from "../memory-worker.ts";
 import { executeMemory } from "../memory-tools.ts";
 import { hash } from "../memory-validation.ts";
 import type { ClaimedCompression } from "../memory-types.ts";
@@ -344,4 +344,22 @@ test("parseCompression accepts cleanly fenced JSON while rejecting malformed or 
   assert.equal(fenced.episode.summaryShort, "Historical result");
   assert.equal(fenced.notes.length, 1);
   assert.throws(() => parseCompression("Here is JSON:\n```json\n" + payload + "\n```", "mock"), /invalid JSON/i);
+});
+
+test("visibleMessage skips Antigravity GENERIC tool noise and worker backpressures job creation when backlog exists", async t => {
+  assert.equal(visibleMessage({ type: "GENERIC", step_index: 9, content: "Created At: 2026-12-11\nOK" }, "x"), null);
+  assert.equal(visibleMessage({ type: "USER_INPUT", step_index: 10, content: "real user prompt" }, "x")?.role, "user");
+  const sampleChinese = JSON.stringify({ subject: "侧级记忆后台压缩稳定性排查与分片优化", items: ["验证保守 token 估算"] });
+  assert(estimateConservativeTokens(sampleChinese) >= Math.ceil(Buffer.byteLength(sampleChinese) / 2) + 256);
+  assert(estimateConservativeTokens(sampleChinese) < Buffer.byteLength(sampleChinese) + 256);
+
+  const f = fixture(t);
+  f.config("http://127.0.0.1:1/v1", { maxCallsPerDay: 0, debounceMs: 0 });
+  for (let i = 0; i < 6; i++) {
+    f.memory.ingestEvidence([{ ...evidence(`bp-${i}`), milestone: true }]);
+    await runMemoryWorker(f.memory);
+  }
+  // Backlog caps at 4 pending jobs during waiting-budget instead of slicing infinitely every tick.
+  assert.equal(f.memory.pipelineStatus().counts.pending, 4);
+  assert.equal(f.memory.pipelineStatus().unbatched, 2);
 });

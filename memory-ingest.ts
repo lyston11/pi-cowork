@@ -62,7 +62,9 @@ export function visibleMessage(raw: any, fallbackId: string): VisibleMessage | n
   let role = message.role ?? raw.type;
   if (role === "USER_INPUT") role = "user";
   if (role === "PLANNER_RESPONSE") role = "assistant";
-  if (role === "GENERIC") role = "tool";
+  // Antigravity GENERIC steps are raw tool dumps (read_file chunks, OK acks, command logs);
+  // durable decisions and outcomes already appear in USER_INPUT, PLANNER_RESPONSE and task/commit feeds.
+  if (role === "GENERIC") return null;
   if (role === "toolResult" || role === "tool_result") role = "tool";
   if (!["user", "assistant", "tool"].includes(role)) return null;
   const content = message.content ?? message.blocks ?? message.text;

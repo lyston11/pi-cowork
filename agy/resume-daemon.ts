@@ -1,6 +1,6 @@
-import { backgroundMemoryTick } from "../memory-worker.ts";
+import { backgroundMemoryTick, hasInflightMemoryWork } from "../memory-worker.ts";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { HandoffStore } from "../store.ts";
 import { formatResumeMessage } from "../resume.ts";
@@ -126,6 +126,10 @@ export class ResumeDaemon {
       // reconcileResume/checkpoint checks are never starved by idle polling.
       try { store.releaseResume(pending.side.sideId, this.consumer); } catch {}
     }
+  }
+
+  inflightCount(): number {
+    return this.inflight.size;
   }
 
   private lastDiscoveryAt = 0;
@@ -351,18 +355,60 @@ if (import.meta.main) {
     }
   });
 
-  const shutdown = () => {
+  let reloadTimer: ReturnType<typeof setInterval> | null = null;
+  const shutdown = (exitCode = 0) => {
+    if (reloadTimer) {
+      clearInterval(reloadTimer);
+      reloadTimer = null;
+    }
     daemon.stop();
     if (boardServer) {
-      void boardServer.shutdown().finally(() => process.exit(0));
+      void boardServer.shutdown().finally(() => process.exit(exitCode));
       return;
     }
-    process.exit(0);
+    process.exit(exitCode);
   };
-  process.stdin.on("end", shutdown);
-  process.stdin.on("close", shutdown);
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  process.stdin.on("end", () => shutdown(0));
+  process.stdin.on("close", () => shutdown(0));
+  process.on("SIGINT", () => shutdown(0));
+  process.on("SIGTERM", () => shutdown(0));
+
+  if (process.env.PI_COWORK_AUTO_RELOAD !== "0") {
+    const repoRoot = join(import.meta.dirname, "..");
+    const watchedFiles = [
+      "agy/resume-daemon.ts",
+      "agy/board-state.ts",
+      "agy/mcp-server.ts",
+      "memory-worker.ts",
+      "memory-model.ts",
+      "memory-config.ts",
+      "memory-ingest.ts",
+      "memory-store.ts",
+      "memory-jobs.ts",
+      "memory-budget.ts",
+      "memory-tools.ts",
+      "memory-validation.ts",
+      "store.ts",
+      "tools.ts",
+      "resume.ts",
+      "database.ts",
+      "integration.ts",
+      "integration-store.ts",
+    ].map((rel) => join(repoRoot, rel));
+    const codeStamp = () => watchedFiles.map((file) => {
+      const st = lstatSync(file, { throwIfNoEntry: false });
+      return st ? `${st.ino}:${st.size}:${st.mtimeMs}` : "missing";
+    }).join("|");
+    const initialStamp = codeStamp();
+    reloadTimer = setInterval(() => {
+      if (daemon.inflightCount() > 0 || hasInflightMemoryWork()) return;
+      if (codeStamp() !== initialStamp) {
+        process.stderr.write("[cowork-resume] CoWork runtime code updated on disk; restarting daemon cleanly\n");
+        shutdown(75);
+      }
+    }, 10_000);
+    reloadTimer.unref();
+  }
 
   daemon.start(Number.isFinite(intervalArg) ? intervalArg : 1000);
 }

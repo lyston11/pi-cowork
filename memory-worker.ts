@@ -40,11 +40,18 @@ export function parseCompression(text: string, modelId: string): { episode: Epis
       return { kind: n.kind, content: n.content, scope: n.scope, sourceRefs: n.source_refs, verifiedBy: null };
     }) };
 }
+export function estimateConservativeTokens(text: string): number {
+  return Math.ceil(Buffer.byteLength(text) / 2) + 256;
+}
 // Keep bounded reconciliation progress across the existing idle ticks (connections are short-lived).
 const settlementCursors = new Map<string, SettlementCursor>();
+const maxQueuedBacklog = 4;
 export async function runMemoryWorker(memory: MemoryStore, authorized: () => boolean = () => true): Promise<{ state: string; jobId?: string; gap?: string }> {
   const loaded = loadMemoryConfig(), config = loaded.config;
-  memory.prepareCompression(config?.defaultProfile || "unconfigured", config?.debounceMs ?? 30_000, Math.max(256, (config?.maxInputTokens ?? 6000) - Buffer.byteLength(instruction) - 512));
+  if (memory.pipelineStatus().counts.pending < maxQueuedBacklog) {
+    const maxBatchBytes = Math.max(256, ((config?.maxInputTokens ?? 6000) - 256) * 2 - Buffer.byteLength(instruction) - 512);
+    memory.prepareCompression(config?.defaultProfile || "unconfigured", config?.debounceMs ?? 30_000, maxBatchBytes);
+  }
   // Disabled means no claim/provider/budget initialization. The immutable queue is preserved.
   if (!config?.enabled) return { state: "waiting-configuration", gap: loaded.gap ?? "Background compression disabled" };
   if (!authorized()) return { state: "waiting-authorization" };
@@ -62,7 +69,7 @@ export async function runMemoryWorker(memory: MemoryStore, authorized: () => boo
     if (settlementCursors.size > 256) settlementCursors.delete(settlementCursors.keys().next().value!);
     claim = memory.claimCompression(owner,config.maxAttempts,leaseMs,Date.now(),config.defaultProfile);
     if (!claim) return { state: "idle" };
-    const prompt = instruction + JSON.stringify(claim.evidence), inputTokens = Buffer.byteLength(prompt)+256;
+    const prompt = instruction + JSON.stringify(claim.evidence), inputTokens = estimateConservativeTokens(prompt);
     if (inputTokens > config.maxInputTokens) throw new Error("Batch exceeds conservative input token budget");
     const stillAllowed = () => {
       const fresh = loadMemoryConfig().config;
@@ -129,6 +136,7 @@ export async function runMemoryWorker(memory: MemoryStore, authorized: () => boo
 }
 
 const inflight = new Map<string, Promise<void>>();
+export function hasInflightMemoryWork(): boolean { return inflight.size > 0; }
 /** Called by existing idle schedulers, never by a model tool or a new prompt hook.
  * Separate connection/lifetime from the host store; no callback into resume or messaging. */
 export function backgroundMemoryTick(board: HandoffStore, side: Side, hostKind: string, logPath?: string): Promise<void> {
