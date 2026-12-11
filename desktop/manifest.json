@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "pi.cowork",
   "name": "Pi CoWork",
-  "version": "5.4.13",
+  "version": "5.5.0",
   "description": "CoWork boards and session-bound task handoffs for local and SSH workspaces.",
   "main": "main.cjs",
   "permissions": ["agent.extension", "ui.view", "fs.read"],

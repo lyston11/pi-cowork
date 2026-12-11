@@ -22,7 +22,7 @@ const watchedRuntimeFiles = [
   'desktop-ssh-session.cjs',
   'tools.ts',
   'store.ts',
-  'database.ts', 'memory-types.ts', 'memory-validation.ts', 'memory-graph.ts',
+  'database.ts', 'database-legacy.ts', 'memory-types.ts', 'memory-validation.ts', 'memory-graph.ts',
   'memory-sources.ts', 'memory-records.ts', 'memory-jobs.ts', 'memory-budget.ts', 'memory-facts.ts', 'memory-tools.ts',
   'schema/memory.sql', 'schema/budget.sql',
   'memory-store.ts',
@@ -83,6 +83,7 @@ export function serializeBoard(source) {
         archived: !!s.archived, routingPaused: !!s.routingPaused, autoResumeEnabled: !!s.autoResumeEnabled,
         openTasks: count(s.openTasks), totalTasks: count(s.totalTasks), workspaces: count(s.workspaces),
         pendingEvents: count(s.pendingEvents), ...(s.reason && { reason: text(s.reason, 512) }),
+        ...(typeof s.pendingToken === "string" && /^[a-f0-9]{16}$/.test(s.pendingToken) && {pendingToken:s.pendingToken}),
         ...(s.conversationTitle && { conversationTitle: text(s.conversationTitle, 256) }),
         ...(board.manageSides && /^pi_[a-f0-9]{24}$/.test(s.sshBinding) && { sshBinding: s.sshBinding }),
         ...(board.manageSides && typeof s.version === 'string' && /^[a-f0-9]{64}$/.test(s.version) && { version: s.version }) }) });

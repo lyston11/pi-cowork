@@ -579,3 +579,15 @@ test("storage failure stops the scheduler locally without repeated timer errors"
     assert.equal(d.sent.length, 0);
   } finally { d.resume.stop(); f.cleanup(); }
 });
+
+test("stable pending snapshot token survives reads and changes only with pending events",()=>{
+  const f=fixture();try{
+    assert.equal(f.store.resumeStatus(f.b.id).pendingToken,undefined);
+    const first=f.create();const token=f.store.resumeStatus(f.b.id).pendingToken;
+    assert.match(String(token),/^[a-f0-9]{16}$/);assert.equal(f.store.resumeStatus(f.b.id).pendingToken,token);
+    f.store.check(first.id,f.b.id,1,true);assert.equal(f.store.resumeStatus(f.b.id).pendingToken,token);
+    f.create();assert.notEqual(f.store.resumeStatus(f.b.id).pendingToken,token);
+    assert(f.store.acquireResume(f.b.id,f.b.sessionId,"reader"));const batch=f.store.pendingResume(f.b.id,"reader")!;
+    f.store.acknowledgeResume(f.b.id,"reader",batch.throughSeq);assert.equal(f.store.resumeStatus(f.b.id).pendingToken,undefined);
+  }finally{f.cleanup();}
+});

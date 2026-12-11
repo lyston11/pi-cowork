@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { initializeHandoffSchema } from './store.ts';
 import { initializeRegistrySchema } from './channel.ts';
+import { reviewedLegacyHandoffProfile } from './database-legacy.ts';
 
 export type DatabaseFamily = 'cowork-channels' | 'cowork-handoff' | 'cowork-memory' | 'cowork-memory-budget';
 export interface VersionedDatabaseOptions {
@@ -232,12 +233,27 @@ export interface LegacyHandoffMigrationOptions {
   preservedTables?: Readonly<Record<string, string>>;
 }
 
-/** Upgrade the pinned e02f781 hot baseline (26 tables plus either/both lazy
- * tables), pre-client-kind/generation sides, and old append-only error text.
- * Other historical shapes require a separately reviewed manifest, not guesses.
+/** The regular initializer also retires historical notification placeholders.
+ * Maintenance must preserve existing delivery receipts, not claim they were
+ * delivered now. This connection-local guard only suppresses that cleanup; the
+ * initializer still installs all current guards and initializes missing tables.
+ * The caller has already validated the schema and owns the transaction. */
+function initializeLegacyHandoffSchema(db: DatabaseSync): void {
+  const preserveNotifications = hasTable(db, 'handoff_user_request_notifications');
+  if (preserveNotifications) db.exec(`CREATE TEMP TRIGGER cowork_legacy_preserve_notifications
+    BEFORE UPDATE ON main.handoff_user_request_notifications BEGIN SELECT RAISE(IGNORE); END`);
+  try { initializeHandoffSchema(db); }
+  finally { if (preserveNotifications) db.exec('DROP TRIGGER temp.cowork_legacy_preserve_notifications'); }
+}
+
+/** Upgrade the pinned e02f781 baseline/variants or one exact reviewed historical
+ * profile. Additional preservedTables retain the original baseline-only rules;
+ * they cannot relax profile checks or authorize triggers/indexes/views.
  * channelId defaults to the enclosing channel directory name. Offline only. */
 export function migrateLegacyHandoff(path: string, channelId = basename(dirname(dirname(resolve(path)))), options: LegacyHandoffMigrationOptions = {}): void {
-  migrate(path, { family: 'cowork-handoff', version: 1, channelId, initialize: initializeHandoffSchema, schemaKey: 'cowork-handoff:v1:legacy-baseline' }, db => {
+  migrate(path, { family: 'cowork-handoff', version: 1, channelId, initialize: initializeLegacyHandoffSchema, schemaKey: 'cowork-handoff:v1:legacy-baseline' }, db => {
+    const objects = databaseSchemaInfo(db);
+    if (!Object.keys(options.preservedTables ?? {}).length && reviewedLegacyHandoffProfile(objects)) return;
     const remaining = new Set(Object.keys(legacyHandoffManifest));
     const preserved = new Set(Object.keys(options.preservedTables ?? {}));
     const optional: Record<string, string> = {
@@ -245,7 +261,7 @@ export function migrateLegacyHandoff(path: string, channelId = basename(dirname(
       desktop_ssh_receipts: schemaHash('CREATE TABLE desktop_ssh_receipts(session TEXT NOT NULL, nonce TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(session,nonce))'),
       desktop_ssh_receipts_expiry: schemaHash('CREATE INDEX desktop_ssh_receipts_expiry ON desktop_ssh_receipts(expires)'),
     };
-    for (const object of databaseSchemaInfo(db)) {
+    for (const object of objects) {
       const expected = (legacyHandoffManifest as Record<string, string>)[object.name];
       if (expected) {
         const variant = object.name === 'handoff_sides' ? legacyHandoffVariants.preIdentitySides : (legacyHandoffVariants as Record<string, string>)[object.name];

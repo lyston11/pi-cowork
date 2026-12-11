@@ -1,4 +1,4 @@
-export const HANDOFF_EXTENSION_VERSION = "5.4.13";
+export const HANDOFF_EXTENSION_VERSION = "5.5.0";
 
 export type SideClientKind = "antigravity" | "desktop" | "pi";
 export type SideAvailability = "available" | "paused" | "offline" | "archived";

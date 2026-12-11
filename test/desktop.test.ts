@@ -370,7 +370,7 @@ test("Desktop build includes the agent runtime and a standalone docked board rea
   try {
     const runtime = join(root, "runtime");
     const result = buildDesktop(runtime);
-    assert.equal(result.version, "5.4.13");
+    assert.equal(result.version, "5.5.0");
     assert.deepEqual(readdirSync(runtime).sort(), [...new Set(runtimeFiles.map(file => file.split("/")[0])), "board.cjs", "package.json"].sort());
     assert.deepEqual(readdirSync(join(runtime,"schema")).sort(),["budget.sql","memory.sql"]);
     for (const file of runtimeFiles) {
